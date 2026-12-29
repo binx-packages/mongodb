@@ -386,10 +386,12 @@ type Pool {
 
   // Whether the process of `id` ended without a word: then it's forgotten.
   private fn left_behind(self, whose: shared.Table[Int, Process], id: Int) -> Bool {
+    var ended = false
     match whose.get(id) {
-      some(who) -> who.ended() and whose.forget(id)
-      none -> false
+      some(who) -> ended = who.ended()
+      none -> {}
     }
+    ended and whose.forget(id)
   }
 
   private fn freed(self, id: Int, links: Map[Int, Link]) {
