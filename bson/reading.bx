@@ -1,0 +1,346 @@
+/*
+  bson/reading.bx: BSON, the bytes of a document, as values. An inner part of
+  the mongodb package: use `import mongodb`.
+
+  Nothing in the bytes is believed: every length is compared with what is
+  there before anything is read.
+
+  Contents:
+    - the kinds, and how long a value is
+    - a whole document: decode
+*/
+
+import math
+import bson.decimals.{Decimal128}
+import bson.ids.{ObjectId}
+import bson.values.{Doc, Value}
+
+// ================================================================ the kinds, and how long a value is
+
+let DOUBLE = 0x01
+let TEXT = 0x02
+let NESTED = 0x03
+let ARRAY = 0x04
+let BINARY = 0x05
+let UNDEFINED = 0x06
+let ID = 0x07
+let BOOL = 0x08
+let MOMENT = 0x09
+let NULL = 0x0A
+let REGEX = 0x0B
+let POINTER = 0x0C
+let CODE = 0x0D
+let SYMBOL = 0x0E
+let SCOPED_CODE = 0x0F
+let INT32 = 0x10
+let TIMESTAMP = 0x11
+let INT64 = 0x12
+let EXACT = 0x13
+let MIN_KEY = 0xFF
+let MAX_KEY = 0x7F
+
+// The shortest document: its length and the zero at its end.
+let SHORTEST = 5
+
+/*
+  How many bytes the value of `kind` that starts at `at` takes: -1 when it
+  isn't whole before `end`, or isn't a kind of BSON.
+*/
+fn size_of(b: Bytes, kind: Int, at: Int, end: Int) -> Int {
+  let left = end - at
+  if kind == TEXT or kind == CODE or kind == SYMBOL {
+    return text_size(b, at, left)
+  }
+  if kind == INT32 {
+    return left >= 4 ? 4 : -1
+  }
+  if kind == INT64 or kind == DOUBLE or kind == MOMENT or kind == TIMESTAMP {
+    return left >= 8 ? 8 : -1
+  }
+  if kind == ID {
+    return left >= 12 ? 12 : -1
+  }
+  if kind == BOOL {
+    return left >= 1 and b.byte(at) <= 1 ? 1 : -1
+  }
+  if kind == NULL or kind == UNDEFINED or kind == MIN_KEY or kind == MAX_KEY {
+    return 0
+  }
+  if kind == NESTED or kind == ARRAY {
+    return doc_size(b, at, left)
+  }
+  if kind == BINARY {
+    if left < 5 {
+      return -1
+    }
+    let n = b.int32_le(at)
+    return n >= 0 and n <= left - 5 ? n + 5 : -1
+  }
+  if kind == EXACT {
+    return left >= 16 ? 16 : -1
+  }
+  if kind == REGEX {
+    let options = after_zero(b, at, end)
+    let done = options < 0 ? -1 : after_zero(b, options, end)
+    return done < 0 ? -1 : done - at
+  }
+  if kind == POINTER {
+    let n = text_size(b, at, left)
+    return n >= 0 and n + 12 <= left ? n + 12 : -1
+  }
+  if kind == SCOPED_CODE {
+    if left < 4 + SHORTEST + SHORTEST {
+      return -1
+    }
+    let n = b.int32_le(at)
+    if n < 4 + SHORTEST + SHORTEST or n > left {
+      return -1
+    }
+    let code = text_size(b, at + 4, n - 4)
+    return code >= 0 and doc_size(b, at + 4 + code, n - 4 - code) == n - 4 - code ? n : -1
+  }
+  -1
+}
+
+// A text: its length with the zero at its end, its bytes, the zero.
+@inline
+private fn text_size(b: Bytes, at: Int, left: Int) -> Int {
+  if left < 5 {
+    return -1
+  }
+  let n = b.int32_le(at)
+  n >= 1 and n <= left - 4 and b.byte(at + 3 + n) == 0 ? n + 4 : -1
+}
+
+private fn doc_size(b: Bytes, at: Int, left: Int) -> Int {
+  if left < SHORTEST {
+    return -1
+  }
+  let n = b.int32_le(at)
+  n >= SHORTEST and n <= left and b.byte(at + n - 1) == 0 ? n : -1
+}
+
+// The byte after the next zero: -1 when there's none before `end`.
+@inline
+fn after_zero(b: Bytes, from: Int, end: Int) -> Int {
+  var at = from
+  while at < end {
+    if b.byte(at) == 0 {
+      return at + 1
+    }
+    at += 1
+  }
+  -1
+}
+
+// ================================================================ a whole document
+
+// How much a document may hold.
+type Limits {
+  // Documents and lists inside each other.
+  max_depth: Int = 200
+
+  // Bytes in all (0: any number).
+  max_size: Int = 48_000_000
+
+  // Values in all: a value may take two bytes in the data, and much more in
+  // memory.
+  max_values: Int = 4_000_000
+}
+
+fn decode(data: Bytes) -> Doc! {
+  decode_with(data, Limits())
+}
+
+fn decode_with(data: Bytes, limits: Limits) -> Doc! {
+  if limits.max_size > 0 and data.len() > limits.max_size {
+    return Invalid("mongodb: the document has {data.len()} bytes, more than the limit of {limits.max_size}")
+  }
+  let d = decode_at(data, 0, limits)
+  if data.int32_le(0) != data.len() {
+    return broken(data.int32_le(0), "the document ends here, and the data goes on")
+  }
+  d
+}
+
+// The document that starts at byte `at` of longer data.
+fn decode_at(data: Bytes, at: Int, limits: Limits) -> Doc! {
+  if at < 0 or at > data.len() {
+    return broken(at, "there is no document here")
+  }
+  let size = doc_size(data, at, data.len() - at)
+  if size < 0 {
+    return broken(at, "a document must begin with its length and end with a zero")
+  }
+  var r = Reading(data, limits)
+  r.doc(at, at + size, 1)
+}
+
+// The value of `kind` that starts at `at` and ends at `end` or before.
+fn value_at(data: Bytes, kind: Int, at: Int, end: Int, limits: Limits) -> Value! {
+  var r = Reading(data, limits)
+  r.value(kind, at, end, 1)
+}
+
+private fn broken(at: Int, why: String) -> Error {
+  Invalid("mongodb: this isn't BSON, at byte {at}: {why}", {"offset": "{at}"})
+}
+
+private type Reading {
+  b: Bytes
+  limits: Limits
+  values: Int = 0
+
+  // Where the value read last ended.
+  next: Int = 0
+
+  // The document from `at` to `end`, whose length was looked at.
+  var fn doc(self, at: Int, end: Int, depth: Int) -> Doc! {
+    if depth > self.limits.max_depth {
+      return Invalid("mongodb: more than {self.limits.max_depth} documents inside each other", {"offset": "{at}"})
+    }
+    var d = Doc()
+    var here = at + 4
+    let last = end - 1
+
+    while here < last {
+      let kind = self.b.byte(here)
+      let start = after_zero(self.b, here + 1, last)
+      if start < 0 {
+        return broken(here + 1, "a name without its end")
+      }
+      let name = self.words(here + 1, start - 1)?
+      let v = self.value(kind, start, last, depth)?
+      d.names.push(name)
+      d.values.push(v)
+      here = self.next
+    }
+    d
+  }
+
+  private var fn list(self, at: Int, end: Int, depth: Int) -> List[Value]! {
+    if depth > self.limits.max_depth {
+      return Invalid("mongodb: more than {self.limits.max_depth} documents inside each other", {"offset": "{at}"})
+    }
+    var out: List[Value] = []
+    var here = at + 4
+    let last = end - 1
+
+    // The names of a list are "0", "1"... Nobody relies on them.
+    while here < last {
+      let kind = self.b.byte(here)
+      let start = after_zero(self.b, here + 1, last)
+      if start < 0 {
+        return broken(here + 1, "a name without its end")
+      }
+      let v = self.value(kind, start, last, depth)?
+      out.push(v)
+      here = self.next
+    }
+    out
+  }
+
+  var fn value(self, kind: Int, at: Int, end: Int, depth: Int) -> Value! {
+    let size = size_of(self.b, kind, at, end)
+    if size < 0 {
+      return broken(at, "a value of kind {kind} that isn't whole")
+    }
+    self.values += 1
+    if self.values > self.limits.max_values {
+      return Invalid("mongodb: more than {self.limits.max_values} values in one document", {"offset": "{at}"})
+    }
+    self.next = at + size
+
+    if kind == TEXT {
+      return values.Text(self.text(at, size)?)
+    }
+    if kind == INT32 {
+      return values.Int32(self.b.int32_le(at))
+    }
+    if kind == INT64 {
+      return values.Int64(self.b.int64_le(at))
+    }
+    if kind == DOUBLE {
+      return values.Double(math.float_from_bits(self.b.int64_le(at)))
+    }
+    if kind == ID {
+      return values.Oid(ObjectId(self.b.slice(at, at + 12).hex()))
+    }
+    if kind == NESTED {
+      let inner = self.doc(at, at + size, depth + 1)?
+      self.next = at + size
+      return values.Nested(inner)
+    }
+    if kind == ARRAY {
+      let inner = self.list(at, at + size, depth + 1)?
+      self.next = at + size
+      return values.Array(inner)
+    }
+    if kind == BOOL {
+      return values.Bool(self.b.byte(at) == 1)
+    }
+    if kind == NULL {
+      return values.Null
+    }
+    if kind == MOMENT {
+      return values.Moment(self.b.int64_le(at))
+    }
+    if kind == BINARY {
+      return binary_at(self.b, at, size)
+    }
+    if kind == EXACT {
+      return values.Exact(Decimal128(self.b.int64_le(at + 8), self.b.int64_le(at)))
+    }
+    if kind == TIMESTAMP {
+      return values.Timestamp(self.b.uint32_le(at + 4), self.b.uint32_le(at))
+    }
+    if kind == REGEX {
+      let options = after_zero(self.b, at, end)
+      return values.Regex(self.words(at, options - 1)?, self.words(options, at + size - 1)?)
+    }
+    if kind == CODE {
+      return values.Code(self.text(at, size)?)
+    }
+    if kind == SYMBOL {
+      return values.Symbol(self.text(at, size)?)
+    }
+    if kind == SCOPED_CODE {
+      let code = self.b.int32_le(at + 4) + 4
+      let scope = self.doc(at + 4 + code, at + size, depth + 1)?
+      self.next = at + size
+      return values.ScopedCode(self.text(at + 4, code)?, scope)
+    }
+    if kind == POINTER {
+      return values.Pointer(self.text(at, size - 12)?, ObjectId(self.b.slice(at + size - 12, at + size).hex()))
+    }
+    if kind == MIN_KEY {
+      return values.MinKey
+    }
+    kind == MAX_KEY ? values.MaxKey : values.Undefined
+  }
+
+  // The text at `at`, `size` bytes with its length and its zero.
+  private fn text(self, at: Int, size: Int) -> String! {
+    self.words(at + 4, at + size - 1)
+  }
+
+  private fn words(self, from: Int, to: Int) -> String! {
+    match self.b.slice(from, to).to_string() {
+      some(s) -> s
+      none -> return broken(from, "a text that isn't UTF-8")
+    }
+  }
+}
+
+// Bytes and their subtype. In subtype 2, an old one, a second length stands
+// before the bytes.
+fn binary_at(b: Bytes, at: Int, size: Int) -> Value! {
+  let subtype = b.byte(at + 4)
+  if subtype != 2 {
+    return values.Binary(b.slice(at + 5, at + size), subtype)
+  }
+  if size < 9 or b.int32_le(at + 5) != size - 9 {
+    return broken(at, "bytes of subtype 2 whose two lengths don't agree")
+  }
+  values.Binary(b.slice(at + 9, at + size), subtype)
+}

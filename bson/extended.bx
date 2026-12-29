@@ -1,0 +1,406 @@
+/*
+  bson/extended.bx: Extended JSON, the way MongoDB's tools write documents as
+  text. An inner part of the mongodb package: use `import mongodb`.
+
+    relaxed      {"seats": 40, "opened": {"$date": "1970-01-01T00:00:00Z"}}
+    canonical    {"seats": {"$numberInt": "40"}, "opened": {"$date": {"$numberLong": "0"}}}
+
+  Both can be read. Canonical text keeps the kind of every number.
+
+  Contents:
+    - writing
+    - reading
+*/
+
+import base64
+import jsonvalue
+import bson.bits.{bytes_from_hex}
+import bson.dates
+import bson.decimals.{Decimal128}
+import bson.ids.{ObjectId, is_id}
+import bson.reading.{Limits}
+import bson.values.{Doc, Value, uuid_text, whole_number}
+
+// ================================================================ writing
+
+fn write(v: Value, canonical: Bool) -> String {
+  var out: List[String] = []
+  add(v, canonical, out).join("")
+}
+
+// Adds the pieces of `v` to `given`.
+private fn add(v: Value, canonical: Bool, given: List[String]) -> List[String] {
+  var out = given
+  match v {
+    Nested(d) -> return add_doc(d, canonical, out)
+    Array(items) -> {
+      out.push("[")
+      for i in 0..items.len() {
+        if i > 0 {
+          out.push(",")
+        }
+        out = add(items[i], canonical, out)
+      }
+      out.push("]")
+    }
+    ScopedCode(text, scope) -> {
+      out.push("\{\"$code\":{quoted(text)},\"$scope\":")
+      out = add_doc(scope, canonical, out)
+      out.push("\}")
+    }
+    _ -> out.push(small(v, canonical))
+  }
+  out
+}
+
+private fn add_doc(d: Doc, canonical: Bool, given: List[String]) -> List[String] {
+  var out = given
+  out.push("\{")
+  for i in 0..d.names.len() {
+    out.push("{i > 0 ? "," : ""}{quoted(d.names[i])}:")
+    out = add(d.values[i], canonical, out)
+  }
+  out.push("\}")
+  out
+}
+
+fn quoted(s: String) -> String {
+  jsonvalue.encode(jsonvalue.string(s))
+}
+
+// A value with nothing inside it.
+private fn small(v: Value, canonical: Bool) -> String {
+  match v {
+    Null -> "null"
+    Bool(on) -> "{on}"
+    Text(s) -> quoted(s)
+    Int32(n) -> canonical ? wrapped("$numberInt", "{n}") : "{n}"
+    Int64(n) -> canonical ? wrapped("$numberLong", "{n}") : "{n}"
+    Double(x) -> {
+      let text = double_text(x)
+      canonical or x.is_nan() or text.contains("I") ? wrapped("$numberDouble", text) : text
+    }
+    Exact(n) -> wrapped("$numberDecimal", n.text())
+    Oid(id) -> wrapped("$oid", id.hex)
+    Moment(ms) -> {
+      if not canonical and ms >= 0 and ms <= dates.LAST {
+        return wrapped("$date", dates.iso(ms) ?? "")
+      }
+      "\{\"$date\":{wrapped("$numberLong", "{ms}")}\}"
+    }
+    Binary(data, subtype) -> "\{\"$binary\":\{\"base64\":\"{base64.encode(data)}\",\"subType\":\"{two_digits(subtype)}\"\}\}"
+    Regex(pattern, options) -> "\{\"$regularExpression\":\{\"pattern\":{quoted(pattern)},\"options\":{quoted(options)}\}\}"
+    Timestamp(seconds, order) -> "\{\"$timestamp\":\{\"t\":{seconds},\"i\":{order}\}\}"
+    Code(text) -> wrapped("$code", text)
+    Symbol(text) -> wrapped("$symbol", text)
+    Pointer(namespace, id) -> "\{\"$dbPointer\":\{\"$ref\":{quoted(namespace)},\"$id\":{wrapped("$oid", id.hex)}\}\}"
+    MinKey -> "\{\"$minKey\":1\}"
+    MaxKey -> "\{\"$maxKey\":1\}"
+    _ -> "\{\"$undefined\":true\}"
+  }
+}
+
+private fn wrapped(name: String, text: String) -> String {
+  "\{\"{name}\":{quoted(text)}\}"
+}
+
+private fn two_digits(n: Int) -> String {
+  let digits = "0123456789abcdef"
+  let high = (n >> 4) & 15
+  let low = n & 15
+  digits.slice(high, high + 1) + digits.slice(low, low + 1)
+}
+
+private fn double_text(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+  if x.abs() > 1.7976931348623157e308 {
+    return x < 0.0 ? "-Infinity" : "Infinity"
+  }
+  "{x}"
+}
+
+// ================================================================ reading
+
+// The names that make an object a value.
+let WRAPPERS = [
+  "$oid",
+  "$numberInt",
+  "$numberLong",
+  "$numberDouble",
+  "$numberDecimal",
+  "$symbol",
+  "$code",
+  "$date",
+  "$uuid",
+  "$binary",
+  "$timestamp",
+  "$regularExpression",
+  "$dbPointer",
+  "$minKey",
+  "$maxKey",
+  "$undefined",
+]
+
+// A document from its text: Invalid when it isn't one, with what is wrong.
+fn read_doc(text: String) -> Doc! {
+  match read(text)? {
+    Nested(d) -> d
+    _ -> return Invalid("mongodb: this JSON isn't a document: it must be between \{ and \}")
+  }
+}
+
+fn read(text: String) -> Value! {
+  let limits = Limits()
+  let options = jsonvalue.Options(duplicates: "error", max_depth: limits.max_depth, max_size: limits.max_size)
+  let tree = jsonvalue.parse_with(text, options) catch e {
+    return Invalid("mongodb: {e.message}", e.fields)
+  }
+  value_of(tree)
+}
+
+private fn value_of(v: jsonvalue.Value) -> Value! {
+  match v {
+    Null -> values.Null
+    Bool(on) -> values.Bool(on)
+    Str(s) -> values.Text(s)
+    Number(text) -> number_of(text)
+    Arr(list) -> {
+      var out: List[Value] = []
+      for item in list {
+        out.push(value_of(item))
+      }
+      values.Array(out)
+    }
+    Obj(fields) -> special(fields) ?? values.Nested(doc_of(fields)?)
+  }
+}
+
+private fn doc_of(fields: jsonvalue.Fields) -> Doc! {
+  var d = Doc()
+  for i in 0..fields.len() {
+    d.add(fields.name(i), value_of(fields.value(i))?)
+  }
+  d
+}
+
+// A number without a wrapper: a whole one is an Int32 or an Int64, when it
+// fits one.
+private fn number_of(text: String) -> Value! {
+  // (A text with a point or an exponent isn't an Int.)
+  match text.to_int() {
+    some(n) -> return whole_number(n)
+    none -> {}
+  }
+  match text.to_float() {
+    some(x) -> values.Double(x)
+    none -> return refused(text, "a number")
+  }
+}
+
+private fn refused(name: String, wanted: String) -> Error {
+  Invalid("mongodb: Extended JSON: {name} must be {wanted}", {name: "must be {wanted}"})
+}
+
+/*
+  The value in an object like {"$oid": "..."}: none when it's an ordinary
+  document, `{"$gt": 5}` included.
+*/
+private fn special(f: jsonvalue.Fields) -> Value?! {
+  if f.len() == 1 {
+    let name = f.name(0)
+    let v = f.value(0)
+    match name {
+      "$oid" -> return values.Oid(id_in(name, v)?)
+      "$numberInt" -> return values.Int32(small_in(name, text_in(name, v)?)?)
+      "$numberLong" -> return values.Int64(long_in(name, v)?)
+      "$numberDouble" -> return values.Double(double_in(name, v)?)
+      "$numberDecimal" -> return values.Exact(Decimal128.from(text_in(name, v)?)?)
+      "$symbol" -> return values.Symbol(text_in(name, v)?)
+      "$code" -> return values.Code(text_in(name, v)?)
+      "$date" -> return values.Moment(moment_in(v)?)
+      "$uuid" -> return values.Binary(uuid_in(name, v)?, 4)
+      "$binary" -> return binary_in(name, v)?
+      "$timestamp" -> {
+        let two = both(name, v, "t", "i")
+        return values.Timestamp(clock_in(two.first)?, clock_in(two.second)?)
+      }
+      "$regularExpression" -> {
+        let two = both(name, v, "pattern", "options")
+        return values.Regex(text_in(name, two.first)?, text_in(name, two.second)?)
+      }
+      "$dbPointer" -> {
+        let two = both(name, v, "$ref", "$id")
+        let id = value_of(two.second)
+        match id {
+          Oid(id) -> return values.Pointer(text_in(name, two.first)?, id)
+          _ -> return refused("$id", "an ObjectId")
+        }
+      }
+      "$minKey" -> {
+        is_one(name, v)?
+        return values.MinKey
+      }
+      "$maxKey" -> {
+        is_one(name, v)?
+        return values.MaxKey
+      }
+      "$undefined" -> return values.Undefined
+      _ -> return none
+    }
+  }
+
+  if f.len() == 2 {
+    match f.get("$code") {
+      some(code) -> match f.get("$scope") {
+        some(Obj(scope)) -> return values.ScopedCode(text_in("$code", code)?, doc_of(scope)?)
+        some(_) -> return refused("$scope", "a document")
+        none -> {}
+      }
+      none -> {}
+    }
+  }
+
+  // Such a name beside others is a mistake: read as a document, it would
+  // hide one.
+  for name in f.names {
+    if name.starts_with("$") and WRAPPERS.contains(name) {
+      return refused(name, "alone in its object")
+    }
+  }
+  none
+}
+
+private fn is_one(name: String, v: jsonvalue.Value) -> ! {
+  if (v.as_int() ?? 0) != 1 {
+    return refused(name, "1")
+  }
+}
+
+private fn text_in(name: String, v: jsonvalue.Value) -> String! {
+  match v {
+    Str(s) -> s
+    _ -> return refused(name, "a text")
+  }
+}
+
+private fn id_in(name: String, v: jsonvalue.Value) -> ObjectId! {
+  let text = text_in(name, v)
+  if not is_id(text) {
+    return refused(name, "24 hex digits")
+  }
+  ObjectId(text.lower())
+}
+
+private fn small_in(name: String, text: String) -> Int! {
+  let n = text.to_int() ?? 1 << 40
+  if n < -2147483648 or n > 2147483647 {
+    return refused(name, "a whole number of 32 bits, as text")
+  }
+  n
+}
+
+private fn long_in(name: String, v: jsonvalue.Value) -> Int! {
+  match text_in(name, v)?.to_int() {
+    some(n) -> n
+    none -> return refused(name, "a whole number of 64 bits, as text")
+  }
+}
+
+private fn double_in(name: String, v: jsonvalue.Value) -> Float! {
+  let text = text_in(name, v)
+  let zero = 0.0
+  match text {
+    "Infinity" -> 1.0 / zero
+    "-Infinity" -> -1.0 / zero
+    "NaN" -> 0.0 / zero
+    _ -> match text.to_float() {
+      some(x) -> x
+      none -> return refused(name, "a number, as text")
+    }
+  }
+}
+
+// "2026-12-17T14:30:05Z", or {"$numberLong": "..."}.
+private fn moment_in(v: jsonvalue.Value) -> Int! {
+  match v {
+    Str(s) -> match dates.parse(s) {
+      some(ms) -> ms
+      none -> return refused("$date", "a date like 2026-12-17T14:30:05Z")
+    }
+    _ -> match value_of(v) {
+      ok(Int64(ms)) -> ms
+      _ -> return refused("$date", "a date like 2026-12-17T14:30:05Z")
+    }
+  }
+}
+
+// A number of 32 bits without a sign, as a Timestamp has two of.
+private fn clock_in(v: jsonvalue.Value) -> Int! {
+  match v {
+    Number(text) -> {
+      let n = text.to_int() ?? -1
+      if n >= 0 and n <= 0xFFFF_FFFF {
+        return n
+      }
+    }
+    _ -> {}
+  }
+  return refused("$timestamp", "two whole numbers of 32 bits")
+}
+
+private fn uuid_in(name: String, v: jsonvalue.Value) -> Bytes! {
+  let text = text_in(name, v)
+  match uuid_bytes(text) {
+    some(b) -> b
+    none -> return refused(name, "a UUID like c8edabc3-f738-4ca3-b68d-ab92a91478a3")
+  }
+}
+
+// A UUID's 16 bytes, from its text with dashes.
+fn uuid_bytes(text: String) -> Bytes? {
+  let b = match bytes_from_hex(text.replace("-", "")) {
+    some(b) -> b
+    none -> return none
+  }
+  b.len() == 16 and uuid_text(b) == text.lower() ? b : none
+}
+
+private fn binary_in(name: String, v: jsonvalue.Value) -> Value! {
+  let two = both(name, v, "base64", "subType")
+  let kind = text_in("subType", two.second)
+  let subtype = match bytes_from_hex(kind.len() == 1 ? "0{kind}" : kind) {
+    some(b) -> b.len() == 1 ? b.byte(0) : -1
+    none -> -1
+  }
+  if subtype < 0 {
+    return refused("subType", "one or two hex digits")
+  }
+  match base64.decode(text_in("base64", two.first)?) {
+    some(data) -> values.Binary(data, subtype)
+    none -> return refused("base64", "base64")
+  }
+}
+
+private type Both {
+  first: jsonvalue.Value
+  second: jsonvalue.Value
+}
+
+// The two values that the object `v` holds, and nothing else.
+private fn both(name: String, v: jsonvalue.Value, one: String, two: String) -> Both! {
+  match v {
+    Obj(f) -> match f.get(one) {
+      some(a) -> match f.get(two) {
+        some(b) -> if f.len() == 2 {
+          return Both(a, b)
+        }
+        none -> {}
+      }
+      none -> {}
+    }
+    _ -> {}
+  }
+  return refused(name, "an object with {one} and {two}")
+}

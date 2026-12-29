@@ -1,0 +1,489 @@
+/*
+  bson/writing.bx: values as BSON. An inner part of the mongodb package: use
+  `import mongodb`.
+
+  Everything goes into one list of bytes, which only the functions of `Out`
+  add to. What can't be written is noted in `wrong`, and whoever asked for the
+  bytes gets it as a failure.
+*/
+
+import math
+import time
+import bson.bits.{hex_digit}
+import bson.decimals.{Decimal128}
+import bson.extended.{uuid_bytes}
+import bson.ids.{new_id}
+import bson.reading.{
+  ARRAY,
+  BINARY,
+  BOOL,
+  CODE,
+  DOUBLE,
+  EXACT,
+  ID,
+  INT32,
+  INT64,
+  MAX_KEY,
+  MIN_KEY,
+  MOMENT,
+  NESTED,
+  NULL,
+  POINTER,
+  REGEX,
+  SCOPED_CODE,
+  SYMBOL,
+  TEXT,
+  TIMESTAMP,
+  UNDEFINED,
+}
+import bson.values.{Doc, Value}
+
+// Documents and lists inside each other, at most. (The server takes 180.)
+let DEEPEST = 200
+
+type Out {
+  bytes: List[Byte] = []
+
+  // Why it can't be written: "" while all is well.
+  wrong: String = ""
+  depth: Int = 0
+
+  // The next document is one to insert: it gets an `_id` if it has none.
+  // `ids` says where each one is: the byte of its kind.
+  fresh: Bool = false
+  ids: List[Int] = []
+
+  // ================================================================ numbers and texts without a name
+
+  @inline
+  var fn int32(self, n: Int) {
+    self.bytes.push(n & 255)
+    self.bytes.push((n >> 8) & 255)
+    self.bytes.push((n >> 16) & 255)
+    self.bytes.push((n >> 24) & 255)
+  }
+
+  @inline
+  var fn int64(self, n: Int) {
+    self.int32(n)
+    self.int32(n >> 32)
+  }
+
+  // A length, the bytes, a zero.
+  @inline
+  var fn words(self, s: String) {
+    self.int32(s.len() + 1)
+    self.bytes.append(s.to_bytes())
+    self.bytes.push(0)
+  }
+
+  // Text that ends at its first zero, so it can't hold one.
+  var fn until_zero(self, s: String, what: String) {
+    if s.contains("\0") {
+      self.refuse("{what} can't hold a zero byte")
+    }
+    self.bytes.append(s.to_bytes())
+    self.bytes.push(0)
+  }
+
+  var fn refuse(self, why: String) {
+    if self.wrong == "" {
+      self.wrong = why
+    }
+  }
+
+  // The 12 bytes of an id.
+  var fn id_bytes(self, hex: String) {
+    if hex.len() != 24 {
+      self.refuse("an ObjectId is 24 hex digits")
+      return
+    }
+    for i in 0..12 {
+      let high = hex_digit(hex.byte(i * 2))
+      let low = hex_digit(hex.byte(i * 2 + 1))
+      if high < 0 or low < 0 {
+        self.refuse("an ObjectId is 24 hex digits")
+        return
+      }
+      self.bytes.push(high * 16 + low)
+    }
+  }
+
+  // ================================================================ documents and lists
+
+  // Where a document begins: `close` writes its length there.
+  var fn open(self) -> Int {
+    self.depth += 1
+    if self.depth > DEEPEST {
+      self.refuse("more than {DEEPEST} documents inside each other")
+    }
+    let at = self.bytes.len()
+    self.int32(0)
+    at
+  }
+
+  var fn close(self, at: Int) {
+    self.bytes.push(0)
+    self.depth -= 1
+    let n = self.bytes.len() - at
+    self.bytes[at] = n & 255
+    self.bytes[at + 1] = (n >> 8) & 255
+    self.bytes[at + 2] = (n >> 16) & 255
+    self.bytes[at + 3] = (n >> 24) & 255
+  }
+
+  // ================================================================ a name and its value
+
+  // The kind of a value, and its name. A name with a zero byte would end
+  // early, and what comes after it would be read as a value.
+  var fn key(self, kind: Int, name: String) {
+    self.bytes.push(kind)
+    if name.contains("\0") {
+      self.refuse("a name can't hold a zero byte")
+    }
+    self.bytes.append(name.to_bytes())
+    self.bytes.push(0)
+  }
+
+  // A name that the program wrote, or a number: it has no zero.
+  @inline
+  var fn known(self, kind: Int, name: String) {
+    self.bytes.push(kind)
+    self.bytes.append(name.to_bytes())
+    self.bytes.push(0)
+  }
+
+  // Item `i` of a list: its name is its number.
+  var fn item(self, kind: Int, i: Int) {
+    self.bytes.push(kind)
+    if i < 10 {
+      self.bytes.push(48 + i)
+    } else if i < 100 {
+      self.bytes.push(48 + i / 10)
+      self.bytes.push(48 + i % 10)
+    } else {
+      self.bytes.append("{i}".to_bytes())
+    }
+    self.bytes.push(0)
+  }
+
+  var fn int(self, name: String, n: Int) {
+    if n >= -2147483648 and n <= 2147483647 {
+      self.known(INT32, name)
+      self.int32(n)
+    } else {
+      self.known(INT64, name)
+      self.int64(n)
+    }
+  }
+
+  // `long`: always in 64 bits.
+  var fn whole(self, name: String, n: Int, long: Bool) {
+    if long {
+      self.long(name, n)
+    } else {
+      self.int(name, n)
+    }
+  }
+
+  var fn long(self, name: String, n: Int) {
+    self.known(INT64, name)
+    self.int64(n)
+  }
+
+  var fn float(self, name: String, x: Float) {
+    self.known(DOUBLE, name)
+    self.int64(math.float_bits(x))
+  }
+
+  var fn bool(self, name: String, on: Bool) {
+    self.known(BOOL, name)
+    self.bytes.push(on ? 1 : 0)
+  }
+
+  var fn string(self, name: String, s: String) {
+    self.known(TEXT, name)
+    self.words(s)
+  }
+
+  var fn binary(self, name: String, b: Bytes, subtype: Int) {
+    self.known(BINARY, name)
+    self.binary_bytes(b, subtype)
+  }
+
+  var fn moment(self, name: String, t: time.Time) {
+    self.known(MOMENT, name)
+    self.int64(t.unix_ms())
+  }
+
+  var fn exact(self, name: String, d: Decimal) {
+    let n = Decimal128.of(d)
+    self.known(EXACT, name)
+    self.int64(n.low)
+    self.int64(n.high)
+  }
+
+  var fn id(self, name: String, hex: String) {
+    self.known(ID, name)
+    self.id_bytes(hex)
+  }
+
+  var fn no_value(self, name: String) {
+    self.known(NULL, name)
+  }
+
+  // ---------------------------------------------------------------- the `_id` of a document to insert
+
+  // The next value is that `_id`.
+  var fn noted_id(self, fresh: Bool) {
+    if fresh {
+      self.ids.push(self.bytes.len())
+    }
+  }
+
+  var fn new_id(self) {
+    self.noted_id(true)
+    self.id("_id", new_id().hex)
+  }
+
+  // The id: a new one when it's empty and the document is one to insert,
+  // nothing when it's empty and isn't.
+  var fn id_or_new(self, name: String, hex: String, fresh: Bool) {
+    if hex != "" {
+      self.noted_id(fresh)
+      self.id(name, hex)
+    } else if fresh {
+      self.new_id()
+    }
+  }
+
+  // ---------------------------------------------------------------- texts that are kept as something else
+
+  var fn id_or_null(self, name: String, hex: String) {
+    if hex == "" {
+      self.no_value(name)
+    } else {
+      self.id(name, hex)
+    }
+  }
+
+  var fn uuid(self, name: String, text: String) {
+    match uuid_bytes(text) {
+      some(b) -> self.binary(name, b, 4)
+      none -> self.refuse("the field {name} must be a UUID like c8edabc3-f738-4ca3-b68d-ab92a91478a3")
+    }
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  var fn strings(self, name: String, items: List[String]) {
+    self.known(ARRAY, name)
+    let at = self.open()
+    for i in 0..items.len() {
+      self.item(TEXT, i)
+      self.words(items[i])
+    }
+    self.close(at)
+  }
+
+  var fn all_bytes(self, name: String, items: List[Bytes]) {
+    self.known(ARRAY, name)
+    let at = self.open()
+    for i in 0..items.len() {
+      self.item(BINARY, i)
+      self.binary_bytes(items[i], 0)
+    }
+    self.close(at)
+  }
+
+  var fn hex_ids(self, name: String, items: List[String]) {
+    self.known(ARRAY, name)
+    let at = self.open()
+    for i in 0..items.len() {
+      self.item(ID, i)
+      self.id_bytes(items[i])
+    }
+    self.close(at)
+  }
+
+  // Forgets the value called `name` that was written from `before` on, when
+  // it's empty: null, false, 0, "", or a list or a document of nothing.
+  var fn drop_empty(self, before: Int, name: String) {
+    let start = before + name.len() + 2
+    if self.bytes.len() < start {
+      return
+    }
+    let kind = self.bytes[before]
+    var empty = kind == NULL
+    if kind == INT32 or kind == INT64 or kind == DOUBLE or kind == BOOL {
+      empty = true
+      for i in start..self.bytes.len() {
+        if self.bytes[i] != 0 {
+          empty = false
+        }
+      }
+    } else if kind == TEXT or kind == NESTED or kind == ARRAY or kind == BINARY {
+      empty = self.bytes.len() - start == 5
+    }
+    if empty {
+      self.bytes.truncate(before)
+    }
+  }
+
+  // A document that is BSON already.
+  var fn raw(self, name: String, doc: Bytes) {
+    self.known(NESTED, name)
+    self.bytes.append(doc)
+  }
+
+  // ================================================================ any value
+
+  var fn value(self, name: String, v: Value) {
+    self.key(kind_of(v), name)
+    self.content(v)
+  }
+
+  // The names and values of a document that is open already.
+  var fn fields(self, d: Doc) {
+    for i in 0..d.names.len() {
+      self.value(d.names[i], d.values[i])
+    }
+  }
+
+  var fn doc(self, d: Doc) {
+    let at = self.open()
+    // (Too deep: what's inside would only be more of it.)
+    if self.wrong == "" {
+      self.fields(d)
+    }
+    self.close(at)
+  }
+
+  var fn binary_bytes(self, b: Bytes, subtype: Int) {
+    if subtype < 0 or subtype > 255 {
+      self.refuse("the subtype of bytes is from 0 to 255, not {subtype}")
+    }
+    let old = subtype == 2
+    self.int32(old ? b.len() + 4 : b.len())
+    self.bytes.push(subtype & 255)
+    if old {
+      self.int32(b.len())
+    }
+    self.bytes.append(b)
+  }
+
+  // A value without its kind and its name.
+  var fn content(self, v: Value) {
+    match v {
+      Text(s) -> self.words(s)
+      Int32(n) -> {
+        if n < -2147483648 or n > 2147483647 {
+          self.refuse("{n} doesn't fit an Int32")
+        }
+        self.int32(n)
+      }
+      Int64(n) -> self.int64(n)
+      Double(x) -> self.int64(math.float_bits(x))
+      Bool(on) -> self.bytes.push(on ? 1 : 0)
+      Oid(id) -> self.id_bytes(id.hex)
+      Moment(ms) -> self.int64(ms)
+      Nested(d) -> self.doc(d)
+      Array(items) -> {
+        let at = self.open()
+        if self.wrong == "" {
+          for i in 0..items.len() {
+            self.item(kind_of(items[i]), i)
+            self.content(items[i])
+          }
+        }
+        self.close(at)
+      }
+      Binary(b, subtype) -> self.binary_bytes(b, subtype)
+      Exact(n) -> {
+        self.int64(n.low)
+        self.int64(n.high)
+      }
+      Regex(pattern, options) -> {
+        self.until_zero(pattern, "a pattern")
+        self.until_zero(in_order(options), "a pattern's options")
+      }
+      Timestamp(seconds, order) -> {
+        self.int32(order)
+        self.int32(seconds)
+      }
+      Code(s) -> self.words(s)
+      Symbol(s) -> self.words(s)
+      ScopedCode(s, scope) -> {
+        let at = self.bytes.len()
+        self.int32(0)
+        self.words(s)
+        self.doc(scope)
+        let n = self.bytes.len() - at
+        self.bytes[at] = n & 255
+        self.bytes[at + 1] = (n >> 8) & 255
+        self.bytes[at + 2] = (n >> 16) & 255
+        self.bytes[at + 3] = (n >> 24) & 255
+      }
+      Pointer(namespace, id) -> {
+        self.words(namespace)
+        self.id_bytes(id.hex)
+      }
+      Null, MinKey, MaxKey, Undefined -> {}
+    }
+  }
+
+  // ================================================================ the end
+
+  // The bytes, or why there are none.
+  fn done(self) -> Bytes! {
+    if self.wrong != "" {
+      return Invalid("mongodb: this can't be written: {self.wrong}")
+    }
+    self.bytes.to_bytes()
+  }
+}
+
+fn bytes_of(d: Doc) -> Bytes! {
+  var w = Out()
+  w.doc(d)
+  w.done()
+}
+
+fn kind_of(v: Value) -> Int {
+  match v {
+    Text(_) -> TEXT
+    Int32(_) -> INT32
+    Int64(_) -> INT64
+    Double(_) -> DOUBLE
+    Bool(_) -> BOOL
+    Oid(_) -> ID
+    Moment(_) -> MOMENT
+    Nested(_) -> NESTED
+    Array(_) -> ARRAY
+    Null -> NULL
+    Binary(_, _) -> BINARY
+    Exact(_) -> EXACT
+    Regex(_, _) -> REGEX
+    Timestamp(_, _) -> TIMESTAMP
+    Code(_) -> CODE
+    ScopedCode(_, _) -> SCOPED_CODE
+    MinKey -> MIN_KEY
+    MaxKey -> MAX_KEY
+    Undefined -> UNDEFINED
+    Symbol(_) -> SYMBOL
+    Pointer(_, _) -> POINTER
+  }
+}
+
+// A pattern's options are kept in the order of the alphabet.
+fn in_order(options: String) -> String {
+  if options.len() < 2 {
+    return options
+  }
+  var letters: List[Int] = []
+  for i in 0..options.len() {
+    letters.push(options.byte(i))
+  }
+  letters.sort()
+  String.from_bytes(letters) ?? options
+}

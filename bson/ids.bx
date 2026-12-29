@@ -1,0 +1,89 @@
+/*
+  bson/ids.bx: ObjectId, the id that MongoDB gives a document, and UUIDs. An
+  inner part of the mongodb package: use `import mongodb`.
+
+  An ObjectId is 12 bytes: the second it was made (4), five bytes that differ
+  for each program (5), and a counter (3). So ids sort by the time they were
+  made, and programs don't need to ask each other.
+*/
+
+import crypto
+import time
+import bson.bits.{bytes_from_hex, hex_digit}
+
+// The place of a program's id maker: see `new_id`.
+let MAKERS = "mongodb: new ids"
+
+// 24 hex digits. `mongodb.id(text)` checks them.
+type ObjectId {
+  hex: String = ""
+
+  fn text(self) -> String {
+    self.hex
+  }
+
+  // The second it was made.
+  fn time(self) -> time.Time {
+    time.from_unix((bytes_from_hex(self.hex.slice(0, 8)) ?? ZERO.to_bytes()).uint32_be(0))
+  }
+
+  // Whether it's 24 hex digits.
+  fn valid(self) -> Bool {
+    is_id(self.hex)
+  }
+}
+
+let ZERO = "\0\0\0\0"
+
+fn is_id(text: String) -> Bool {
+  if text.len() != 24 {
+    return false
+  }
+  for i in 0..24 {
+    if hex_digit(text.byte(i)) < 0 {
+      return false
+    }
+  }
+  true
+}
+
+// An id from its text: Invalid when it isn't 24 hex digits.
+fn id(text: String) -> ObjectId! {
+  if not is_id(text) {
+    return Invalid("mongodb: an ObjectId is 24 hex digits, and this text isn't", {"id": "must be 24 hex digits"})
+  }
+  ObjectId(text.lower())
+}
+
+// What makes ids: five random bytes and the counter.
+type Maker {
+  unique: String
+  count: Int
+}
+
+/*
+  A new id. The program keeps its maker in a channel, and whoever makes an id
+  takes it out and puts it back. When somebody else has it, a second maker is
+  made, with random bytes of its own: nobody waits, and no id comes twice.
+*/
+fn new_id() -> ObjectId {
+  let makers: Channel[Maker] = channel_named(MAKERS)
+  let maker = makers.receive_within(0).value() ?? new_maker()
+  let count = (maker.count + 1) & 0xFF_FFFF
+  makers.send(Maker(maker.unique, count))
+  ObjectId(hex_of(time.now().unix(), 4) + maker.unique + hex_of(count, 3))
+}
+
+private fn new_maker() -> Maker {
+  let random = crypto.random_bytes(9)
+  Maker(random.slice(0, 5).hex(), random.uint32_be(5) & 0xFF_FFFF)
+}
+
+// The lowest `size` bytes of `n` in hex.
+private fn hex_of(n: Int, size: Int) -> String {
+  var b: List[Byte] = []
+  for i in 0..size {
+    b.push((n >> ((size - 1 - i) * 8)) & 255)
+  }
+  b.to_bytes().hex()
+}

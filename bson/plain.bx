@@ -1,0 +1,83 @@
+/*
+  bson/plain.bx: documents as plain JSON, for a web page, another program, or a
+  type that json.decode fills. An inner part of the mongodb package.
+
+  An id is its 24 hex digits, a date its ISO text, bytes are base64, and a
+  Decimal128 is a number. The way back can't know what was what.
+*/
+
+import base64
+import json
+import bson.dates
+import bson.extended.{quoted, read_doc}
+import bson.values.{Doc, Value, uuid_text}
+
+fn json_of(v: Value) -> String {
+  add(v, []).join("")
+}
+
+private fn add(v: Value, given: List[String]) -> List[String] {
+  var out = given
+  match v {
+    Nested(d) -> {
+      out.push("\{")
+      for i in 0..d.names.len() {
+        out.push("{i > 0 ? "," : ""}{quoted(d.names[i])}:")
+        out = add(d.values[i], out)
+      }
+      out.push("\}")
+    }
+    Array(items) -> {
+      out.push("[")
+      for i in 0..items.len() {
+        if i > 0 {
+          out.push(",")
+        }
+        out = add(items[i], out)
+      }
+      out.push("]")
+    }
+    Null, Undefined, MinKey, MaxKey -> out.push("null")
+    Bool(on) -> out.push("{on}")
+    Int32(n) -> out.push("{n}")
+    Int64(n) -> out.push("{n}")
+    Double(x) -> out.push(finite(x) ? "{x}" : "null")
+    Exact(n) -> out.push(n.is_nan() or n.is_infinite() ? "null" : n.text())
+    Timestamp(seconds, _) -> out.push("{seconds}")
+    _ -> out.push(quoted(unquoted(v)))
+  }
+  out
+}
+
+private fn finite(x: Float) -> Bool {
+  not x.is_nan() and x.abs() <= 1.7976931348623157e308
+}
+
+// A value as text for people, without quotes around it.
+fn unquoted(v: Value) -> String {
+  match v {
+    Text(s) -> s
+    Symbol(s) -> s
+    Code(s) -> s
+    ScopedCode(s, _) -> s
+    Oid(id) -> id.hex
+    Pointer(_, id) -> id.hex
+    Moment(ms) -> dates.iso(ms) ?? "{ms}"
+    Binary(data, subtype) -> subtype == 4 and data.len() == 16 ? uuid_text(data) : base64.encode(data)
+    Regex(pattern, options) -> "/{pattern}/{options}"
+    Exact(n) -> n.text()
+    _ -> json_of(v)
+  }
+}
+
+// ================================================================ types that json.decode fills
+
+fn filled[T](d: Doc) -> T! {
+  json.decode(json_of(values.Nested(d)))
+}
+
+// Any value that json.encode takes, as a document: Invalid when it isn't an
+// object.
+fn doc_from(value: Json) -> Doc! {
+  read_doc(value)
+}

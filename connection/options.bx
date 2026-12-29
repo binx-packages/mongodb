@@ -1,0 +1,388 @@
+/*
+  connection/options.bx: every choice of a client, with names for the known
+  ones. An inner part of the mongodb package: use `import mongodb`.
+*/
+
+import bson.values.{Doc}
+import connection.watching.{Hooks}
+
+// ================================================================ reading
+
+// Which members of a replica set a read may go to.
+enum ReadMode {
+  // The one that takes the writes.
+  Primary = "primary"
+
+  // The primary; a secondary when there is none.
+  PrimaryPreferred = "primaryPreferred"
+
+  // A copy, never the primary: what it answers can be a little old.
+  Secondary = "secondary"
+
+  // A secondary; the primary when there is none.
+  SecondaryPreferred = "secondaryPreferred"
+
+  // The one that answers fastest, whatever it is.
+  Nearest = "nearest"
+}
+
+/*
+  Where reads go.
+
+    - `mode`: which kind of member
+    - `tags`: only members with one of these sets of tags. They're tried in
+      order: the first set that some member has decides, and an empty Map fits
+      every member
+    - `max_staleness_seconds`: only copies at most this far behind (90 or
+      more); -1 for no limit
+*/
+type ReadPreference {
+  mode: ReadMode = Primary
+  tags: List[Map[String, String]] = []
+  max_staleness_seconds: Int = -1
+
+  // What the server is told, and what "?readPreference=" says.
+  fn as_doc(self) -> Doc {
+    var d = Doc().with("mode", self.mode.text())
+    if self.tags.len() > 0 {
+      var sets: List[Doc] = []
+      for set in self.tags {
+        var one = Doc()
+        for name in set.keys() {
+          one.put(name, set[name] ?? "")
+        }
+        sets.push(one)
+      }
+      d.put("tags", sets)
+    }
+    if self.max_staleness_seconds > 0 {
+      d.put("maxStalenessSeconds", self.max_staleness_seconds)
+    }
+    d
+  }
+
+  // What can't be asked.
+  fn checked(self) -> ! {
+    if self.mode == Primary and (self.tags.len() > 0 or self.max_staleness_seconds > 0) {
+      return Invalid("mongodb: tags and max_staleness_seconds choose among copies: with them, the read preference can't be \"primary\"")
+    }
+    if self.max_staleness_seconds != -1 and self.max_staleness_seconds < 90 {
+      return Invalid("mongodb: max_staleness_seconds is 90 or more, or -1 for no limit, not {self.max_staleness_seconds}")
+    }
+  }
+}
+
+// How sure a read is of what it gives.
+enum ReadLevel {
+  // Whatever the server is set to.
+  ServerDefault = "default"
+
+  // The newest the member has, even if the set may still lose it.
+  Local = "local"
+
+  // Like Local, without waiting for shards that are moving documents.
+  Available = "available"
+
+  // Only what most members have: it can't be lost.
+  Majority = "majority"
+
+  // What most members have, and nothing newer exists: slower.
+  Linearizable = "linearizable"
+
+  // Everything as it was at one moment.
+  Snapshot = "snapshot"
+}
+
+// ================================================================ writing
+
+/*
+  When a write counts as done.
+
+    - `w`: "majority", a number of members ("0" doesn't wait for any answer),
+      or the name of a rule kept in the replica set; "" for the server's own
+    - `journal`: also written to the journal on disk
+    - `timeout_ms`: how long to wait for the other members; 0 for no limit
+*/
+type WriteConcern {
+  w: String = ""
+  journal: Bool? = none
+  timeout_ms: Int = 0
+
+  fn is_default(self) -> Bool {
+    self == WriteConcern()
+  }
+
+  // Whether the server answers at all.
+  fn answered(self) -> Bool {
+    self.w != "0" or (self.journal ?? false)
+  }
+
+  fn checked(self) -> ! {
+    if self.w == "0" and (self.journal ?? false) {
+      return Invalid("mongodb: a write concern of \"0\" doesn't wait for an answer, so it can't wait for the journal")
+    }
+    if self.timeout_ms < 0 {
+      return Invalid("mongodb: the timeout of a write concern is 0 or more, not {self.timeout_ms}")
+    }
+    match self.w.to_int() {
+      some(n) -> {
+        if n < 0 {
+          return Invalid("mongodb: a write concern waits for 0 members or more, not {n}")
+        }
+      }
+      none -> {}
+    }
+  }
+
+  fn as_doc(self) -> Doc {
+    var d = Doc()
+    if self.w != "" {
+      match self.w.to_int() {
+        some(n) -> d.put("w", n)
+        none -> d.put("w", self.w)
+      }
+    }
+    match self.journal {
+      some(on) -> d.put("j", on)
+      none -> {}
+    }
+    if self.timeout_ms > 0 {
+      d.put("wtimeout", self.timeout_ms)
+    }
+    d
+  }
+}
+
+// ================================================================ the connection
+
+// How messages are made smaller on the way.
+enum Compressor {
+  Zstd = "zstd"
+  Snappy = "snappy"
+  Zlib = "zlib"
+}
+
+// How to say who we are.
+enum Mechanism {
+  // What the server and the user have in common: SCRAM-SHA-256, or
+  // SCRAM-SHA-1 for an old user.
+  Agreed = ""
+  ScramSha256 = "SCRAM-SHA-256"
+  ScramSha1 = "SCRAM-SHA-1"
+
+  // The certificate of the TLS connection.
+  X509 = "MONGODB-X509"
+
+  // The password as it is, for a server that asks LDAP. Only inside TLS.
+  Plain = "PLAIN"
+
+  // An identity of Amazon's cloud.
+  Aws = "MONGODB-AWS"
+
+  // A token of an identity provider.
+  Oidc = "MONGODB-OIDC"
+}
+
+// Where the token of MONGODB-OIDC comes from.
+enum TokenSource {
+  // The function `oidc_token` of the settings.
+  FromFunction = ""
+  Azure = "azure"
+  Gcp = "gcp"
+  Kubernetes = "k8s"
+
+  // A file, whose path is in OIDC_TOKEN_FILE.
+  TokenFile = "test"
+}
+
+// How the servers are watched.
+enum Watching {
+  // Streaming, except in functions as a service, where the program sleeps.
+  AutoWatch = "auto"
+
+  // The server tells at once when something changes.
+  Stream = "stream"
+
+  // We ask every `heartbeat_ms`.
+  Poll = "poll"
+}
+
+/*
+  The versioned API: the server keeps answering as in this version, whatever
+  is installed. `strict` refuses commands outside it, `deprecation_errors` those
+  that will leave it.
+*/
+type ServerApi {
+  version: String = "1"
+  strict: Bool = false
+  deprecation_errors: Bool = false
+}
+
+// A server's place.
+type Host {
+  name: String
+  port: Int = 27017
+
+  fn text(self) -> String {
+    self.name.contains(":") and not self.name.starts_with("/") ? "[{self.name}]:{self.port}" : "{self.name}:{self.port}"
+  }
+}
+
+// ================================================================ the whole
+
+/*
+  Everything a client can be told. `mongodb.settings(uri)` makes one from a
+  connection string; change what you like and give it to
+  `mongodb.connect_with`. Times are in milliseconds.
+*/
+type Settings {
+  // ---------------------------------------------------------------- where
+
+  hosts: List[Host] = []
+
+  // The name of a "mongodb+srv://" address, whose servers DNS lists. "" for
+  // none.
+  srv_name: String = ""
+  srv_service: String = "mongodb"
+
+  // At most this many of the servers DNS lists, chosen at random; 0 for all.
+  srv_max_hosts: Int = 0
+
+  // The servers of the list must be in this domain; "" for the domain of
+  // `srv_name`.
+  srv_allowed_suffix: String = ""
+
+  // The database of the address, that `client.default_database()` gives.
+  database: String = ""
+
+  // The name of the replica set; "" to find out.
+  replica_set: String = ""
+
+  // Only this one server, whatever it is.
+  direct: Bool = false
+
+  // The address is a load balancer's.
+  load_balanced: Bool = false
+
+  // ---------------------------------------------------------------- who
+
+  user: String = ""
+  #[Sensitive]
+  password: String = ""
+  auth_source: String = ""
+  mechanism: Mechanism = Agreed
+
+  // MONGODB-AWS: the token of temporary keys. Without a user, the keys are
+  // looked for where AWS's own programs look.
+  #[Sensitive]
+  aws_token: String = ""
+  aws_region: String = "us-east-1"
+
+  // MONGODB-OIDC: where the token comes from, whom it's for, and the function
+  // that gives one, when it's yours: it gets the milliseconds it has.
+  oidc_source: TokenSource = FromFunction
+  oidc_resource: String = ""
+  oidc_token: (fn(Int) -> String!)? = none
+
+  // The servers a token may be sent to: names, or "*.example.ca".
+  oidc_hosts: List[String] = [
+    "*.mongodb.net",
+    "*.mongodb-qa.net",
+    "*.mongodb-dev.net",
+    "*.mongodbgov.net",
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "*.mongo.com",
+  ]
+
+  // ---------------------------------------------------------------- encryption
+
+  tls: Bool = false
+
+  // Files in PEM: the authorities to trust ("" for the system's), and this
+  // program's certificate with its key.
+  tls_ca_file: String = ""
+  tls_certificate_key_file: String = ""
+
+  // ---------------------------------------------------------------- the pools
+
+  // Connections to each server, at most (0: as many as asked for) and at
+  // least.
+  max_pool_size: Int = 100
+  min_pool_size: Int = 0
+
+  // Connections being opened to one server at once.
+  max_connecting: Int = 2
+
+  // A connection that nobody used for this long is closed; 0 for never.
+  max_idle_ms: Int = 0
+
+  // Waiting for a free connection, at most; 0 for as long as it takes.
+  wait_queue_ms: Int = 0
+
+  // A connection that rested longer than this is looked at before it's used.
+  check_idle_ms: Int = 1000
+
+  // ---------------------------------------------------------------- time
+
+  connect_ms: Int = 10_000
+
+  // One answer, at most; 0 for no limit. `timeout_ms` is the better one.
+  socket_ms: Int = 0
+
+  // A whole operation, with every try; 0 for no limit.
+  timeout_ms: Int = 0
+  selection_ms: Int = 30_000
+  heartbeat_ms: Int = 10_000
+
+  // Servers this much slower than the fastest are used too.
+  local_threshold_ms: Int = 15
+  watching: Watching = AutoWatch
+
+  // How often the DNS list is read again, at least (60 seconds or more).
+  srv_rescan_ms: Int = 60_000
+
+  // ---------------------------------------------------------------- the messages
+
+  compressors: List[Compressor] = []
+
+  // 0 to 9; -1 for the usual.
+  zlib_level: Int = -1
+  zstd_level: Int = 3
+  app_name: String = ""
+
+  // The largest message a server may send, in bytes.
+  max_message: Int = 50_000_000
+
+  // Documents inside each other, at most, in what a server sends.
+  max_depth: Int = 200
+  api: ServerApi? = none
+
+  // ---------------------------------------------------------------- what operations do by themselves
+
+  read: ReadPreference = ReadPreference()
+  read_level: ReadLevel = ServerDefault
+
+  // A level that this package has no name for.
+  read_level_named: String = ""
+  write: WriteConcern = WriteConcern()
+  retry_reads: Bool = true
+  retry_writes: Bool = true
+
+  // Tries again when a server says that it's overloaded, at most.
+  overload_retries: Int = 2
+  overload_other_server: Bool = false
+
+  // ---------------------------------------------------------------- through a proxy (SOCKS5)
+
+  proxy_host: String = ""
+  proxy_port: Int = 1080
+  proxy_user: String = ""
+  #[Sensitive]
+  proxy_password: String = ""
+
+  // ---------------------------------------------------------------- who is told
+
+  hooks: Hooks = Hooks()
+}

@@ -1,0 +1,43 @@
+import time
+import mongodb.{Document, Id, Many, One}
+
+enum Status {
+  Open = "open"
+  Closed = "closed"
+}
+
+#[Document]
+type Address {
+  street: String = ""
+  since: time.Time? = none
+}
+
+#[Document(collection: "cafes")]
+type Cafe {
+  #[Id]
+  id: String = ""
+  name: String = ""
+  seats: Int = 0
+  price: Decimal = 1.50
+  status: Status = Open
+
+  #[One]
+  address: Address = Address()
+
+  #[Many]
+  others: List[Address] = []
+
+  #[One]
+  old: Address? = none
+  tags: List[String] = []
+  counts: Map[String, Int] = {}
+  owner: mongodb.ObjectId = mongodb.ObjectId()
+  extra: mongodb.Value = mongodb.Null
+}
+
+fn test_a() -> ! {
+  let c = Cafe(name: "Olimpico", seats: 40, others: [Address("a"), Address("b")], old: Address("c"), tags: ["x"], counts: {"a": 5})
+  print(c.to_doc().text())
+  let back = Cafe.from_doc(c.to_doc())
+  assert_eq(back, c)
+}

@@ -1,0 +1,282 @@
+/*
+  bson/decimals.bx: Decimal128, the decimal number of MongoDB (IEEE 754-2008).
+  An inner part of the mongodb package: use `import mongodb`.
+
+  It has up to 34 digits and an exponent, so 19.99 is exactly 19.99. The 128
+  bits are kept in two Ints: a sign, 14 bits of exponent, 113 of digits.
+*/
+
+import math
+
+// The exponent is written with this much added.
+let BIAS = 6176
+
+// The largest and the smallest exponent.
+let MOST = 6111
+let LEAST = -6176
+
+let DIGITS = 34
+let BILLION = 1_000_000_000
+
+type Decimal128 {
+  high: Int = 0x3040_0000_0000_0000
+  low: Int = 0
+
+  // A Decimal as a Decimal128. (One with more than 34 digits is rounded.)
+  fn of(d: Decimal) -> Decimal128 {
+    let text = "{d}"
+    parse(text) catch _ {
+      parse(rounded(text)) catch _ { Decimal128() }
+    }
+  }
+
+  // From its text: "19.99", "-1.5E+3", "Infinity", "NaN". Invalid when it
+  // isn't a number, or has more than 34 digits.
+  fn from(text: String) -> Decimal128! {
+    parse(text)
+  }
+
+  fn is_nan(self) -> Bool {
+    (self.high >> 58) & 0x1F == 0x1F
+  }
+
+  fn is_infinite(self) -> Bool {
+    (self.high >> 58) & 0x1F == 0x1E
+  }
+
+  // The number as text: "19.99", "1.5E+20", "NaN", "-Infinity".
+  fn text(self) -> String {
+    let sign = self.high < 0 ? "-" : ""
+    if self.is_nan() {
+      return "NaN"
+    }
+    if self.is_infinite() {
+      return "{sign}Infinity"
+    }
+
+    let parts = self.parts()
+    let digits = parts.digits
+    let n = digits.len()
+    let point = n - 1 + parts.exponent
+
+    // Very small and very large numbers are written with an exponent.
+    if parts.exponent > 0 or point < -6 {
+      let rest = n > 1 ? ".{digits.slice(1, n)}" : ""
+      return "{sign}{digits.slice(0, 1)}{rest}E{point >= 0 ? "+" : ""}{point}"
+    }
+    "{sign}{plain_digits(digits, parts.exponent)}"
+  }
+
+  // As a Decimal: none for NaN, an infinity, or a number that a Decimal
+  // can't hold.
+  fn decimal(self) -> Decimal? {
+    if self.is_nan() or self.is_infinite() {
+      return none
+    }
+    let parts = self.parts()
+    if parts.exponent < -DIGITS or parts.exponent > DIGITS {
+      return none
+    }
+    "{self.high < 0 ? "-" : ""}{plain_digits(parts.digits, parts.exponent)}".to_decimal()
+  }
+
+  // As the nearest Float.
+  fn float(self) -> Float? {
+    if self.is_nan() {
+      return 0.0 / zero()
+    }
+    if self.is_infinite() {
+      return (self.high < 0 ? -1.0 : 1.0) / zero()
+    }
+    self.text().to_float()
+  }
+
+  // Its digits, without zeros in front, and its exponent.
+  private fn parts(self) -> Parts {
+    // Digits that begin with binary 11 would be more than 34: they count as 0.
+    if (self.high >> 61) & 3 == 3 {
+      return Parts("0", ((self.high >> 47) & 0x3FFF) - BIAS)
+    }
+
+    let exponent = ((self.high >> 49) & 0x3FFF) - BIAS
+    var words = [
+      (self.high >> 32) & 0x1_FFFF,
+      self.high & 0xFFFF_FFFF,
+      (self.low >> 32) & 0xFFFF_FFFF,
+      self.low & 0xFFFF_FFFF,
+    ]
+
+    // Nine digits at a time, from the last ones.
+    var groups: List[String] = []
+    for _ in 0..4 {
+      var rest = 0
+      for i in 0..4 {
+        let here = (rest << 32) | words[i]
+        words[i] = here / BILLION
+        rest = here % BILLION
+      }
+      groups.push("{rest}".pad_left(9, "0"))
+    }
+    groups.reverse()
+
+    let all = groups.join("")
+    var first = 0
+    while first < all.len() - 1 and all.byte(first) == 48 {
+      first += 1
+    }
+    let digits = all.slice(first, all.len())
+    Parts(digits.len() > DIGITS ? "0" : digits, exponent)
+  }
+}
+
+private type Parts {
+  digits: String
+  exponent: Int
+}
+
+private fn zero() -> Float {
+  0.0
+}
+
+// 1999 and -2 are "19.99"; 5 and 2 are "500".
+private fn plain_digits(digits: String, exponent: Int) -> String {
+  if exponent >= 0 {
+    return digits == "0" ? "0" : digits + "0".repeat(exponent)
+  }
+  let whole = digits.len() + exponent
+  if whole <= 0 {
+    return "0.{"0".repeat(-whole)}{digits}"
+  }
+  "{digits.slice(0, whole)}.{digits.slice(whole, digits.len())}"
+}
+
+// ================================================================ reading a text
+
+private fn parse(text: String) -> Decimal128! {
+  let wrong = Invalid("mongodb: \"{text.len() > 60 ? "{text.slice(0, 60)}..." : text}\" isn't a decimal number of up to 34 digits", {"decimal": "must be a number of up to 34 digits"})
+
+  var at = 0
+  var negative = false
+  if at < text.len() and (text.byte(0) == 45 or text.byte(0) == 43) {
+    negative = text.byte(0) == 45
+    at = 1
+  }
+  let sign = negative ? math.rotate_left(1, 63) : 0
+
+  match text.slice(at, text.len()).lower() {
+    "nan" -> return Decimal128(0x7C00_0000_0000_0000 | sign, 0)
+    "inf", "infinity" -> return Decimal128(0x7800_0000_0000_0000 | sign, 0)
+    _ -> {}
+  }
+
+  // The digits, and how many come after the point.
+  var digits: List[Byte] = []
+  var seen = false
+  var pointed = false
+  var after = 0
+  while at < text.len() {
+    let c = text.byte(at)
+    if c >= 48 and c <= 57 {
+      seen = true
+      if digits.len() > 0 or c != 48 {
+        digits.push(c)
+      }
+      if pointed {
+        after += 1
+      }
+    } else if c == 46 and not pointed {
+      pointed = true
+    } else {
+      break
+    }
+    at += 1
+  }
+  if not seen {
+    return wrong
+  }
+
+  var exponent = 0
+  if at < text.len() {
+    if text.byte(at) != 69 and text.byte(at) != 101 {
+      return wrong
+    }
+    let written = text.slice(at + 1, text.len())
+    if not is_exponent(written) {
+      return wrong
+    }
+    exponent = within(written)
+  }
+  exponent -= after
+
+  // Zeros at the end can become part of the exponent, and the other way
+  // around, when one of the two is too large.
+  while digits.len() > 0 and digits[digits.len() - 1] == 48 and (digits.len() > DIGITS or exponent < LEAST) {
+    digits.truncate(digits.len() - 1)
+    exponent += 1
+  }
+  if digits.len() == 0 {
+    exponent = exponent > MOST ? MOST : (exponent < LEAST ? LEAST : exponent)
+  }
+  while exponent > MOST and digits.len() < DIGITS {
+    digits.push(48)
+    exponent -= 1
+  }
+  if digits.len() > DIGITS or exponent > MOST or exponent < LEAST {
+    return wrong
+  }
+
+  // Two halves of at most 17 digits each fit an Int: first * 10^17 + second.
+  let cut = digits.len() > 17 ? digits.len() - 17 : 0
+  let first = number(digits, 0, cut)
+  let second = number(digits, cut, digits.len())
+  let tens = 100_000_000_000_000_000
+  let product = first *% tens
+  let low = product +% second
+  let carry = less_unsigned(low, product) ? 1 : 0
+  let high = math.multiply_high_unsigned(first, tens) + carry
+
+  Decimal128(sign | ((exponent + BIAS) << 49) | high, low)
+}
+
+// Whether the text is a whole number, with or without a sign.
+private fn is_exponent(text: String) -> Bool {
+  var at = text.starts_with("-") or text.starts_with("+") ? 1 : 0
+  if at == text.len() {
+    return false
+  }
+  while at < text.len() {
+    if text.byte(at) < 48 or text.byte(at) > 57 {
+      return false
+    }
+    at += 1
+  }
+  true
+}
+
+// An exponent, and never one so large that adding to it would go over.
+private fn within(text: String) -> Int {
+  let n = (text.starts_with("+") ? text.slice(1, text.len()) : text).to_int() ?? (text.starts_with("-") ? -1_000_000 : 1_000_000)
+  n > 1_000_000 ? 1_000_000 : (n < -1_000_000 ? -1_000_000 : n)
+}
+
+private fn number(digits: List[Byte], from: Int, to: Int) -> Int {
+  var n = 0
+  for i in from..to {
+    n = n * 10 + digits[i] - 48
+  }
+  n
+}
+
+private fn less_unsigned(a: Int, b: Int) -> Bool {
+  (a < b) != ((a < 0) != (b < 0))
+}
+
+// A number with too many digits, cut to 34 of them, the last one rounded.
+private fn rounded(text: String) -> String {
+  let sign = text.starts_with("-") ? "-" : ""
+  let bare = text.slice(sign.len(), text.len())
+  let point = bare.find(".") ?? bare.len()
+  let places = DIGITS - point
+  let d = bare.to_decimal() ?? 0.0
+  "{sign}{d.round(places > 0 ? places : 0)}"
+}

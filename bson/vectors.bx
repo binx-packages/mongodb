@@ -1,0 +1,110 @@
+/*
+  bson/vectors.bx: lists of numbers packed in bytes, for searches by likeness
+  (binary subtype 9). An inner part of the mongodb package.
+
+    mongodb.floats_vector([0.12, -0.5])       32 bits each
+    mongodb.small_vector([12, -7])            one byte each, -128 to 127
+    mongodb.bits_vector([true, false, true])  one bit each
+*/
+
+import math
+import bson.values.{Value}
+
+let SUBTYPE = 9
+
+let INT8 = 0x03
+let FLOAT32 = 0x27
+let BIT = 0x10
+
+enum Vector {
+  Floats(items: List[Float])
+  Small(items: List[Int])
+  Bits(items: List[Bool])
+}
+
+fn floats_vector(items: List[Float]) -> Value {
+  var b: List[Byte] = [FLOAT32, 0]
+  for x in items {
+    let bits = math.float32_bits(x)
+    b.push(bits & 255)
+    b.push((bits >> 8) & 255)
+    b.push((bits >> 16) & 255)
+    b.push((bits >> 24) & 255)
+  }
+  values.Binary(b.to_bytes(), SUBTYPE)
+}
+
+// Numbers from -128 to 127: Invalid for another one.
+fn small_vector(items: List[Int]) -> Value! {
+  var b: List[Byte] = [INT8, 0]
+  for n in items {
+    if n < -128 or n > 127 {
+      return Invalid("mongodb: a small vector holds numbers from -128 to 127, and this one has {n}")
+    }
+    b.push(n & 255)
+  }
+  values.Binary(b.to_bytes(), SUBTYPE)
+}
+
+// The first item is the highest bit of the first byte.
+fn bits_vector(items: List[Bool]) -> Value {
+  let unused = (8 - items.len() % 8) % 8
+  var b: List[Byte] = [BIT, unused]
+  var byte = 0
+  for i in 0..items.len() {
+    if items[i] {
+      byte = byte | (128 >> (i % 8))
+    }
+    if i % 8 == 7 or i == items.len() - 1 {
+      b.push(byte)
+      byte = 0
+    }
+  }
+  values.Binary(b.to_bytes(), SUBTYPE)
+}
+
+// The numbers in a binary value of subtype 9.
+fn read(data: Bytes) -> Vector! {
+  if data.len() < 2 {
+    return Invalid("mongodb: a vector has 2 bytes or more, and this one has {data.len()}")
+  }
+  let unused = data.byte(1)
+  let size = data.len() - 2
+
+  if data.byte(0) == BIT {
+    if unused > 7 or (size == 0 and unused > 0) {
+      return Invalid("mongodb: a vector of bits can't leave {unused} bits unused in {size} bytes")
+    }
+    if unused > 0 and data.byte(data.len() - 1) & ((1 << unused) - 1) != 0 {
+      return Invalid("mongodb: the unused bits of a vector must be 0")
+    }
+    var out: List[Bool] = []
+    for i in 0..size * 8 - unused {
+      out.push(data.byte(2 + i / 8) & (128 >> (i % 8)) != 0)
+    }
+    return Bits(out)
+  }
+
+  if unused != 0 {
+    return Invalid("mongodb: only a vector of bits leaves bits unused")
+  }
+  if data.byte(0) == INT8 {
+    var out: List[Int] = []
+    for i in 0..size {
+      let n = data.byte(2 + i)
+      out.push(n > 127 ? n - 256 : n)
+    }
+    return Small(out)
+  }
+  if data.byte(0) == FLOAT32 {
+    if size % 4 != 0 {
+      return Invalid("mongodb: a vector of floats has 4 bytes for each, and {size} isn't a multiple of it")
+    }
+    var out: List[Float] = []
+    for i in 0..size / 4 {
+      out.push(math.float32_from_bits(data.uint32_le(2 + i * 4)))
+    }
+    return Floats(out)
+  }
+  Invalid("mongodb: no vector has the kind {data.byte(0)}: 3 (small numbers), 39 (floats) or 16 (bits)")
+}

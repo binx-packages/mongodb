@@ -1,0 +1,157 @@
+/*
+  connection/watching.bx: who hears about what the client does. An inner part
+  of the mongodb package: use `import mongodb`.
+*/
+
+import bson.values.{Doc}
+
+// A command that is about to be sent.
+type CommandStarted {
+  // Its name ("find"), its database and what it says. For commands that carry
+  // secrets (logging in, creating users) `command` is empty.
+  name: String
+  database: String
+  command: Doc
+
+  // The number of the message; every try of an operation has its own.
+  request: Int
+
+  // The same for every command of one operation.
+  operation: Int
+  address: String
+
+  // The connection: our number for it, and the server's.
+  connection: Int
+  server_connection: Int
+}
+
+// A command that ended.
+type CommandDone {
+  name: String
+  database: String
+  request: Int
+  operation: Int
+  address: String
+  connection: Int
+  server_connection: Int
+  microseconds: Int
+
+  // The answer; empty for a command with secrets, and for one that failed.
+  reply: Doc
+
+  // Why it failed; none when it didn't. Without what the server says of a
+  // command with secrets.
+  failure: Error?
+}
+
+// What happens to the connections to one server.
+enum PoolChange {
+  PoolCreated = "pool created"
+  PoolReady = "pool ready"
+  PoolCleared = "pool cleared"
+  PoolClosed = "pool closed"
+  ConnectionCreated = "connection created"
+  ConnectionReady = "connection ready"
+  ConnectionClosed = "connection closed"
+  CheckOutStarted = "check out started"
+  CheckOutFailed = "check out failed"
+  CheckedOut = "checked out"
+  CheckedIn = "checked in"
+}
+
+type PoolEvent {
+  change: PoolChange
+  address: String
+
+  // Our number for the connection; 0 when it's about the pool.
+  connection: Int
+
+  // Why: "stale", "idle", "error", "pool closed", "timeout"; "" when there's
+  // nothing to say.
+  reason: String
+  microseconds: Int
+}
+
+// What the client learns of the servers.
+enum ServerChange {
+  TopologyOpened = "topology opened"
+  TopologyChanged = "topology changed"
+  TopologyClosed = "topology closed"
+  ServerOpened = "server opened"
+  ServerChanged = "server changed"
+  ServerClosed = "server closed"
+  HeartbeatStarted = "heartbeat started"
+  HeartbeatSucceeded = "heartbeat succeeded"
+  HeartbeatFailed = "heartbeat failed"
+}
+
+type ServerEvent {
+  change: ServerChange
+
+  // "" for what is about all of them.
+  address: String
+
+  // What it was and what it is: "Unknown", "RSPrimary"...
+  before: String
+  after: String
+  microseconds: Int
+  failure: Error?
+}
+
+// How much a line of the log matters.
+enum LogLevel {
+  LogDebug = "debug"
+  LogInfo = "info"
+  LogWarning = "warning"
+}
+
+/*
+  Functions of yours that the client calls, each only when it's given. They run
+  in the process that does the work, so keep them short.
+
+  `log` gets lines for people. No line, and no event, holds a password or a
+  token.
+
+  `trace_start` and `trace_end` are for traces (OpenTelemetry): the first gets
+  names and values in pairs, `db.system.name`, `db.namespace`,
+  `db.collection.name`, `db.operation.name`, `server.address`, `server.port`,
+  and gives a token, that goes to the second with how it ended. They're called
+  once for a whole operation, and never get the values of your documents. The
+  package observe has such a pair: `observe.db_start` and `observe.db_end`.
+*/
+type Hooks {
+  command_started: (fn(CommandStarted))? = none
+  command_done: (fn(CommandDone))? = none
+  pool: (fn(PoolEvent))? = none
+  servers: (fn(ServerEvent))? = none
+  log: (fn(LogLevel, String))? = none
+  trace_start: (fn(List[String]) -> String)? = none
+  trace_end: (fn(String, List[String]))? = none
+
+  // Whether commands are told to somebody.
+  fn commands(self) -> Bool {
+    match self.command_started {
+      some(_) -> true
+      none -> match self.command_done {
+        some(_) -> true
+        none -> false
+      }
+    }
+  }
+
+  fn said(self, level: LogLevel, line: String) {
+    match self.log {
+      some(f) -> f(level, line)
+      none -> {}
+    }
+  }
+}
+
+// Commands whose words are secret, whoever sends them.
+fn is_secret(name: String) -> Bool {
+  match name.lower() {
+    "authenticate", "saslstart", "saslcontinue", "getnonce", "createuser", "updateuser", "copydbgetnonce" -> true
+    "copydbsaslstart", "copydb" -> true
+    _ -> false
+  }
+}

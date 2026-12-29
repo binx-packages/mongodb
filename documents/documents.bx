@@ -1,0 +1,358 @@
+/*
+  documents/documents.bx: types of yours as documents: #[Document]. An inner
+  part of the mongodb package: use `import mongodb`.
+
+  The compiler writes a reader and a writer for each type. Neither makes a Doc
+  on the way: the fields go to and from the bytes that the server sends.
+*/
+
+import json
+import bson.reading.{ARRAY, NESTED, decode_at, Limits}
+import bson.values.{Doc}
+import bson.writing.{Out}
+import documents.fields
+import documents.texts
+import mongodb.{Document, Field, Id, Many, One}
+
+extend #[Document] {
+  // The value as a document: Invalid when it can't be one (an id that isn't
+  // an id).
+  fn to_doc(self) -> Doc! {
+    decode_at(self.bson()?, 0, Limits())
+  }
+
+  // As BSON.
+  fn bson(self) -> Bytes! {
+    self.bson_into(Out()).done()
+  }
+
+  // From a document: Invalid when a field doesn't fit, with its name.
+  fn from_doc(d: Doc) -> Self! {
+    Self.from_bson(d.to_bytes()?)
+  }
+
+  fn from_bson(data: Bytes) -> Self! {
+    let s = fields.whole(data, 0)
+    var made = Self()
+    made.bson_fill(s)?
+    made
+  }
+
+  // The document that starts at byte `at`. For the package.
+  fn bson_at(data: Bytes, at: Int) -> Self! {
+    let s = fields.whole(data, at)
+    var made = Self()
+    made.bson_fill(s)?
+    made
+  }
+
+  // Adds the document to what was written. For the package, and for other
+  // #[Document] types.
+  fn bson_into(self, given: Out) -> Out {
+    var w = given
+    let start = w.open()
+    let fresh = w.fresh
+    w.fresh = false
+
+    // An id for a document that has none: the field may be empty, or not
+    // there at all.
+    var has_id = false
+    for f in Self.fields {
+      if f.has(Id) {
+        has_id = true
+      } else if f.has(Field) {
+        if f.get(Field).name == "_id" {
+          has_id = true
+        }
+      }
+    }
+    if fresh and not has_id {
+      w.new_id()
+    }
+
+    for f in Self.fields {
+      if not f.has(Field) or not f.get(Field).skip {
+        let _name = f.has(Id) ? "_id" : (f.has(Field) ? f.get(Field).name ?: f.name : f.name)
+        let _before = w.bytes.len()
+
+        if f.type == "String" {
+          if f.has(Id) {
+            w = texts.write_id(w, _name, f.value, f.get(Id).kind, fresh)
+          } else if f.has(Field) {
+            w = texts.write(w, _name, f.value, f.get(Field).kind)
+          } else {
+            w.string(_name, f.value)
+          }
+        } else if f.type == "Int" {
+          w.noted_id(fresh and f.has(Id))
+          if f.has(Field) {
+            w.whole(_name, f.value, f.get(Field).kind == "long")
+          } else {
+            w.int(_name, f.value)
+          }
+        } else if f.type == "Float" {
+          w.float(_name, f.value)
+        } else if f.type == "Bool" {
+          w.bool(_name, f.value)
+        } else if f.type == "mongodb.ObjectId" {
+          if f.has(Id) {
+            w.id_or_new(_name, f.value.hex, fresh)
+          } else {
+            w.id_or_null(_name, f.value.hex)
+          }
+        } else if f.type == "time.Time" {
+          w.moment(_name, f.value)
+        } else if f.type == "Decimal" {
+          w.exact(_name, f.value)
+        } else if f.type == "Bytes" {
+          w.binary(_name, f.value, 0)
+        } else if f.has(Many) {
+          w.known(ARRAY, _name)
+          let _list = w.open()
+          for i in 0..f.value.len() {
+            w.item(NESTED, i)
+            w = f.value[i].bson_into(w)
+          }
+          w.close(_list)
+        } else if f.has(One) and not f.optional {
+          w.known(NESTED, _name)
+          w = f.value.bson_into(w)
+        } else if f.type == "List[String]" {
+          if f.has(Field) {
+            if f.get(Field).kind == "object_id" {
+              w.hex_ids(_name, f.value)
+            } else {
+              w.strings(_name, f.value)
+            }
+          } else {
+            w.strings(_name, f.value)
+          }
+        } else if f.type == "List[Bytes]" {
+          w.all_bytes(_name, f.value)
+        } else if f.type == "mongodb.Value" or f.type == "mongodb.Doc" or f.type == "mongodb.Decimal128" {
+          w.noted_id(fresh and f.has(Id))
+          w.value(_name, f.value.to_bson())
+        } else if f.type == "List[Int]" or f.type == "List[Float]" or f.type == "List[Bool]" or f.type == "List[Decimal]" or f.type == "List[time.Time]" {
+          w.value(_name, f.value.to_bson())
+        } else if f.type == "List[mongodb.ObjectId]" or f.type == "List[mongodb.Value]" or f.type == "List[mongodb.Doc]" {
+          w.value(_name, f.value.to_bson())
+        } else if f.optional {
+          match f.value {
+            none -> if not (fresh and f.has(Id)) {
+              w.no_value(_name)
+            } else {
+              w.new_id()
+            }
+            some(v) -> {
+              if f.type == "String?" {
+                if f.has(Id) {
+                  w = texts.write_id(w, _name, v, f.get(Id).kind, fresh)
+                } else if f.has(Field) {
+                  w = texts.write(w, _name, v, f.get(Field).kind)
+                } else {
+                  w.string(_name, v)
+                }
+              } else if f.type == "Int?" {
+                w.noted_id(fresh and f.has(Id))
+                if f.has(Field) {
+                  w.whole(_name, v, f.get(Field).kind == "long")
+                } else {
+                  w.int(_name, v)
+                }
+              } else if f.type == "mongodb.ObjectId?" {
+                if f.has(Id) {
+                  w.id_or_new(_name, v.hex, fresh)
+                } else {
+                  w.id_or_null(_name, v.hex)
+                }
+              } else if f.type == "Float?" or f.type == "Bool?" or f.type == "time.Time?" or f.type == "Decimal?" or f.type == "Bytes?" {
+                w.value(_name, v.to_bson())
+              } else if f.type == "mongodb.Value?" or f.type == "mongodb.Doc?" or f.type == "mongodb.Decimal128?" {
+                w.value(_name, v.to_bson())
+              } else if f.has(One) {
+                w.known(NESTED, _name)
+                w = v.bson_into(w)
+              } else {
+                w = fields.write_json(w, _name, f.type, json.encode_with_secrets(v))
+              }
+            }
+          }
+        } else {
+          w = fields.write_json(w, _name, f.type, json.encode_with_secrets(f.value))
+        }
+
+        if Self.omit_empty {
+          w.drop_empty(_before, _name)
+        } else if f.has(Field) {
+          if f.get(Field).omit_empty {
+            w.drop_empty(_before, _name)
+          }
+        }
+      }
+    }
+    w.close(start)
+    w
+  }
+
+  // Takes the fields from the document at `s`. For the package.
+  var fn bson_fill(self, s: fields.Spot) -> ! {
+    if s.kind != NESTED {
+      return Invalid("mongodb: this must be a document, for {Self.type_name}")
+    }
+    let _b = s.b
+    let _first = s.at + 4
+    let _last = s.end - 1
+    var _next = _first
+
+    for f in Self.fields {
+      if not f.has(Field) or not f.get(Field).skip {
+        let name = f.has(Id) ? "_id" : (f.has(Field) ? f.get(Field).name ?: f.name : f.name)
+
+        // Where the field is: usually the next one.
+        var at = _next
+        var size = name.len()
+        if at >= _last or not fields.is_name(_b, at, _last, name) {
+          at = fields.search(_b, _first, _next, _last, name)?
+          if f.has(Field) {
+            if at < 0 and f.get(Field).alias != "" {
+              at = fields.search(_b, _first, _next, _last, f.get(Field).alias)?
+              size = f.get(Field).alias.len()
+            }
+          }
+        }
+
+        if at < 0 {
+          if f.has(Field) {
+            if f.get(Field).required {
+              return fields.missing(name)
+            }
+          }
+          if Self.complete and not f.optional {
+            return fields.missing(name)
+          }
+        } else {
+          let v = fields.spot(_b, at, size, _last)?
+          _next = v.end
+
+          if f.type == "String" {
+            if f.has(Id) {
+              f.value = texts.read(v, name, f.get(Id).kind)?
+            } else if f.has(Field) {
+              f.value = texts.read(v, name, f.get(Field).kind)?
+            } else {
+              f.value = fields.string(v, name)?
+            }
+          } else if f.type == "Int" {
+            f.value = fields.int(v, name)?
+          } else if f.type == "Float" {
+            f.value = fields.float(v, name)?
+          } else if f.type == "Bool" {
+            f.value = fields.bool(v, name)?
+          } else if f.type == "mongodb.ObjectId" {
+            f.value = fields.id(v, name)?
+          } else if f.type == "time.Time" {
+            f.value = fields.moment(v, name)?
+          } else if f.type == "Decimal" {
+            f.value = fields.decimal(v, name)?
+          } else if f.type == "Bytes" {
+            f.value = fields.bytes(v, name)?
+          } else if f.has(Many) {
+            let spots = fields.items(v, name)?
+            f.value = fields.Blanks(spots.len()).list() catch []
+            for k in 0..spots.len() {
+              var inner = f.value[k]
+              inner.bson_fill(spots[k]) catch e { return fields.under(e, "{name}.{k}") }
+              f.value[k] = inner
+            }
+          } else if f.has(One) and not f.optional {
+            f.value.bson_fill(v) catch e { return fields.under(e, name) }
+          } else if f.type == "List[String]" {
+            if f.has(Field) {
+              if f.get(Field).kind == "object_id" {
+                f.value = fields.id_texts(v, name)?
+              } else {
+                f.value = fields.strings(v, name)?
+              }
+            } else {
+              f.value = fields.strings(v, name)?
+            }
+          } else if f.type == "List[Int]" {
+            f.value = fields.ints(v, name)?
+          } else if f.type == "List[Float]" {
+            f.value = fields.floats(v, name)?
+          } else if f.type == "List[Bool]" {
+            f.value = fields.bools(v, name)?
+          } else if f.type == "List[Decimal]" {
+            f.value = fields.decimals(v, name)?
+          } else if f.type == "List[time.Time]" {
+            f.value = fields.moments(v, name)?
+          } else if f.type == "List[Bytes]" {
+            f.value = fields.all_bytes(v, name)?
+          } else if f.type == "List[mongodb.ObjectId]" {
+            f.value = fields.ids(v, name)?
+          } else if f.type == "List[mongodb.Value]" {
+            f.value = fields.some_values(v, name)?
+          } else if f.type == "List[mongodb.Doc]" {
+            f.value = fields.docs(v, name)?
+          } else if f.type == "mongodb.Value" {
+            f.value = fields.value(v, name)?
+          } else if f.type == "mongodb.Doc" {
+            f.value = fields.doc(v, name)?
+          } else if f.type == "mongodb.Decimal128" {
+            f.value = fields.decimal128(v, name)?
+          } else if f.optional {
+            if v.is_null() {
+              f.value = none
+            } else if f.type == "String?" {
+              if f.has(Id) {
+                f.value = texts.read(v, name, f.get(Id).kind)?
+              } else if f.has(Field) {
+                f.value = texts.read(v, name, f.get(Field).kind)?
+              } else {
+                f.value = fields.string(v, name)?
+              }
+            } else if f.type == "Int?" {
+              f.value = fields.int(v, name)?
+            } else if f.type == "Float?" {
+              f.value = fields.float(v, name)?
+            } else if f.type == "Bool?" {
+              f.value = fields.bool(v, name)?
+            } else if f.type == "mongodb.ObjectId?" {
+              f.value = fields.id(v, name)?
+            } else if f.type == "time.Time?" {
+              f.value = fields.moment(v, name)?
+            } else if f.type == "Decimal?" {
+              f.value = fields.decimal(v, name)?
+            } else if f.type == "Bytes?" {
+              f.value = fields.bytes(v, name)?
+            } else if f.type == "mongodb.Value?" {
+              f.value = fields.value(v, name)?
+            } else if f.type == "mongodb.Doc?" {
+              f.value = fields.doc(v, name)?
+            } else if f.type == "mongodb.Decimal128?" {
+              f.value = fields.decimal128(v, name)?
+            } else if f.has(One) {
+              f.value = fields.Blanks(1).one() catch none
+              match f.value {
+                some(blank) -> {
+                  var inner = blank
+                  inner.bson_fill(v) catch e { return fields.under(e, name) }
+                  f.value = inner
+                }
+                none -> {}
+              }
+            } else {
+              f.value = fields.decoded_or_none(v, name, f.value)?
+            }
+          } else {
+            f.value = fields.decoded(v, name, f.value)?
+          }
+        }
+      }
+    }
+  }
+}
+
+// Only so that the door has something of this file to offer: with it come the
+// functions above.
+let LOADED = true

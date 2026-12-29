@@ -1,0 +1,61 @@
+/*
+  bench/orders.bx: the documents of the benchmarks. The Go and the Rust programs
+  make the same ones.
+*/
+
+import mongodb.{Document, Id, Many, One}
+import time
+
+#[Document]
+type Address {
+  street: String = ""
+  city: String = ""
+  postal_code: String = ""
+}
+
+#[Document]
+type Line {
+  item: String = ""
+  cents: Int = 0
+  quantity: Int = 0
+}
+
+#[Document(collection: "orders")]
+type Order {
+  #[Id]
+  id: String = ""
+  number: Int = 0
+  customer: String = ""
+  paid: Bool = false
+  weight: Float = 0.0
+  placed: time.Time? = none
+  tags: List[String] = []
+
+  #[One]
+  address: Address = Address()
+
+  #[Many]
+  lines: List[Line] = []
+}
+
+fn order(i: Int) -> Order {
+  Order(
+    id: "",
+    number: i,
+    customer: "Customer {i}",
+    paid: i % 2 == 0,
+    weight: i.to_float() / 8.0,
+    placed: time.from_unix(1_790_000_000 + i),
+    tags: ["takeaway", "montreal"],
+    address: Address("{i % 9000} rue Saint-Denis", "Montreal", "H2X 3K8"),
+    lines: [Line("latte", 525, 1 + i % 3), Line("croissant", 375, 2)],
+  )
+}
+
+fn orders(n: Int) -> List[Order] {
+  var out: List[Order] = []
+  for i in 0..n {
+    out.push(order(i))
+  }
+  out
+}

@@ -1,0 +1,11 @@
+{
+  "name": "mongodb_bench",
+  "dependencies": {
+    "mongodb": ".."
+  },
+  "permissions": {
+    "mongodb": ["network", "files", "environment"],
+    "aws": ["network", "files", "environment"],
+    "dns": ["network", "files"]
+  }
+}

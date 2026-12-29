@@ -1,0 +1,12 @@
+[package]
+name = "mongobench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bson = { version = "3", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

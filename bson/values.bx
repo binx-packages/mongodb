@@ -1,0 +1,591 @@
+/*
+  bson/values.bx: what a MongoDB document holds. An inner part of the mongodb
+  package: use `import mongodb`.
+
+    Value     one value: a number, a text, a date, a list, a document...
+    Doc       a document: names and values, in order
+    Valued    what can become a value: numbers, texts, lists, dates...
+
+  A text given as a value stays a text. Only the program can write an operator
+  such as `$gt`: nobody's input turns into one by itself.
+*/
+
+import time
+import bson.decimals.{Decimal128}
+import bson.ids.{ObjectId}
+import bson.{extended, plain, vectors, writing}
+
+// Anything that can be a value in a document: `with("city", "Montreal")`,
+// `with("seats", 40)`. A type of yours can be one too: write `to_bson`.
+interface Valued {
+  fn to_bson(self) -> Value
+}
+
+// ================================================================ Value
+
+enum Value implements Valued {
+  Null
+  Bool(on: Bool)
+
+  // Whole numbers come in two sizes. An Int is written as the smallest one
+  // that holds it.
+  Int32(n: Int)
+  Int64(n: Int)
+  Double(x: Float)
+  Text(s: String)
+  Nested(doc: Doc)
+  Array(items: List[Value])
+
+  // Bytes and what they are: 0 for plain bytes, 4 for a UUID, 9 for a vector.
+  Binary(data: Bytes, subtype: Int)
+  Oid(id: ObjectId)
+
+  // A date: milliseconds since 1970, in UTC.
+  Moment(ms: Int)
+
+  // A decimal number, exact, of up to 34 digits.
+  Exact(n: Decimal128)
+  Regex(pattern: String, options: String)
+
+  // The clock of the server's own log. For your dates, use Moment.
+  Timestamp(seconds: Int, order: Int)
+
+  // JavaScript, and JavaScript with its variables.
+  Code(text: String)
+  ScopedCode(text: String, scope: Doc)
+
+  // Before and after every other value when sorting.
+  MinKey
+  MaxKey
+
+  // Kinds that old programs wrote. They are read and written back as they are.
+  Undefined
+  Symbol(s: String)
+  Pointer(namespace: String, id: ObjectId)
+
+  fn to_bson(self) -> Value {
+    self
+  }
+
+  // The name of its kind, as the server's `$type` says it.
+  fn kind(self) -> String {
+    match self {
+      Null -> "null"
+      Bool(_) -> "bool"
+      Int32(_) -> "int"
+      Int64(_) -> "long"
+      Double(_) -> "double"
+      Text(_) -> "string"
+      Nested(_) -> "object"
+      Array(_) -> "array"
+      Binary(_, _) -> "binData"
+      Oid(_) -> "objectId"
+      Moment(_) -> "date"
+      Exact(_) -> "decimal"
+      Regex(_, _) -> "regex"
+      Timestamp(_, _) -> "timestamp"
+      Code(_) -> "javascript"
+      ScopedCode(_, _) -> "javascriptWithScope"
+      MinKey -> "minKey"
+      MaxKey -> "maxKey"
+      Undefined -> "undefined"
+      Symbol(_) -> "symbol"
+      Pointer(_, _) -> "dbPointer"
+    }
+  }
+
+  fn is_null(self) -> Bool {
+    match self {
+      Null -> true
+      _ -> false
+    }
+  }
+
+  // ---------------------------------------------------------------- as BinX values: none when it's another kind
+
+  // A whole number; a Double too when it is one, as `2.0`, because the
+  // server gives some counts that way.
+  fn int(self) -> Int? {
+    match self {
+      Int32(n) -> n
+      Int64(n) -> n
+      Double(x) -> whole(x)
+      _ -> none
+    }
+  }
+
+  // Any number as the nearest Float.
+  fn float(self) -> Float? {
+    match self {
+      Double(x) -> x
+      Int32(n) -> n.to_float()
+      Int64(n) -> n.to_float()
+      Exact(n) -> n.float()
+      _ -> none
+    }
+  }
+
+  // A number, exact: none for a Double, which seldom is.
+  fn decimal(self) -> Decimal? {
+    match self {
+      Exact(n) -> n.decimal()
+      Int32(n) -> n.to_decimal()
+      Int64(n) -> n.to_decimal()
+      _ -> none
+    }
+  }
+
+  fn bool(self) -> Bool? {
+    match self {
+      Bool(on) -> on
+      _ -> none
+    }
+  }
+
+  // A text. An ObjectId isn't one: see `id` and `shown`.
+  fn string(self) -> String? {
+    match self {
+      Text(s) -> s
+      Symbol(s) -> s
+      _ -> none
+    }
+  }
+
+  fn bytes(self) -> Bytes? {
+    match self {
+      Binary(data, _) -> data
+      _ -> none
+    }
+  }
+
+  fn id(self) -> ObjectId? {
+    match self {
+      Oid(id) -> id
+      _ -> none
+    }
+  }
+
+  // The date in UTC: none too when it's before 1677 or after 2262, which a
+  // time.Time can't hold. `Moment(ms)` has them all.
+  fn time(self) -> time.Time? {
+    match self {
+      Moment(ms) -> time.parse_unix_ms(ms) catch _ { none }
+      _ -> none
+    }
+  }
+
+  fn doc(self) -> Doc? {
+    match self {
+      Nested(d) -> d
+      _ -> none
+    }
+  }
+
+  fn list(self) -> List[Value]? {
+    match self {
+      Array(items) -> items
+      _ -> none
+    }
+  }
+
+  // A list of texts: none when one of them isn't a text.
+  fn strings(self) -> List[String]? {
+    match self {
+      Array(items) -> {
+        var out: List[String] = []
+        for item in items {
+          match item.string() {
+            some(s) -> out.push(s)
+            none -> return none
+          }
+        }
+        out
+      }
+      _ -> none
+    }
+  }
+
+  // A UUID as text, "c8edabc3-f738-4ca3-b68d-ab92a91478a3".
+  fn uuid(self) -> String? {
+    match self {
+      Binary(data, subtype) -> subtype == 4 and data.len() == 16 ? uuid_text(data) : none
+      _ -> none
+    }
+  }
+
+  // The numbers of a vector (for searches by likeness).
+  fn vector(self) -> vectors.Vector?! {
+    match self {
+      Binary(data, subtype) -> if subtype == vectors.SUBTYPE {
+        return vectors.read(data)?
+      }
+      _ -> {}
+    }
+    none
+  }
+
+  // The value for people: a text as it is, an id as its hex, a date in ISO,
+  // anything else as `text` writes it.
+  fn shown(self) -> String {
+    match self {
+      Text(s) -> s
+      Symbol(s) -> s
+      _ -> plain.unquoted(self)
+    }
+  }
+
+  // The value as relaxed Extended JSON: {"$oid": "..."} for an id.
+  fn text(self) -> String {
+    extended.write(self, false)
+  }
+}
+
+// ================================================================ Doc
+
+/*
+  A document: names and their values, in the order they were written.
+
+    let cafe = mongodb.doc().with("name", "Café Olimpico").with("seats", 40)
+    print(cafe.string("name") ?? "?")
+*/
+type Doc implements Valued {
+  names: List[String] = []
+  values: List[Value] = []
+
+  fn to_bson(self) -> Value {
+    Nested(self)
+  }
+
+  // How many names it has.
+  fn len(self) -> Int {
+    self.names.len()
+  }
+
+  // ---------------------------------------------------------------- building
+
+  // A copy with `name` set: replaced where it is, or added at the end.
+  fn with(self, name: String, value: Valued) -> Doc {
+    var d = self
+    d.put(name, value.to_bson())
+    d
+  }
+
+  // The same, on a `var`. The quicker one for many names.
+  var fn put(self, name: String, value: Valued) {
+    match self.names.find(name) {
+      some(i) -> self.values[i] = value.to_bson()
+      none -> self.add(name, value.to_bson())
+    }
+  }
+
+  // Adds a name known to be new.
+  var fn add(self, name: String, value: Value) {
+    self.names.push(name)
+    self.values.push(value)
+  }
+
+  // A copy without `name`.
+  fn without(self, name: String) -> Doc {
+    var d = Doc()
+    for i in 0..self.names.len() {
+      if self.names[i] != name {
+        d.add(self.names[i], self.values[i])
+      }
+    }
+    d
+  }
+
+  // A copy with all the names of `other` set.
+  fn merged(self, other: Doc) -> Doc {
+    var d = self
+    for i in 0..other.names.len() {
+      d.put(other.names[i], other.values[i])
+    }
+    d
+  }
+
+  // ---------------------------------------------------------------- reading
+
+  fn has(self, name: String) -> Bool {
+    self.names.contains(name)
+  }
+
+  // The value of `name`: none when it isn't there. (A null is `Null`.)
+  fn get(self, name: String) -> Value? {
+    match self.names.find(name) {
+      some(i) -> self.values[i]
+      none -> none
+    }
+  }
+
+  // A value inside, by its way there: `at("address.city")`, `at("lines.0.item")`.
+  fn at(self, path: String) -> Value? {
+    var here = Nested(self)
+    for step in path.split(".") {
+      let next = match here {
+        Nested(d) -> d.get(step)
+        Array(items) -> item_at(items, step)
+        _ -> none
+      }
+      match next {
+        some(v) -> here = v
+        none -> return none
+      }
+    }
+    here
+  }
+
+  // Each of these gives none when `name` isn't there, or holds another kind.
+
+  fn string(self, name: String) -> String? {
+    match self.get(name) {
+      some(v) -> v.string()
+      none -> none
+    }
+  }
+
+  fn int(self, name: String) -> Int? {
+    match self.get(name) {
+      some(v) -> v.int()
+      none -> none
+    }
+  }
+
+  fn float(self, name: String) -> Float? {
+    match self.get(name) {
+      some(v) -> v.float()
+      none -> none
+    }
+  }
+
+  fn decimal(self, name: String) -> Decimal? {
+    match self.get(name) {
+      some(v) -> v.decimal()
+      none -> none
+    }
+  }
+
+  fn bool(self, name: String) -> Bool? {
+    match self.get(name) {
+      some(v) -> v.bool()
+      none -> none
+    }
+  }
+
+  fn bytes(self, name: String) -> Bytes? {
+    match self.get(name) {
+      some(v) -> v.bytes()
+      none -> none
+    }
+  }
+
+  fn id(self, name: String) -> ObjectId? {
+    match self.get(name) {
+      some(v) -> v.id()
+      none -> none
+    }
+  }
+
+  fn time(self, name: String) -> time.Time? {
+    match self.get(name) {
+      some(v) -> v.time()
+      none -> none
+    }
+  }
+
+  fn doc(self, name: String) -> Doc? {
+    match self.get(name) {
+      some(v) -> v.doc()
+      none -> none
+    }
+  }
+
+  fn list(self, name: String) -> List[Value]? {
+    match self.get(name) {
+      some(v) -> v.list()
+      none -> none
+    }
+  }
+
+  fn strings(self, name: String) -> List[String]? {
+    match self.get(name) {
+      some(v) -> v.strings()
+      none -> none
+    }
+  }
+
+  // ---------------------------------------------------------------- as other things
+
+  // As BSON, the bytes that the server keeps: Invalid when it can't be
+  // written (a zero byte in a name, an id that isn't one, too deep).
+  fn to_bytes(self) -> Bytes! {
+    writing.bytes_of(self)
+  }
+
+  // As relaxed Extended JSON: {"city": "Montreal", "_id": {"$oid": "..."}}.
+  fn text(self) -> String {
+    extended.write(Nested(self), false)
+  }
+
+  // As canonical Extended JSON, which keeps the kind of every number.
+  fn canonical(self) -> String {
+    extended.write(Nested(self), true)
+  }
+
+  // As plain JSON, for a page or another program: ids and dates are texts,
+  // bytes are base64. It can't be turned back exactly.
+  fn json(self) -> String {
+    plain.json_of(Nested(self))
+  }
+
+  // Fills a type of yours, the one it goes to: `let cafe: Cafe = found.into()`.
+  // It goes through `json`; a type marked #[Document] is filled directly.
+  fn into[T](self) -> T! {
+    plain.filled(self)
+  }
+}
+
+private fn item_at(items: List[Value], step: String) -> Value? {
+  let i = step.to_int() ?? -1
+  i >= 0 and i < items.len() ? items[i] : none
+}
+
+// ================================================================ what can be a value
+
+extend Int implements Valued {
+  fn to_bson(self) -> Value {
+    whole_number(self)
+  }
+}
+
+extend Float implements Valued {
+  fn to_bson(self) -> Value {
+    Double(self)
+  }
+}
+
+extend Bool implements Valued {
+  fn to_bson(self) -> Value {
+    Bool(self)
+  }
+}
+
+extend String implements Valued {
+  fn to_bson(self) -> Value {
+    Text(self)
+  }
+}
+
+extend Bytes implements Valued {
+  fn to_bson(self) -> Value {
+    Binary(self, 0)
+  }
+}
+
+extend Decimal implements Valued {
+  fn to_bson(self) -> Value {
+    Exact(Decimal128.of(self))
+  }
+}
+
+extend time.Time implements Valued {
+  fn to_bson(self) -> Value {
+    Moment(self.unix_ms())
+  }
+}
+
+extend ObjectId implements Valued {
+  fn to_bson(self) -> Value {
+    Oid(self)
+  }
+}
+
+extend Decimal128 implements Valued {
+  fn to_bson(self) -> Value {
+    Exact(self)
+  }
+}
+
+extend List[Int] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[Float] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[Bool] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[String] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[Decimal] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[time.Time] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[ObjectId] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[Doc] implements Valued {
+  fn to_bson(self) -> Value {
+    list_of(self)
+  }
+}
+
+extend List[Value] implements Valued {
+  fn to_bson(self) -> Value {
+    Array(self)
+  }
+}
+
+// A list of anything that can be a value, as one value.
+fn list_of[T: Valued](items: List[T]) -> Value {
+  var out: List[Value] = []
+  for item in items {
+    out.push(item.to_bson())
+  }
+  Array(out)
+}
+
+// A whole number in the smallest size that holds it.
+fn whole_number(n: Int) -> Value {
+  n >= -2147483648 and n <= 2147483647 ? Int32(n) : Int64(n)
+}
+
+// ================================================================ small helpers
+
+// 2.0 is 2; 2.5, NaN and what no Int holds are none.
+private fn whole(x: Float) -> Int? {
+  if x.is_nan() or x != x.trunc() or x.abs() >= 9223372036854775808.0 {
+    return none
+  }
+  x.to_int()
+}
+
+// 16 bytes as a UUID's text.
+fn uuid_text(data: Bytes) -> String {
+  let h = data.hex()
+  "{h.slice(0, 8)}-{h.slice(8, 12)}-{h.slice(12, 16)}-{h.slice(16, 20)}-{h.slice(20, 32)}"
+}

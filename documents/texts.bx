@@ -1,0 +1,38 @@
+/*
+  documents/texts.bx: a String that the database keeps as something else: an
+  ObjectId or a UUID. An inner part of the mongodb package.
+*/
+
+import bson.writing.{Out}
+import documents.fields.{Spot, id_text, string, uuid}
+import documents.kinds.{Kind}
+
+fn write(given: Out, name: String, text: String, kind: Kind) -> Out {
+  var w = given
+  match kind {
+    AsObjectId -> w.id_or_null(name, text)
+    AsUuid -> w.uuid(name, text)
+    _ -> w.string(name, text)
+  }
+  w
+}
+
+// The same for the document's `_id`: a new one when it's empty, if the
+// document is one to insert.
+fn write_id(given: Out, name: String, text: String, kind: Kind, fresh: Bool) -> Out {
+  var w = given
+  if kind == kinds.AsObjectId {
+    w.id_or_new(name, text, fresh)
+    return w
+  }
+  w.noted_id(fresh)
+  write(w, name, text, kind)
+}
+
+fn read(s: Spot, name: String, kind: Kind) -> String! {
+  match kind {
+    AsObjectId -> s.is_null() ? "" : id_text(s, name)?
+    AsUuid -> uuid(s, name)?
+    _ -> string(s, name)?
+  }
+}

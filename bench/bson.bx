@@ -1,0 +1,61 @@
+/*
+  bench/bson.bx: documents to BSON and back, without a server.
+*/
+
+import mongodb
+import orders.{Order, orders}
+import time
+
+let ROUNDS = 40
+
+fn show(name: String, times: List[Int], n: Int) {
+  var all = times
+  all.sort()
+  print("{name} best {all[0] / n} middle {all[all.len() / 2] / n}")
+}
+
+fn main() -> ! {
+  let n = 10_000
+  let list = orders(n)
+  var encode: List[Int] = []
+  var decode: List[Int] = []
+  var free: List[Int] = []
+  var free_write: List[Int] = []
+  var size = 0
+
+  for _ in 0..ROUNDS {
+    var t = time.now_ns()
+    var data: List[Bytes] = []
+    for o in list {
+      data.push(o.bson()?)
+    }
+    encode.push(time.now_ns() - t)
+
+    t = time.now_ns()
+    var total = 0
+    for d in data {
+      let o = Order.from_bson(d)?
+      total += o.number
+    }
+    decode.push(time.now_ns() - t)
+    size = data[0].len() + total * 0
+
+    t = time.now_ns()
+    var docs: List[mongodb.Doc] = []
+    for d in data {
+      docs.push(mongodb.decode(d)?)
+    }
+    free.push(time.now_ns() - t)
+
+    t = time.now_ns()
+    for d in docs {
+      total += d.to_bytes()?.len()
+    }
+    free_write.push(time.now_ns() - t)
+  }
+  print("{size} bytes each; nanoseconds for one document")
+  show("bson_encode_type", encode, n)
+  show("bson_decode_type", decode, n)
+  show("bson_encode_free", free_write, n)
+  show("bson_decode_free", free, n)
+}

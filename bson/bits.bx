@@ -1,0 +1,41 @@
+/*
+  bson/bits.bx: hex digits and bytes. An inner part of the mongodb package.
+*/
+
+// What a hex digit is worth: -1 when it isn't one.
+@inline
+fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}
+
+// "0aff" as two bytes: none when the text isn't pairs of hex digits.
+fn bytes_from_hex(text: String) -> Bytes? {
+  if text.len() % 2 != 0 {
+    return none
+  }
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    let high = hex_digit(text.byte(i))
+    let low = hex_digit(text.byte(i + 1))
+    if high < 0 or low < 0 {
+      return none
+    }
+    out.push(high * 16 + low)
+    i += 2
+  }
+  out.to_bytes()
+}
+
+fn no_bytes() -> Bytes {
+  "".to_bytes()
+}

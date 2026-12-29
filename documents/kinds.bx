@@ -1,0 +1,18 @@
+/*
+  documents/kinds.bx: how a field is kept in the database, when its BinX type
+  doesn't say it. An inner part of the mongodb package.
+*/
+
+enum Kind {
+  // As its type says.
+  AsIs = "as_is"
+
+  // A String of 24 hex digits as an ObjectId.
+  AsObjectId = "object_id"
+
+  // A String as a UUID.
+  AsUuid = "uuid"
+
+  // An Int always in 64 bits.
+  AsLong = "long"
+}

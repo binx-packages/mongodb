@@ -1,0 +1,135 @@
+/*
+  bson/dates.bx: dates as text, from the year 0 to 9999. An inner part of the
+  mongodb package. (A time.Time holds the years 1677 to 2262 only, and a
+  document may have any.)
+*/
+
+let DAY = 86_400_000
+
+// The last millisecond of the year 9999, and the first of the year 0.
+let LAST = 253_402_300_799_999
+let FIRST = -62_167_219_200_000
+
+// 2026-12-17T14:30:05.120Z, the milliseconds only when there are some: none
+// outside the years 0 to 9999.
+fn iso(ms: Int) -> String? {
+  if ms < FIRST or ms > LAST {
+    return none
+  }
+  var days = ms / DAY
+  var rest = ms % DAY
+  if rest < 0 {
+    rest += DAY
+    days -= 1
+  }
+
+  // The calendar, counted in eras of 400 years from 1 March of the year 0.
+  let shifted = days + 719_468
+  let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+  let day_of_era = shifted - era * 146_097
+  let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+  let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+  let from_march = (5 * day_of_year + 2) / 153
+  let day = day_of_year - (153 * from_march + 2) / 5 + 1
+  let month = from_march < 10 ? from_march + 3 : from_march - 9
+  let year = year_of_era + era * 400 + (month <= 2 ? 1 : 0)
+
+  let seconds = rest / 1000
+  let fraction = rest % 1000 == 0 ? "" : ".{padded(rest % 1000, 3)}"
+  "{padded(year, 4)}-{padded(month, 2)}-{padded(day, 2)}T{padded(seconds / 3600, 2)}:{padded(seconds / 60 % 60, 2)}:{padded(seconds % 60, 2)}{fraction}Z"
+}
+
+private fn padded(n: Int, size: Int) -> String {
+  "{n}".pad_left(size, "0")
+}
+
+// The milliseconds since 1970 of such a text, with `Z` or an offset like
+// `-05:00` or `-0500`: none when it isn't one.
+fn parse(text: String) -> Int? {
+  let n = text.len()
+  if n < 20 or text.byte(4) != 45 or text.byte(7) != 45 or text.byte(10) != 84 or text.byte(13) != 58 or text.byte(16) != 58 {
+    return none
+  }
+  let year = digits(text, 0, 4)
+  let month = digits(text, 5, 7)
+  let day = digits(text, 8, 10)
+  let hour = digits(text, 11, 13)
+  let minute = digits(text, 14, 16)
+  let second = digits(text, 17, 19)
+  if year < 0 or month < 1 or month > 12 or day < 1 or day > days_in(year, month) {
+    return none
+  }
+  if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 {
+    return none
+  }
+
+  // A fraction of the second: its first three digits count.
+  var at = 19
+  var ms = 0
+  if text.byte(at) == 46 {
+    at += 1
+    let from = at
+    while at < n and text.byte(at) >= 48 and text.byte(at) <= 57 {
+      at += 1
+    }
+    if at == from {
+      return none
+    }
+    ms = digits(text.slice(from, at).pad_right(3, "0"), 0, 3)
+  }
+
+  let offset = match offset_of(text.slice(at, n)) {
+    some(m) -> m
+    none -> return none
+  }
+  let time = ((hour * 60 + minute - offset) * 60 + second) * 1000 + ms
+  days_from(year, month, day) * DAY + time
+}
+
+// The minutes east of UTC in "Z", "-05:00", "-0500" or "-05".
+private fn offset_of(text: String) -> Int? {
+  if text == "Z" {
+    return 0
+  }
+  let bare = text.replace(":", "")
+  if (bare.len() != 5 and bare.len() != 3) or (bare.byte(0) != 43 and bare.byte(0) != 45) {
+    return none
+  }
+  let hours = digits(bare, 1, 3)
+  let minutes = bare.len() == 5 ? digits(bare, 3, 5) : 0
+  if hours < 0 or hours > 23 or minutes < 0 or minutes > 59 {
+    return none
+  }
+  let all = hours * 60 + minutes
+  bare.byte(0) == 45 ? -all : all
+}
+
+// The number written from `from` to `to`: -1 when it isn't all digits.
+private fn digits(text: String, from: Int, to: Int) -> Int {
+  var n = 0
+  for i in from..to {
+    let c = text.byte(i)
+    if c < 48 or c > 57 {
+      return -1
+    }
+    n = n * 10 + c - 48
+  }
+  n
+}
+
+private fn days_in(year: Int, month: Int) -> Int {
+  match month {
+    2 -> year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) ? 29 : 28
+    4, 6, 9, 11 -> 30
+    _ -> 31
+  }
+}
+
+// The days from 1 January 1970.
+private fn days_from(year: Int, month: Int, day: Int) -> Int {
+  let y = month <= 2 ? year - 1 : year
+  let era = (y >= 0 ? y : y - 399) / 400
+  let year_of_era = y - era * 400
+  let day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+  era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}

@@ -1,0 +1,146 @@
+/*
+  interop/corpus_test.bx: the BSON corpus of the MongoDB specifications, read
+  from the folder SPECS (its license doesn't let this package bring a copy):
+
+    git clone --depth 1 https://github.com/mongodb/specifications
+    SPECS=specifications/source binx test interop
+*/
+
+import env
+import fs
+import jsonvalue
+import bson.bits.{bytes_from_hex, no_bytes}
+import bson.decimals.{Decimal128}
+import bson.extended
+import bson.reading
+
+fn folder() -> String {
+  env.get("SPECS") ?? ""
+}
+
+fn text(v: jsonvalue.Value, name: String) -> String? {
+  (v.get(name) ?? jsonvalue.Null).as_string()
+}
+
+fn flag(v: jsonvalue.Value, name: String) -> Bool {
+  (v.get(name) ?? jsonvalue.Null).as_bool() ?? false
+}
+
+fn same(a: String, b: String) -> Bool {
+  match jsonvalue.parse(a) {
+    ok(x) -> match jsonvalue.parse(b) {
+      ok(y) -> jsonvalue.encode(x).lower().replace("e+", "e") == jsonvalue.encode(y).lower().replace("e+", "e")
+      err(_) -> false
+    }
+    err(_) -> false
+  }
+}
+
+fn items(v: jsonvalue.Value, name: String) -> List[jsonvalue.Value] {
+  (v.get(name) ?? jsonvalue.Null).as_array() ?? []
+}
+
+fn test_the_corpus() -> ! {
+  if folder() == "" {
+    print("SPECS isn't set: nothing to check")
+    return
+  }
+  var bad: List[String] = []
+  var n = 0
+  for name in fs.list("{folder()}/bson-corpus/tests") {
+    if not name.ends_with(".json") {
+      continue
+    }
+    let file = jsonvalue.parse(fs.read("{folder()}/bson-corpus/tests/{name}"))
+
+    for c in items(file, "valid") {
+      n += 1
+      let what = "{name}: {text(c, "description") ?? "?"}"
+      let hex = (text(c, "canonical_bson") ?? "").lower()
+      let data = bytes_from_hex(hex) ?? no_bytes()
+      let d = reading.decode(data) catch e {
+        bad.push("{what}: {e.message}")
+        continue
+      }
+      let back = d.to_bytes() catch _ { no_bytes() }
+      if back.hex() != hex {
+        bad.push("{what}: written as {back.hex()}, not {hex}")
+      }
+      let canonical = text(c, "canonical_extjson") ?? ""
+      if not same(d.canonical(), canonical) {
+        bad.push("{what}: canonical {d.canonical()}, not {canonical}")
+      }
+      match text(c, "relaxed_extjson") {
+        some(r) -> if not same(d.text(), r) {
+          bad.push("{what}: relaxed {d.text()}, not {r}")
+        }
+        none -> {}
+      }
+      if not flag(c, "lossy") {
+        match extended.read_doc(canonical) {
+          ok(x) -> {
+            let again = x.to_bytes() catch _ { no_bytes() }
+            if again.hex() != hex {
+              bad.push("{what}: read from canonical as {again.hex()}, not {hex}")
+            }
+          }
+          err(e) -> bad.push("{what}: canonical isn't read: {e.message}")
+        }
+      }
+      match text(c, "degenerate_bson") {
+        some(h) -> match reading.decode(bytes_from_hex(h) ?? no_bytes()) {
+          ok(x) -> {
+            let again = x.to_bytes() catch _ { no_bytes() }
+            if again.hex() != hex {
+              bad.push("{what}: degenerate written as {again.hex()}")
+            }
+          }
+          err(e) -> bad.push("{what}: degenerate isn't read: {e.message}")
+        }
+        none -> {}
+      }
+      match text(c, "degenerate_extjson") {
+        some(t) -> match extended.read_doc(t) {
+          ok(x) -> {
+            let again = x.to_bytes() catch _ { no_bytes() }
+            if again.hex() != hex {
+              bad.push("{what}: degenerate text read as {again.hex()}")
+            }
+          }
+          err(e) -> bad.push("{what}: degenerate text isn't read: {e.message}")
+        }
+        none -> {}
+      }
+    }
+
+    for c in items(file, "decodeErrors") {
+      n += 1
+      match reading.decode(bytes_from_hex(text(c, "bson") ?? "") ?? no_bytes()) {
+        ok(d) -> bad.push("{name}: {text(c, "description") ?? "?"}: read as {d.canonical()}")
+        err(_) -> {}
+      }
+    }
+
+    for c in items(file, "parseErrors") {
+      n += 1
+      let t = text(c, "string") ?? ""
+      if name.starts_with("decimal128") {
+        match Decimal128.from(t) {
+          ok(d) -> bad.push("{name}: {text(c, "description") ?? "?"}: {t} read as {d.text()}")
+          err(_) -> {}
+        }
+      } else {
+        match extended.read_doc(t) {
+          ok(d) -> match d.to_bytes() {
+            ok(_) -> bad.push("{name}: {text(c, "description") ?? "?"}: {t} read as {d.canonical()}")
+            err(_) -> {}
+          }
+          err(_) -> {}
+        }
+      }
+    }
+  }
+  print("{n} cases, {bad.len()} wrong")
+  print(bad.join("\n"))
+  assert_eq(bad.len(), 0)
+}

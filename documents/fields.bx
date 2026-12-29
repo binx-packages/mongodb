@@ -1,0 +1,517 @@
+/*
+  documents/fields.bx: the value of one field, read from BSON as the type that
+  the field has. The functions that #[Document] adds call these. An inner part
+  of the mongodb package.
+
+  Contents:
+    - finding a field
+    - one value, as each type
+    - lists
+    - any other type, through JSON
+    - what doesn't fit
+    - empty values of a type
+*/
+
+import json
+import math
+import time
+import bson.decimals.{Decimal128}
+import bson.extended
+import bson.ids.{ObjectId}
+import bson.plain
+import bson.reading.{
+  ARRAY,
+  BINARY,
+  BOOL,
+  DOUBLE,
+  EXACT,
+  ID,
+  INT32,
+  INT64,
+  Limits,
+  MOMENT,
+  NESTED,
+  NULL,
+  SYMBOL,
+  TEXT,
+  after_zero,
+  binary_at,
+  size_of,
+  value_at,
+}
+import bson.values.{Doc, Value, uuid_text}
+import bson.writing.{Out}
+
+// ================================================================ finding a field
+
+// A value inside BSON: its kind, where it starts and where it ends.
+type Spot {
+  b: Bytes
+  kind: Int
+  at: Int
+  end: Int
+
+  @inline
+  fn is_null(self) -> Bool {
+    self.kind == NULL
+  }
+}
+
+// Whether the element at `at` has this name.
+@inline
+fn is_name(b: Bytes, at: Int, last: Int, name: String) -> Bool {
+  let n = name.len()
+  if at + n + 1 >= last or b.byte(at + 1 + n) != 0 {
+    return false
+  }
+  for i in 0..n {
+    if b.byte(at + 1 + i) != name.byte(i) {
+      return false
+    }
+  }
+  true
+}
+
+// Where the element called `name` is, between two elements: -1 when it isn't
+// there, -2 when the bytes are broken.
+fn find(b: Bytes, from: Int, last: Int, name: String) -> Int {
+  var here = from
+  while here < last {
+    if is_name(b, here, last, name) {
+      return here
+    }
+    here = after(b, here, last)
+    if here < 0 {
+      return -2
+    }
+  }
+  -1
+}
+
+// The element after the one at `at`: -2 when that one isn't whole.
+fn after(b: Bytes, at: Int, last: Int) -> Int {
+  let start = after_zero(b, at + 1, last)
+  if start < 0 {
+    return -2
+  }
+  let size = size_of(b, b.byte(at), start, last)
+  size < 0 ? -2 : start + size
+}
+
+// The same, first from `next` on, where it usually is, then before it. Invalid
+// when the bytes are broken.
+fn search(b: Bytes, first: Int, next: Int, last: Int, name: String) -> Int! {
+  var at = find(b, next, last, name)
+  if at == -1 {
+    at = find(b, first, next, name)
+  }
+  if at == -2 {
+    return broken(next)
+  }
+  at
+}
+
+// The document that starts at byte `at`.
+fn whole(b: Bytes, at: Int) -> Spot! {
+  let size = at < 0 or at > b.len() ? -1 : size_of(b, NESTED, at, b.len())
+  if size < 0 {
+    return broken(at)
+  }
+  Spot(b, NESTED, at, at + size)
+}
+
+// The value of the element at `at`, whose name has `size` bytes.
+@inline
+fn spot(b: Bytes, at: Int, size: Int, last: Int) -> Spot! {
+  let kind = b.byte(at)
+  let start = at + size + 2
+  let n = size_of(b, kind, start, last)
+  if n < 0 {
+    return broken(at)
+  }
+  Spot(b, kind, start, start + n)
+}
+
+// ================================================================ one value, as each type
+
+fn int(s: Spot, name: String) -> Int! {
+  if s.kind == INT32 {
+    return s.b.int32_le(s.at)
+  }
+  if s.kind == INT64 {
+    return s.b.int64_le(s.at)
+  }
+  if s.kind == DOUBLE {
+    match values.Double(math.float_from_bits(s.b.int64_le(s.at))).int() {
+      some(n) -> return n
+      none -> {}
+    }
+  }
+  return refused(s, name, "a whole number")
+}
+
+fn float(s: Spot, name: String) -> Float! {
+  if s.kind == DOUBLE {
+    return math.float_from_bits(s.b.int64_le(s.at))
+  }
+  if s.kind == INT32 or s.kind == INT64 {
+    return int(s, name)?.to_float()
+  }
+  if s.kind == EXACT {
+    return exact(s).float() ?? 0.0
+  }
+  return refused(s, name, "a number")
+}
+
+fn bool(s: Spot, name: String) -> Bool! {
+  if s.kind != BOOL {
+    return refused(s, name, "true or false")
+  }
+  s.b.byte(s.at) == 1
+}
+
+fn string(s: Spot, name: String) -> String! {
+  if s.kind != TEXT and s.kind != SYMBOL {
+    return refused(s, name, "a text")
+  }
+  match s.b.slice(s.at + 4, s.end - 1).to_string() {
+    some(text) -> text
+    none -> return Invalid("mongodb: {name} is a text that isn't UTF-8", {"field": name})
+  }
+}
+
+// A String that the database keeps as an ObjectId. Another text comes as it is.
+fn id_text(s: Spot, name: String) -> String! {
+  s.kind == ID ? s.b.slice(s.at, s.end).hex() : string(s, name)?
+}
+
+// A String that the database keeps as a UUID.
+fn uuid(s: Spot, name: String) -> String! {
+  if s.kind == TEXT {
+    return string(s, name)
+  }
+  match bytes_of(s, 4) {
+    some(b) -> if b.len() == 16 {
+      return uuid_text(b)
+    }
+    none -> {}
+  }
+  return refused(s, name, "a UUID")
+}
+
+// (A null is the empty id: that's how one is written.)
+fn id(s: Spot, name: String) -> ObjectId! {
+  if s.is_null() {
+    return ObjectId()
+  }
+  if s.kind != ID {
+    return refused(s, name, "an ObjectId")
+  }
+  ObjectId(s.b.slice(s.at, s.end).hex())
+}
+
+fn bytes(s: Spot, name: String) -> Bytes! {
+  match bytes_of(s, -1) {
+    some(b) -> b
+    none -> return refused(s, name, "bytes")
+  }
+}
+
+// The bytes of a value of this subtype (-1: of any).
+private fn bytes_of(s: Spot, subtype: Int) -> Bytes? {
+  if s.kind != BINARY {
+    return none
+  }
+  match binary_at(s.b, s.at, s.end - s.at) {
+    ok(Binary(data, own)) -> subtype < 0 or own == subtype ? data : none
+    _ -> none
+  }
+}
+
+fn moment(s: Spot, name: String) -> time.Time! {
+  if s.kind != MOMENT {
+    return refused(s, name, "a date")
+  }
+  time.parse_unix_ms(s.b.int64_le(s.at)) catch _ {
+    return Invalid("mongodb: {name} is a date before 1677 or after 2262, which a time.Time can't hold: make the field a mongodb.Value", {"field": name})
+  }
+}
+
+private fn exact(s: Spot) -> Decimal128 {
+  Decimal128(s.b.int64_le(s.at + 8), s.b.int64_le(s.at))
+}
+
+fn decimal128(s: Spot, name: String) -> Decimal128! {
+  if s.kind != EXACT {
+    return refused(s, name, "a decimal number")
+  }
+  exact(s)
+}
+
+fn decimal(s: Spot, name: String) -> Decimal! {
+  if s.kind == INT32 or s.kind == INT64 {
+    return int(s, name)?.to_decimal()
+  }
+  if s.kind == EXACT {
+    match exact(s).decimal() {
+      some(d) -> return d
+      none -> return Invalid("mongodb: {name} is {exact(s).text()}, which a Decimal can't hold", {"field": name})
+    }
+  }
+  return refused(s, name, "a decimal number")
+}
+
+fn value(s: Spot, name: String) -> Value! {
+  value_at(s.b, s.kind, s.at, s.end, Limits()) catch e { return under(e, name) }
+}
+
+fn doc(s: Spot, name: String) -> Doc! {
+  match value(s, name)? {
+    Nested(d) -> d
+    _ -> return refused(s, name, "a document")
+  }
+}
+
+// ================================================================ lists
+
+// Where each item of a list is.
+fn items(s: Spot, name: String) -> List[Spot]! {
+  if s.kind != ARRAY {
+    return refused(s, name, "a list")
+  }
+  var out: List[Spot] = []
+  var here = s.at + 4
+  let last = s.end - 1
+  while here < last {
+    let start = after_zero(s.b, here + 1, last)
+    let size = start < 0 ? -1 : size_of(s.b, s.b.byte(here), start, last)
+    if size < 0 {
+      return broken(here)
+    }
+    out.push(Spot(s.b, s.b.byte(here), start, start + size))
+    here = start + size
+  }
+  out
+}
+
+fn list[T](s: Spot, name: String, read: fn(Spot, String) -> T!) -> List[T]! {
+  var out: List[T] = []
+  for item in items(s, name) {
+    out.push(read(item, name)?)
+  }
+  out
+}
+
+fn ints(s: Spot, name: String) -> List[Int]! {
+  list(s, name, int)
+}
+
+fn floats(s: Spot, name: String) -> List[Float]! {
+  list(s, name, float)
+}
+
+fn strings(s: Spot, name: String) -> List[String]! {
+  list(s, name, string)
+}
+
+fn id_texts(s: Spot, name: String) -> List[String]! {
+  list(s, name, id_text)
+}
+
+fn bools(s: Spot, name: String) -> List[Bool]! {
+  list(s, name, bool)
+}
+
+fn moments(s: Spot, name: String) -> List[time.Time]! {
+  list(s, name, moment)
+}
+
+fn decimals(s: Spot, name: String) -> List[Decimal]! {
+  list(s, name, decimal)
+}
+
+fn ids(s: Spot, name: String) -> List[ObjectId]! {
+  list(s, name, id)
+}
+
+fn all_bytes(s: Spot, name: String) -> List[Bytes]! {
+  list(s, name, bytes)
+}
+
+fn some_values(s: Spot, name: String) -> List[Value]! {
+  list(s, name, value)
+}
+
+fn docs(s: Spot, name: String) -> List[Doc]! {
+  list(s, name, doc)
+}
+
+// ================================================================ any other type, through JSON
+
+// `like` is a value of the type wanted.
+fn decoded[T](s: Spot, name: String, _like: T) -> T! {
+  let read: T! = json.decode(plain.json_of(value(s, name)?))
+  read catch e {
+    return Invalid("mongodb: {name} doesn't fit its type: {e.message}", {"field": name})
+  }
+}
+
+fn decoded_or_none[T](s: Spot, name: String, _like: T?) -> T?! {
+  let read: T! = json.decode(plain.json_of(value(s, name)?))
+  read catch e {
+    return Invalid("mongodb: {name} doesn't fit its type: {e.message}", {"field": name})
+  }
+}
+
+/*
+  Writes a value that went through JSON: an enum's text, a Map, a list of
+  lists. A type with fields must say so, with #[One] or #[Many]: its dates
+  and ids would become texts here, and nobody would notice.
+*/
+fn write_json(given: Out, name: String, kind: String, text: String) -> Out {
+  var w = given
+  if (text.starts_with("\{") and not kind.contains("Map[")) or text.starts_with("[\{") {
+    w.refuse("the field {name} holds a type of yours: write #[One] above it, or #[Many] for a list")
+    return w
+  }
+  match extended.read(text) {
+    ok(v) -> w.value(name, v)
+    err(e) -> w.refuse(e.message)
+  }
+  w
+}
+
+// ================================================================ what doesn't fit
+
+private fn refused(s: Spot, name: String, wanted: String) -> Error {
+  let held = value_at(s.b, s.kind, s.at, s.end, Limits()) catch _ { values.Undefined }
+  Invalid("mongodb: {name} must be {wanted}, and it's {held.is_null() ? "null: a field that can be null is a `T?`" : "of the kind {held.kind()}"}", {"field": name})
+}
+
+fn missing(name: String) -> Error {
+  Invalid("mongodb: {name} isn't in the document, and it's required", {"field": name})
+}
+
+fn broken(at: Int) -> Error {
+  Invalid("mongodb: this isn't BSON, at byte {at}: a value that isn't whole", {"offset": "{at}"})
+}
+
+// A failure inside the field `name`: the whole way to it.
+fn under(e: Error, name: String) -> Error {
+  match e.fields["field"] {
+    some(inner) -> {
+      let path = "{name}.{inner}"
+      Invalid(e.message.replace("mongodb: {inner} ", "mongodb: {path} "), {"field": path})
+    }
+    none -> e
+  }
+}
+
+// ================================================================ empty values of a type
+
+/*
+  Values of a type whose fields all have a default, for the lists and the
+  optional fields of #[Document] types. BinX has no other way to make a value
+  of a type that a package can't name: `@fills` is what drivers of SQL
+  databases use, and here every column is missing, so every field takes its
+  default.
+*/
+type Blanks {
+  n: Int
+
+  @fills(rows)
+  fn list(self) -> List[Row]! {
+    return Invalid("{self.n} rows with no type to fill")
+  }
+
+  @fills(rows)
+  fn one(self) -> Row! {
+    return Invalid("{self.n} rows with no type to fill")
+  }
+
+  fn rows(self) -> List[Blank]! {
+    [Blank(self.n)]
+  }
+}
+
+type Row {
+  n: Int
+}
+
+// What `@fills` asks for. No column is there, so nothing is ever read.
+type Blank {
+  n: Int
+
+  fn size(self) -> Int {
+    self.n
+  }
+
+  fn place(self, _name: String) -> Int {
+    -1
+  }
+
+  fn spot(self, _row: Int, _column: Int) -> Int {
+    -1
+  }
+
+  fn direct(self, _column: Int) -> Int {
+    0
+  }
+
+  fn int_now(self, _spot: Int, _column: Int) -> Int {
+    0
+  }
+
+  fn bool_now(self, _spot: Int, _column: Int) -> Bool {
+    false
+  }
+
+  fn float_now(self, _spot: Int, _column: Int) -> Float {
+    0.0
+  }
+
+  fn string_at(self, _spot: Int, _column: Int) -> String? {
+    none
+  }
+
+  fn int_at(self, _spot: Int, _column: Int) -> Int? {
+    none
+  }
+
+  fn float_at(self, _spot: Int, _column: Int) -> Float? {
+    none
+  }
+
+  fn decimal_at(self, _spot: Int, _column: Int) -> Decimal? {
+    none
+  }
+
+  fn bool_at(self, _spot: Int, _column: Int) -> Bool? {
+    none
+  }
+
+  fn bytes_at(self, _spot: Int, _column: Int) -> Bytes? {
+    none
+  }
+
+  fn time_at(self, _spot: Int, _column: Int) -> time.Time? {
+    none
+  }
+
+  fn json_at(self, _spot: Int, _column: Int) -> String? {
+    none
+  }
+
+  fn columns_of(self) -> List[String] {
+    []
+  }
+
+  fn refused(self, _spot: Int, _column: Int, field: String, want: String) -> ! {
+    return Invalid("{field} must be {want}")
+  }
+
+  // A field without a default.
+  fn missing(self, _name: String, field: String) -> ! {
+    return Invalid("{field} needs a default value: `= 0`, `= \"\"`, `= []`...")
+  }
+}

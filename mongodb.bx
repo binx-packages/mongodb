@@ -1,0 +1,78 @@
+/*
+  mongodb: a driver for MongoDB.
+*/
+
+export bson.values.{Value, Doc, Valued}
+export bson.ids.{ObjectId, id, new_id}
+export bson.decimals.{Decimal128}
+export bson.reading.{Limits, decode, decode_with}
+export documents.kinds.{Kind}
+export documents.documents.{LOADED}
+
+/*
+  Above a type, for documents of that shape.
+
+    import mongodb.{Document, Id, Many}
+
+    #[Document(collection: "cafes")]
+    type Cafe {
+      #[Id]
+      id: String = ""
+      name: String = ""
+      seats: Int = 0
+      opened: time.Time? = none
+    }
+
+    let cafes = Cafe.on(client.database("shop"))
+
+  Every field needs a default value: it's what a field that isn't in the
+  document gets.
+*/
+#[Mark]
+type Document {
+  // The collection's name; "": the type's, as `order_lines` for OrderLine.
+  collection: String = ""
+
+  // Every field must be in the document, but for the optional ones.
+  complete: Bool = false
+
+  // `omit_empty` for every field (below).
+  omit_empty: Bool = false
+}
+
+// How one field is written and read.
+#[Mark]
+type Field {
+  // Its name in the document; "": the field's own.
+  name: String = ""
+
+  // Another name that is read too, an old one for example; "": none.
+  alias: String = ""
+  kind: Kind = "as_is"
+
+  // Not written, not read.
+  skip: Bool = false
+
+  // Not written when it's 0, "", false, none, or holds nothing.
+  omit_empty: Bool = false
+
+  // It must be in the document.
+  required: Bool = false
+}
+
+// The field that is the document's `_id`. A String is kept as an ObjectId, and
+// one that is empty gets a new id when it's inserted.
+#[Mark]
+type Id {
+  kind: Kind = "object_id"
+}
+
+// The field is another #[Document] type, `Address` or `Address?`.
+#[Mark]
+type One {
+}
+
+// The field is a list of another #[Document] type, `List[Line]`.
+#[Mark]
+type Many {
+}

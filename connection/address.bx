@@ -1,0 +1,696 @@
+/*
+  connection/address.bx: a connection string as settings. An inner part of the
+  mongodb package: use `import mongodb`.
+
+  A wrong or unknown option is a failure, said when the program starts, and not
+  something to find out later. The password is never in a message.
+*/
+
+import bson.bits.{hex_digit}
+import connection.options.{
+  Compressor,
+  Host,
+  Mechanism,
+  ReadLevel,
+  ReadMode,
+  Settings,
+  TokenSource,
+  Watching,
+}
+
+// Every option, in the letters of its documentation. Capitals don't matter.
+let OPTIONS = [
+  "appName",
+  "authMechanism",
+  "authMechanismProperties",
+  "authSource",
+  "compressors",
+  "connectTimeoutMS",
+  "directConnection",
+  "enableOverloadRetargeting",
+  "heartbeatFrequencyMS",
+  "j",
+  "journal",
+  "loadBalanced",
+  "localThresholdMS",
+  "maxAdaptiveRetries",
+  "maxConnecting",
+  "maxIdleTimeMS",
+  "maxPoolSize",
+  "maxStalenessSeconds",
+  "minPoolSize",
+  "proxyHost",
+  "proxyPassword",
+  "proxyPort",
+  "proxyUsername",
+  "readConcernLevel",
+  "readPreference",
+  "readPreferenceTags",
+  "replicaSet",
+  "retryReads",
+  "retryWrites",
+  "serverMonitoringMode",
+  "serverSelectionTimeoutMS",
+  "serverSelectionTryOnce",
+  "socketTimeoutMS",
+  "srvAllowedHostsSuffix",
+  "srvMaxHosts",
+  "srvServiceName",
+  "ssl",
+  "timeoutMS",
+  "tls",
+  "tlsAllowInvalidCertificates",
+  "tlsAllowInvalidHostnames",
+  "tlsCAFile",
+  "tlsCertificateKeyFile",
+  "tlsCertificateKeyFilePassword",
+  "tlsDisableCertificateRevocationCheck",
+  "tlsDisableOCSPEndpointCheck",
+  "tlsInsecure",
+  "uuidRepresentation",
+  "w",
+  "waitQueueTimeoutMS",
+  "wTimeoutMS",
+  "zlibCompressionLevel",
+]
+
+// The longest connection string that is read.
+let LONGEST = 65_536
+
+private fn wrong(why: String) -> Error {
+  Invalid("mongodb: the connection string is wrong: {why}")
+}
+
+// ================================================================ the whole
+
+// A connection string: mongodb://user:password@host:port,host/database?options
+// or mongodb+srv://name/database?options.
+fn parse(address: String) -> Settings! {
+  if address.len() > LONGEST {
+    return wrong("it's longer than {LONGEST} bytes")
+  }
+  var s = Settings()
+  var rest = ""
+  if address.starts_with("mongodb://") {
+    rest = address.slice(10, address.len())
+  } else if address.starts_with("mongodb+srv://") {
+    rest = address.slice(14, address.len())
+    s.tls = true
+  } else {
+    return wrong("it begins with mongodb:// or mongodb+srv://")
+  }
+  let srv = s.tls
+
+  // The options, then the database, then who and where.
+  var asked = ""
+  match rest.find("?") {
+    some(at) -> {
+      asked = rest.slice(at + 1, rest.len())
+      rest = rest.slice(0, at)
+    }
+    none -> {}
+  }
+  if rest.contains("%2F") and rest.contains(".sock") or rest.contains("%2f") and rest.contains(".sock") {
+    return wrong("BinX has no Unix sockets: use the server's name or address")
+  }
+
+  // The user and the password end at the last @ before the database.
+  match rest.find("/") {
+    some(at) -> {
+      let name = decoded(rest.slice(at + 1, rest.len()), "the database")?
+      if name.contains("@") {
+        return wrong("a / in the user or the password is written %2F, and an @ is %40")
+      }
+      if name != "" {
+        s.database = database_name(name)?
+      }
+      rest = rest.slice(0, at)
+    }
+    none -> {}
+  }
+
+  let login = rest.find_last("@")
+  match login {
+    some(at) -> {
+      s = with_login(s, rest.slice(0, at))?
+      rest = rest.slice(at + 1, rest.len())
+    }
+    none -> {}
+  }
+
+  if srv {
+    s.srv_name = srv_host(rest)?
+  } else {
+    s.hosts = hosts(rest)?
+  }
+
+  s = with_options(s, asked)?
+  checked(settled(s))
+}
+
+// Text with %40 and the like in it. (A + stays a +: this isn't a form.)
+private fn decoded(text: String, what: String) -> String! {
+  if not text.contains("%") {
+    return text
+  }
+  var out: List[Byte] = []
+  var at = 0
+  while at < text.len() {
+    var b = text.byte(at)
+    if b == 37 {
+      let high = at + 2 < text.len() ? hex_digit(text.byte(at + 1)) : -1
+      let low = at + 2 < text.len() ? hex_digit(text.byte(at + 2)) : -1
+      if high < 0 or low < 0 {
+        return wrong("{what} has a % without two hex digits after it: a % itself is written %25")
+      }
+      b = high * 16 + low
+      at += 2
+    }
+    out.push(b)
+    at += 1
+  }
+  match out.to_bytes().to_string() {
+    some(t) -> t
+    none -> return wrong("{what} isn't text in UTF-8")
+  }
+}
+
+// ================================================================ who and where
+
+private fn with_login(given: Settings, login: String) -> Settings! {
+  var s = given
+  if login.contains("@") {
+    return wrong("an @ in the user or the password is written %40")
+  }
+  var user = login
+  match login.find(":") {
+    some(at) -> {
+      user = login.slice(0, at)
+      let secret = login.slice(at + 1, login.len())
+      if secret.contains(":") {
+        return wrong("a : in the user or the password is written %3A")
+      }
+      s.password = decoded(secret, "the password")?
+    }
+    none -> {}
+  }
+  s.user = decoded(user, "the user")?
+  if s.user == "" {
+    return wrong("there's an @, and no user before it")
+  }
+  s
+}
+
+private fn hosts(list: String) -> List[Host]! {
+  var out: List[Host] = []
+  for one in list.split(",") {
+    out.push(host(decoded(one, "a host")?)?)
+  }
+  out
+}
+
+// "name", "name:port", "[::1]:port".
+fn host(text: String) -> Host! {
+  var name = text
+  var port = "27017"
+  if text.starts_with("[") {
+    match text.find("]") {
+      some(end) -> {
+        name = text.slice(1, end)
+        let rest = text.slice(end + 1, text.len())
+        if rest != "" {
+          if not rest.starts_with(":") {
+            return wrong("after [{name}] comes nothing, or a : and the port")
+          }
+          port = rest.slice(1, rest.len())
+        }
+        if not name.contains(":") {
+          return wrong("only an IPv6 address stands in brackets, not \"{name}\"")
+        }
+      }
+      none -> return wrong("a [ has no ] after it")
+    }
+  } else {
+    match text.find(":") {
+      some(at) -> {
+        name = text.slice(0, at)
+        port = text.slice(at + 1, text.len())
+        if port.contains(":") {
+          return wrong("an IPv6 address stands in brackets, like [::1]")
+        }
+      }
+      none -> {}
+    }
+  }
+  if name == "" {
+    return wrong("a host is missing")
+  }
+  for i in 0..name.len() {
+    if name.byte(i) <= 32 or name.byte(i) == 127 {
+      return wrong("a host has a space or a control character in it")
+    }
+  }
+  match port.to_int() {
+    some(n) -> {
+      if n < 1 or n > 65535 or port.starts_with("+") {
+        return wrong("a port is from 1 to 65535, not {port}")
+      }
+      Host(name.lower(), n)
+    }
+    none -> return wrong("a port is a number from 1 to 65535, not \"{port}\"")
+  }
+}
+
+// The one name of a mongodb+srv:// address.
+private fn srv_host(text: String) -> String! {
+  let name = decoded(text, "the host")?.lower()
+  if name.contains(",") {
+    return wrong("mongodb+srv:// takes one name, whose servers DNS lists")
+  }
+  if name.contains(":") {
+    return wrong("mongodb+srv:// takes a name without a port: DNS says the ports")
+  }
+  if name == "" or name.starts_with(".") or name.ends_with(".") or name.contains("..") or name.contains(" ") {
+    return wrong("mongodb+srv:// needs a name such as cluster.example.ca")
+  }
+  name
+}
+
+private fn database_name(name: String) -> String! {
+  for bad in ["/", "\\", " ", "\"", "$", "\0"] {
+    if name.contains(bad) {
+      return wrong("a database's name can't have any of / \\ \" $, a space or a zero byte")
+    }
+  }
+  name
+}
+
+// ================================================================ the options
+
+// `text` is what stands after the ?. The TXT record of a mongodb+srv://
+// address has some too.
+fn with_options(given: Settings, text: String) -> Settings! {
+  var s = given
+  if text == "" {
+    return s
+  }
+  var seen: Map[String, String] = {}
+  for part in text.split("&") {
+    if part == "" {
+      continue
+    }
+    let at = part.find("=") ?? 0
+    if at == 0 {
+      return wrong("an option is a name, an = and a value")
+    }
+    let name = official(part.slice(0, at))?
+    let raw = part.slice(at + 1, part.len())
+    let value = decoded(raw, name)?
+
+    let before = seen[name]
+    match before {
+      some(old) -> {
+        if (name == "tls") and old != value {
+          return wrong("tls and ssl are the same option, and they say different things")
+        }
+        if name != "tls" and name != "readPreferenceTags" {
+          return wrong("{name} is there twice")
+        }
+      }
+      none -> {}
+    }
+    seen[name] = value
+    if value == "" and name != "readPreferenceTags" {
+      return wrong("{name} has no value")
+    }
+    s = with_option(s, name, value, raw)?
+  }
+
+  // What doesn't go together.
+  if (seen.has("proxyPort") or seen.has("proxyUsername") or seen.has("proxyPassword")) and not seen.has("proxyHost") {
+    return wrong("an option of the proxy needs proxyHost")
+  }
+  s
+}
+
+// The name of an option as its documentation writes it.
+private fn official(name: String) -> String! {
+  let low = name.lower()
+  for one in OPTIONS {
+    if one.lower() == low {
+      return match one {
+        "ssl" -> "tls"
+        "j" -> "journal"
+        _ -> one
+      }
+    }
+  }
+  let near = nearest(low)
+  return wrong("there's no option \"{shown(name)}\"" + (near == "" ? "" : ": did you mean {near}?"))
+}
+
+// Names people type are shown only when they're short and plain.
+private fn shown(name: String) -> String {
+  name.len() > 40 ? name.slice(0, 40) + "..." : name
+}
+
+// The option that has the same letters but for one or two.
+private fn nearest(low: String) -> String {
+  var best = ""
+  var least = 3
+  if low.len() > 40 {
+    return ""
+  }
+  for one in OPTIONS {
+    let d = distance(low, one.lower())
+    if d < least and d < one.len() / 2 {
+      least = d
+      best = one
+    }
+  }
+  best
+}
+
+// How many letters to add, take away or change to get from `a` to `b`.
+private fn distance(a: String, b: String) -> Int {
+  var row: List[Int] = []
+  for j in 0..b.len() + 1 {
+    row.push(j)
+  }
+  for i in 0..a.len() {
+    var corner = row[0]
+    row[0] = i + 1
+    for j in 0..b.len() {
+      let up = row[j + 1]
+      var least = a.byte(i) == b.byte(j) ? corner : corner + 1
+      if up + 1 < least {
+        least = up + 1
+      }
+      if row[j] + 1 < least {
+        least = row[j] + 1
+      }
+      corner = up
+      row[j + 1] = least
+    }
+  }
+  row[b.len()]
+}
+
+private fn on(name: String, value: String) -> Bool! {
+  match value {
+    "true" -> true
+    "false" -> false
+    _ -> return wrong("{name} is true or false")
+  }
+}
+
+private fn number(name: String, value: String, least: Int, most: Int) -> Int! {
+  match value.to_int() {
+    some(n) -> {
+      if n < least or n > most {
+        return wrong("{name} is from {least} to {most}, not {n}")
+      }
+      n
+    }
+    none -> return wrong("{name} is a whole number")
+  }
+}
+
+// Milliseconds, up to a month.
+private fn ms(name: String, value: String) -> Int! {
+  number(name, value, 0, 2_678_400_000)
+}
+
+private fn choice[T](name: String, found: T!, all: String) -> T! {
+  match found {
+    ok(v) -> v
+    err(_) -> return wrong("{name} is one of {all}")
+  }
+}
+
+private fn with_option(given: Settings, name: String, value: String, raw: String) -> Settings! {
+  var s = given
+  match name {
+    "appName" -> {
+      if value.len() > 128 {
+        return wrong("appName has at most 128 bytes")
+      }
+      s.app_name = value
+    }
+    "authMechanism" -> s.mechanism = mechanism(value)?
+    "authMechanismProperties" -> s = with_properties(s, raw)?
+    "authSource" -> s.auth_source = value
+    "compressors" -> {
+      s.compressors = []
+      for one in value.split(",") {
+        let c = choice(name, Compressor.from(one), "zstd, snappy and zlib, with commas between them")?
+        if not s.compressors.contains(c) {
+          s.compressors.push(c)
+        }
+      }
+    }
+    "zlibCompressionLevel" -> s.zlib_level = number(name, value, -1, 9)?
+    "connectTimeoutMS" -> s.connect_ms = ms(name, value)?
+    "socketTimeoutMS" -> s.socket_ms = ms(name, value)?
+    "timeoutMS" -> s.timeout_ms = ms(name, value)?
+    "serverSelectionTimeoutMS" -> s.selection_ms = number(name, value, 1, 2_678_400_000)?
+    "heartbeatFrequencyMS" -> s.heartbeat_ms = number(name, value, 500, 2_678_400_000)?
+    "localThresholdMS" -> s.local_threshold_ms = ms(name, value)?
+    "waitQueueTimeoutMS" -> s.wait_queue_ms = ms(name, value)?
+    "maxIdleTimeMS" -> s.max_idle_ms = ms(name, value)?
+    "maxPoolSize" -> s.max_pool_size = number(name, value, 0, 100_000)?
+    "minPoolSize" -> s.min_pool_size = number(name, value, 0, 100_000)?
+    "maxConnecting" -> s.max_connecting = number(name, value, 1, 1000)?
+    "directConnection" -> s.direct = on(name, value)?
+    "loadBalanced" -> s.load_balanced = on(name, value)?
+    "replicaSet" -> s.replica_set = value
+    "serverMonitoringMode" -> s.watching = choice(name, Watching.from(value), "auto, stream and poll")?
+    "serverSelectionTryOnce" -> {
+      // (For programs with one thread. The option changes nothing here.)
+      let _ = on(name, value)?
+    }
+    "retryReads" -> s.retry_reads = on(name, value)?
+    "retryWrites" -> s.retry_writes = on(name, value)?
+    "maxAdaptiveRetries" -> s.overload_retries = number(name, value, 0, 1000)?
+    "enableOverloadRetargeting" -> s.overload_other_server = on(name, value)?
+    "srvServiceName" -> s.srv_service = value
+    "srvMaxHosts" -> s.srv_max_hosts = number(name, value, 0, 100_000)?
+    "srvAllowedHostsSuffix" -> s.srv_allowed_suffix = value.lower()
+    "readConcernLevel" -> s = with_level(s, value)
+    "readPreference" -> s.read.mode = choice(
+      name,
+      ReadMode.from(value),
+      "primary, primaryPreferred, secondary, secondaryPreferred and nearest",
+    )?
+    "readPreferenceTags" -> s.read.tags.push(tags(value)?)
+    "maxStalenessSeconds" -> s.read.max_staleness_seconds = number(name, value, -1, 2_147_483_647)?
+    "w" -> s.write.w = value
+    "journal" -> s.write.journal = on(name, value)?
+    "wTimeoutMS" -> s.write.timeout_ms = ms(name, value)?
+    "tls" -> s.tls = on(name, value)?
+    "tlsCAFile" -> s.tls_ca_file = value
+    "tlsCertificateKeyFile" -> s.tls_certificate_key_file = value
+    "proxyHost" -> s.proxy_host = value
+    "proxyPort" -> s.proxy_port = number(name, value, 1, 65535)?
+    "proxyUsername" -> s.proxy_user = value
+    "proxyPassword" -> s.proxy_password = value
+    "uuidRepresentation" -> {
+      if value != "standard" {
+        return wrong("uuidRepresentation is standard: UUIDs are written in their own form, subtype 4")
+      }
+    }
+    "tlsDisableOCSPEndpointCheck", "tlsDisableCertificateRevocationCheck" -> {
+      // (Nobody is asked whether a certificate was taken back, so there's
+      // nothing to turn off.)
+      let _ = on(name, value)?
+    }
+    "tlsCertificateKeyFilePassword" -> return wrong("the key in tlsCertificateKeyFile must have no password: take it off with openssl pkey")
+    _ -> {
+      // tlsInsecure, tlsAllowInvalidCertificates, tlsAllowInvalidHostnames
+      if on(name, value)? {
+        return wrong("{name} isn't possible: BinX always checks certificates. For a server with a certificate of your own, give its authority in tlsCAFile")
+      }
+    }
+  }
+  s
+}
+
+private fn with_level(given: Settings, value: String) -> Settings {
+  var s = given
+  match ReadLevel.from(value) {
+    ok(level) -> s.read_level = level
+    err(_) -> s.read_level_named = value
+  }
+  s
+}
+
+private fn mechanism(value: String) -> Mechanism! {
+  if value == "GSSAPI" {
+    return wrong("the mechanism GSSAPI (Kerberos) isn't in this package")
+  }
+  let all = "SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, PLAIN, MONGODB-AWS and MONGODB-OIDC"
+  choice("authMechanism", Mechanism.from(value), all)
+}
+
+// "dc:montreal,rack:1"
+private fn tags(value: String) -> Map[String, String]! {
+  var out: Map[String, String] = {}
+  if value == "" {
+    return out
+  }
+  for one in value.split(",") {
+    match one.find(":") {
+      some(at) -> out[one.slice(0, at).trim()] = one.slice(at + 1, one.len()).trim()
+      none -> return wrong("readPreferenceTags is like dc:montreal,rack:1")
+    }
+  }
+  out
+}
+
+// "NAME:value,NAME:value", where a value can have %2C for a comma.
+private fn with_properties(given: Settings, raw: String) -> Settings! {
+  var s = given
+  for one in raw.split(",") {
+    let pair = one.contains(":") ? one : decoded(one, "authMechanismProperties")?
+    let at = pair.find(":") ?? 0
+    if at == 0 {
+      return wrong("authMechanismProperties is like NAME:value,NAME:value")
+    }
+    let name = pair.slice(0, at)
+    let value = decoded(pair.slice(at + 1, pair.len()), name)?
+    match name {
+      "AWS_SESSION_TOKEN" -> s.aws_token = value
+      "ENVIRONMENT" -> s.oidc_source = choice(name, TokenSource.from(value), "azure, gcp, k8s and test")?
+      "TOKEN_RESOURCE" -> s.oidc_resource = value
+      _ -> return wrong("authMechanismProperties has no \"{shown(name)}\"")
+    }
+  }
+  s
+}
+
+// ================================================================ what follows from it
+
+// The source of the login, when it isn't said.
+fn settled(given: Settings) -> Settings {
+  var s = given
+  if s.auth_source == "" and (s.user != "" or s.mechanism != options.Agreed) {
+    match s.mechanism {
+      X509, Aws, Oidc -> s.auth_source = "$external"
+      Plain -> s.auth_source = s.database == "" ? "$external" : s.database
+      _ -> s.auth_source = s.database == "" ? "admin" : s.database
+    }
+  }
+  s
+}
+
+// What can't be together, for settings made by hand too.
+fn checked(s: Settings) -> Settings! {
+  if s.hosts.len() == 0 and s.srv_name == "" {
+    return Invalid("mongodb: the settings have no host")
+  }
+  if s.direct and (s.hosts.len() > 1 or s.srv_name != "") {
+    return wrong("directConnection takes one host")
+  }
+  if s.load_balanced {
+    if s.direct {
+      return wrong("loadBalanced and directConnection can't be together")
+    }
+    if s.replica_set != "" {
+      return wrong("loadBalanced and replicaSet can't be together")
+    }
+    if s.hosts.len() > 1 {
+      return wrong("loadBalanced takes one host: the balancer's")
+    }
+  }
+  if s.srv_name == "" and (s.srv_service != "mongodb" or s.srv_max_hosts > 0 or s.srv_allowed_suffix != "") {
+    return wrong("srvServiceName, srvMaxHosts and srvAllowedHostsSuffix are for mongodb+srv://")
+  }
+  if s.srv_max_hosts > 0 and (s.replica_set != "" or s.load_balanced) {
+    return wrong("srvMaxHosts can't be together with replicaSet or loadBalanced")
+  }
+  if s.max_pool_size > 0 and s.min_pool_size > s.max_pool_size {
+    return wrong("minPoolSize is more than maxPoolSize")
+  }
+  if s.max_pool_size < 0 or s.min_pool_size < 0 or s.max_connecting < 1 {
+    return Invalid("mongodb: max_pool_size and min_pool_size are 0 or more, and max_connecting 1 or more")
+  }
+  if s.heartbeat_ms < 500 {
+    return Invalid("mongodb: heartbeat_ms is 500 or more, not {s.heartbeat_ms}")
+  }
+  if (s.proxy_user == "") != (s.proxy_password == "") {
+    return wrong("the proxy needs both a user and a password, or none")
+  }
+  if s.max_message < 48_000_000 or s.max_message > 2_147_483_647 {
+    return Invalid("mongodb: max_message is from 48,000,000 to 2,147,483,647 bytes")
+  }
+  s.read.checked()?
+  s.write.checked()?
+  login_checked(s)?
+  s
+}
+
+private fn login_checked(s: Settings) -> ! {
+  if s.password.contains("\0") or s.user.contains("\0") {
+    return wrong("a user or a password can't have a zero byte")
+  }
+  if s.auth_source == "" and s.user != "" {
+    return wrong("the login needs an authSource")
+  }
+  let external = s.auth_source == "$external"
+  match s.mechanism {
+    Agreed -> {}
+    ScramSha1, ScramSha256, Plain -> {
+      if s.user == "" {
+        return wrong("{s.mechanism} needs a user and a password")
+      }
+    }
+    X509 -> {
+      if s.password != "" {
+        return wrong("MONGODB-X509 takes no password: the certificate says who it is")
+      }
+      if not external {
+        return wrong("the authSource of MONGODB-X509 is $external")
+      }
+    }
+    Aws -> {
+      if (s.user == "") != (s.password == "") {
+        return wrong("MONGODB-AWS needs a key and its secret, or none of the two")
+      }
+      if s.user == "" and s.aws_token != "" {
+        return wrong("AWS_SESSION_TOKEN goes with a key and its secret")
+      }
+      if not external {
+        return wrong("the authSource of MONGODB-AWS is $external")
+      }
+    }
+    Oidc -> {
+      if s.password != "" {
+        return wrong("MONGODB-OIDC takes no password")
+      }
+      if not external {
+        return wrong("the authSource of MONGODB-OIDC is $external")
+      }
+      match s.oidc_source {
+        Azure -> {
+          if s.oidc_resource == "" {
+            return wrong("ENVIRONMENT:azure needs a TOKEN_RESOURCE")
+          }
+        }
+        Gcp -> {
+          if s.oidc_resource == "" {
+            return wrong("ENVIRONMENT:gcp needs a TOKEN_RESOURCE")
+          }
+          if s.user != "" {
+            return wrong("ENVIRONMENT:gcp takes no user")
+          }
+        }
+        Kubernetes, TokenFile -> {
+          if s.user != "" {
+            return wrong("this ENVIRONMENT takes no user")
+          }
+        }
+        FromFunction -> {}
+      }
+    }
+  }
+}
