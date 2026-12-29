@@ -190,8 +190,9 @@ fn test_opening_ahead_fails() -> ! {
   let c = mongodb.connect(s.uri("minPoolSize=2&heartbeatFrequencyMS=60000"))
   c.ping()
   let pool = c.place.engine.cluster.all_pools()[0]
+  // (The monitor's, and two that are open and waiting.)
   for _ in 0..100 {
-    if pool.total.get() < 2 {
+    if s.connections.get() < 3 or pool.opening.get() > 0 {
       time.sleep(30)
     }
   }

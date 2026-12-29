@@ -554,7 +554,23 @@ Only as fields: `choose` (a function that gets the servers an operation may go t
 
 ## Speed
 
-SPEED
+The same work with this package, the official Rust crate (mongodb 3.11.0, Rust 1.100.1, LTO) and the official Go driver (2.11.0, Go 1.25.4), in nanoseconds for one, on an Apple M1 with macOS. "Tuned" is `binx build --unchecked`. The server is MongoDB 8.0 in Docker on the same machine, and each program may open 100 connections. Five runs of each program, taking turns, with 3 to 10 turns inside each: the best and the middle one. [bench/run.sh](bench/run.sh) does it all. The load was 4 at the start and 9 at the end, partly from other programs.
+
+| ns for one, best / middle | mongodb | mongodb (tuned) | Rust | Go |
+|---|---|---|---|---|
+| insert one | 200,601 / 210,044 | 169,543 / 197,830 | 199,329 / 217,974 | 187,955 / 201,392 |
+| insert 10,000 at once | 4,474 / 4,769 | 4,359 / 4,584 | 3,513 / 3,838 | 4,904 / 5,366 |
+| find by id, 1 process | 182,174 / 205,546 | 190,599 / 209,616 | 209,118 / 224,983 | 194,830 / 207,342 |
+| find by id, 64 processes | 37,116 / 50,268 | 36,529 / 50,658 | 35,778 / 48,616 | 46,265 / 59,658 |
+| read 100,000 into a type | 1,782 / 1,873 | 1,798 / 1,852 | 1,656 / 1,737 | 4,556 / 4,851 |
+| BSON: a type written | 1,347 / 1,368 | 1,347 / 1,372 | 538 / 550 | 1,421 / 1,479 |
+| BSON: a type read | 1,407 / 1,425 | 1,334 / 1,350 | 1,136 / 1,166 | 2,666 / 2,760 |
+| BSON: a free document read | 1,279 / 1,337 | 1,235 / 1,300 | 1,982 / 2,086 | 5,123 / 5,382 |
+| BSON: a free document written | 1,659 / 1,707 | 1,644 / 1,696 | 541 / 562 | 1,272 / 1,361 |
+
+- **Asking one thing at a time** takes what the server and the way there take: the three are within the noise of the machine.
+- **Reading** many documents into a type is more than twice as fast as Go, and 8% behind Rust. A free document is read faster than in both.
+- **Writing BSON** is where this package is behind: Rust is two and a half to three times as fast, and Go is a quarter faster for free documents. A large insert is 9% faster than Go and 27% behind Rust.
 
 ## Tests
 
