@@ -198,7 +198,7 @@ fn opened(message: Bytes, host: String, limits: Limits) -> Reply! {
   Reply(data, at + 5, end, flags & 2 == 2, Limits(limits.max_depth, 0, limits.max_values))
 }
 
-private fn grown(how: Int, data: Bytes, size: Int) -> Bytes! {
+fn grown(how: Int, data: Bytes, size: Int) -> Bytes! {
   match how {
     0 -> data
     1 -> snappy.decompress_with(data, snappy.Options(size))?

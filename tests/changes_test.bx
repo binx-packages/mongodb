@@ -1,0 +1,281 @@
+/*
+  tests/changes_test.bx: filters, changes, writes and their results, with a
+  pretend server.
+*/
+
+import mongodb.{Doc}
+import shared
+import tests.pretend.{Act, Pretend, start}
+
+private fn talk_to(answers: List[Doc]) -> Pretend! {
+  // The answers in order, and the last one again and again.
+  let next = shared.number(0)
+  start(fn(d) => reply(d, answers, next))?
+}
+
+private fn reply(d: Doc, answers: List[Doc], next: shared.Number) -> Act {
+  if d.names[0] == "hello" or d.names[0] == "isMaster" or d.names[0] == "endSessions" {
+    return pretend.Usual
+  }
+  let i = next.add(1) - 1
+  pretend.Say(answers[i < answers.len() ? i : answers.len() - 1])
+}
+
+private fn cafes(s: Pretend) -> mongodb.Collection[Doc]! {
+  mongodb.connect(s.uri("retryWrites=false"))?.default_database()?.collection("cafes")
+}
+
+private fn done(n: Int) -> Doc {
+  Doc().with("ok", 1).with("n", n).with("nModified", n)
+}
+
+private fn asked(s: Pretend) -> String {
+  s.next().without("lsid").without("$db").json()
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+fn test_filters_as_documents() -> ! {
+  let a = mongodb.all()
+  let place = Doc().with("type", "Point")
+  let cases: Map[String, mongodb.Filter] = {
+    '{}': a,
+    '{"a":1}': mongodb.equals("a", 1),
+    '{"a":{"$eq":{"$ne":1}}}': mongodb.equals("a", Doc().with("$ne", 1)),
+    '{"a":{"$eq":{"$regularExpression":{"pattern":"x","options":""}}}}': mongodb.equals("a", mongodb.Regex("x", "")),
+    '{"a":["$x"]}': mongodb.equals("a", ["$x"]),
+    '{"a":{"$gt":1,"$lt":5,"$eq":7},"$and":[{"a":{"$gt":2}}]}': a.more_than("a", 1).less_than("a", 5).more_than("a", 2).equals("a", 7),
+    '{"a":1,"$and":[{"a":{"$gt":2}}]}': a.equals("a", 1).more_than("a", 2),
+    '{"a":{"$regularExpression":{"pattern":"^a\\\\.b \\\\x00é","options":""}}}': a.starts_with("a", "a.b \0é"),
+    '{"$or":[{"a":1},{"b":2}],"$and":[{"$or":[{"c":3}]}]}': a.either([mongodb.equals("a", 1), mongodb.equals("b", 2)]).either([mongodb.equals("c", 3)]),
+    '{"$or":[{"a":1}]}': mongodb.either([mongodb.equals("a", 1)]),
+    '{"$text":{"$search":"café","$language":"fr","$caseSensitive":true,"$diacriticSensitive":false}}': a.text_with("café", "fr", true, false),
+    '{"a":{"$nearSphere":{"$geometry":{"type":"Point","coordinates":[1.0,2.0]}}}}': a.near("a", 1.0, 2.0, 0.0),
+    '{"a":{"$geoWithin":{"$geometry":{"type":"Point"}}},"b":{"$geoIntersects":{"$geometry":{"type":"Point"}}}}': a.within("a", place).crosses("b", place),
+    '{"x":1,"$and":[{"y":2}],"z":3}': mongodb.raw_filter(Doc().with("x", 1).with("$and", [Doc().with("y", 2)])).equals("z", 3),
+    '{"a":1,"x":{"$gt":1},"$and":[{"b":2}]}': mongodb.equals("a", 1).also(mongodb.filter('{"b": 2}')?).more_than("x", 1),
+  }
+  for want in cases.keys() {
+    assert_eq((cases[want] ?? a).doc()?.text(), want)
+  }
+  assert_eq(mongodb.equals("a", mongodb.equals("b", 1)).doc()?.json(), '{"a":{"$eq":{"b":1}}}')
+
+  let bad: List[mongodb.Filter] = [
+    mongodb.equals("$x", 1),
+    mongodb.equals("$x", 1).equals("$y", 2),
+    a.one_of("a", 5),
+    a.has_all("a", [mongodb.Regex("x", "")]),
+    a.either([]),
+    a.either([mongodb.equals("$x", 1)]),
+    a.has_item("a", mongodb.equals("$x", 1)),
+    a.also(mongodb.equals("$x", 1)),
+  ]
+  for f in bad {
+    assert(failure_of(f.doc()).message.starts_with("mongodb: "))
+  }
+  assert(failure_of(mongodb.filter("5")).message.starts_with("mongodb: "))
+}
+
+fn test_changes_that_cant_be() -> ! {
+  let u = mongodb.change()
+  let bad: List[mongodb.Change] = [
+    u,
+    u.set("", 1),
+    u.set("$a", 1).set("$b", 1),
+    u.set("a", 1).add("a", 1),
+    u.rename("a", "$b"),
+    u.push_all("a", 5),
+    u.push_all_new("a", 5),
+    u.pull_all("a", 5),
+    u.pull_where("a", mongodb.equals("$x", 1)),
+    u.only_items("a", mongodb.equals("$x", 1)),
+    u.only_items("big", mongodb.equals("small.a", 1)),
+    mongodb.computed(mongodb.pipeline().put("a", mongodb.field("b")))?.set("c", 1),
+  ]
+  for c in bad {
+    assert(failure_of(c.to_value()).message.starts_with("mongodb: "))
+  }
+  assert(failure_of(mongodb.computed(mongodb.pipeline())).message.contains("nothing to change"))
+  assert(failure_of(mongodb.change_from('{}')).message.contains("nothing to change"))
+  assert(failure_of(mongodb.raw_change(Doc().with("a", 1))).message.contains("isn't an operator"))
+  assert_eq(u.with_operator("$inc", "a", 1).push_with("b", [1], mongodb.PushOptions(sort_by: "x", keep: -2)).doc()?.json(), '{"$inc":{"a":1},"$push":{"b":{"$each":[1],"$slice":-2,"$sort":{"x":1}}}}')
+}
+
+fn test_the_words_of_writes() -> ! {
+  let s = talk_to([done(1)])
+  let c = cafes(s)
+  let a = mongodb.equals("a", 1)
+  let u = mongodb.set("b", 2)
+  assert_eq(c.update(a, u)?.modified, 1)
+  assert_eq(asked(s), '{"update":"cafes","updates":[{"q":{"a":1},"u":{"$set":{"b":2}}}]}')
+  let all_of_it = mongodb.UpdateOptions(true, Doc().with("x", 1), "a_1".to_bson(), mongodb.Collation("fr"), Doc().with("n", 1), true)
+  let _ = c.update_all_with(a, u.only_items("i", mongodb.equals("i", 1)), all_of_it)
+  assert_eq(asked(s), '{"update":"cafes","bypassDocumentValidation":true,"let":{"n":1},"updates":[{"q":{"a":1},"u":{"$set":{"b":2}},"multi":true,"upsert":true,"arrayFilters":[{"i":1}],"sort":{"x":1},"hint":"a_1","collation":{"locale":"fr","strength":3}}]}')
+  let _ = c.update_with(a, u, mongodb.UpdateOptions(upsert: true))
+  assert_eq(asked(s), '{"update":"cafes","updates":[{"q":{"a":1},"u":{"$set":{"b":2}},"upsert":true}]}')
+  let _ = c.replace(a, Doc().with("z", 1))
+  assert_eq(asked(s), '{"update":"cafes","updates":[{"q":{"a":1},"u":{"z":1}}]}')
+  assert_eq(c.delete_all_with(a, mongodb.DeleteOptions("a_1".to_bson(), mongodb.Collation("fr"), Doc().with("n", 1))), 1)
+  assert_eq(asked(s), '{"delete":"cafes","let":{"n":1},"deletes":[{"q":{"a":1},"limit":0,"hint":"a_1","collation":{"locale":"fr","strength":3}}]}')
+  assert_eq(c.delete_with(a, mongodb.DeleteOptions()), 1)
+  assert_eq(asked(s), '{"delete":"cafes","deletes":[{"q":{"a":1},"limit":1}]}')
+  let _ = c.comment("why").writes_with(mongodb.WriteConcern("majority", true, 500)).insert(Doc().with("_id", 1))
+  assert_eq(asked(s), '{"insert":"cafes","comment":"why","writeConcern":{"w":"majority","j":true,"wtimeout":500},"documents":[{"_id":1}]}')
+  let _ = c.find_and_update_with(a, u.only_items("i", mongodb.equals("i", 1)), mongodb.FindAndOptions(true, true, Doc().with("x", 1), Doc().with("y", 1), "a_1".to_bson(), mongodb.Collation("fr"), Doc().with("n", 1), true))
+  assert_eq(asked(s), '{"findAndModify":"cafes","query":{"a":1},"update":{"$set":{"b":2}},"arrayFilters":[{"i":1}],"new":true,"upsert":true,"sort":{"x":1},"fields":{"y":1},"bypassDocumentValidation":true,"hint":"a_1","collation":{"locale":"fr","strength":3},"let":{"n":1}}')
+  assert_eq(c.estimated_count(), 1)
+  assert_eq(asked(s), '{"count":"cafes"}')
+
+  // Never sent.
+  assert(failure_of(c.replace(a, Doc().with("$set", 1))).message.contains("can't begin with $"))
+  assert(failure_of(c.find_and_replace(a, Doc().with("$set", 1))).message.contains("can't begin with $"))
+  assert(failure_of(c.find_and_delete_with(a, mongodb.FindAndOptions(new: true))).message.contains("no `new`"))
+  assert(failure_of(c.insert_all([])).message.contains("nothing to insert"))
+  assert(failure_of(c.insert(Doc().with("a\0b", 1))).message.contains("zero byte"))
+  assert(failure_of(c.comment(Doc().with("a\0", 1)).estimated_count()).message.contains("zero byte"))
+  assert_eq(s.all().len(), 0)
+  s.stop()
+}
+
+fn test_documents_as_they_are() -> ! {
+  let s = talk_to([done(1)])
+  let c = cafes(s)?.reading(mongodb.raw_form())
+  let raw = mongodb.Raw(Doc().with("a", 1).with("_id", 7).to_bytes())
+  assert_eq(c.insert(raw)?.int() ?? 0, 7)
+  assert_eq(asked(s), '{"insert":"cafes","documents":[{"a":1,"_id":7}]}')
+  assert(c.insert(mongodb.Raw(Doc().with("a", 1).to_bytes()))?.is_null())
+  assert(failure_of(c.insert(mongodb.Raw(Doc().to_bytes().slice(0, 4)))).message.contains("one whole document"))
+  assert_eq(raw.doc()?.int("_id") ?? 0, 7)
+  s.stop()
+}
+
+fn test_groups() -> ! {
+  let s = talk_to([done(1)])
+  let c = cafes(s)
+  let a = mongodb.equals("a", 1)
+  let u = mongodb.set("b", 2)
+
+  // In order: one message for each run of the same kind.
+  var b = c.bulk()
+  b.insert(Doc().with("_id", 1))
+  b.insert(Doc().with("_id", 2))
+  b.update(a, u)
+  b.insert(Doc().with("_id", 3))
+  b.delete(a)
+  let _ = b.run()
+  var kinds: List[String] = []
+  for d in s.all() {
+    kinds.push(d.names[0])
+  }
+  assert_eq(kinds, ["insert", "update", "insert", "delete"])
+
+  // In no order: one for each kind.
+  b = c.bulk_with(mongodb.BulkOptions(ordered: false, skip_rules: true, variables: Doc().with("n", 1)))
+  b.insert(Doc().with("_id", 1))
+  b.update_all(a, u)
+  b.insert(Doc().with("_id", 2))
+  b.replace(a, Doc().with("x", 1))
+  b.delete_all(a)
+  let _ = b.run()
+  assert_eq(asked(s), '{"insert":"cafes","ordered":false,"bypassDocumentValidation":true,"let":{"n":1},"documents":[{"_id":1},{"_id":2}]}')
+  assert_eq(asked(s), '{"update":"cafes","ordered":false,"bypassDocumentValidation":true,"let":{"n":1},"updates":[{"q":{"a":1},"u":{"$set":{"b":2}},"multi":true},{"q":{"a":1},"u":{"x":1}}]}')
+  assert_eq(asked(s), '{"delete":"cafes","ordered":false,"let":{"n":1},"deletes":[{"q":{"a":1},"limit":0}]}')
+
+  // A mistake is told by its place, and nothing is sent.
+  let wrong = mongodb.equals("$x", 1)
+  for which in 0..6 {
+    var g = c.bulk()
+    g.insert(Doc().with("_id", 1))
+    match which {
+      0 -> g.update(wrong, u)
+      1 -> g.update(a, mongodb.change())
+      2 -> g.replace(wrong, Doc())
+      3 -> g.replace(a, Doc().with("$set", 1))
+      4 -> g.delete(wrong)
+      _ -> {
+        g.delete(wrong)
+        g.update(wrong, u)
+      }
+    }
+    assert(failure_of(g.run()).message.starts_with("mongodb: write number 1 (from 0): "))
+  }
+  assert(failure_of(c.bulk().run()).message.contains("no writes"))
+  assert_eq(s.all().len(), 0)
+  s.stop()
+}
+
+// What the server says of writes that failed.
+fn test_failures_of_writes() -> ! {
+  let duplicate = Doc().with("index", 1).with("code", 11000).with("errmsg", "E11000 duplicate key error collection: shop.people index: email_1 dup key: \{ email: \"ana@example.com\" }").with("keyPattern", Doc().with("email", 1))
+  let slow = Doc().with("code", 64).with("codeName", "WriteConcernTimeout").with("errmsg", "waiting for replication timed out")
+  let s = talk_to(
+    [
+      done(2).with("writeErrors", [duplicate, duplicate.with("index", 9)]).with("writeConcernError", slow),
+      done(1).with("writeConcernError", slow),
+      done(1).with("writeConcernError", slow),
+      done(1).with("writeErrors", [duplicate.with("index", 0)]),
+      done(1).with("upserted", [Doc().with("index", 0).with("_id", 5)]),
+      done(1).with("writeConcernError", slow),
+      Doc().with("ok", 0).with("code", 13).with("errmsg", "not authorized on shop"),
+      done(1).with("writeErrors", [duplicate.without("keyPattern").with("index", 0)]),
+    ],
+  )
+  let c = cafes(s)
+  let three = [Doc().with("_id", 1), Doc().with("_id", 2), Doc().with("_id", 3)]
+  let e = failure_of(c.insert_all(three))
+  assert_eq(e.message, "mongodb: 2 of 3 writes failed: the first is number 1 (from 0): E11000 duplicate key error collection: shop.people index: email_1 [11000]")
+  assert_eq(e.fields["keys"] ?? "", "email")
+  assert_eq(e.fields["index"] ?? "", "email_1")
+  assert_eq(e.fields["inserted"] ?? "", "2")
+
+  // Done, but not kept as well as asked.
+  let late = failure_of(c.insert(three[0]))
+  assert_eq(late.message, "mongodb: waiting for replication timed out [WriteConcernTimeout 64]")
+  assert_eq(late.fields["written"] ?? "", "yes")
+  let report = c.insert_with(three, mongodb.BulkOptions(report: true))
+  assert_eq(report.concern, "waiting for replication timed out")
+
+  match c.insert(three[0]) {
+    err(Conflict) -> {}
+    _ -> assert(false)
+  }
+  let made = c.update(mongodb.all(), mongodb.set("a", 1))
+  assert_eq((made.upserted ?? mongodb.Null).int() ?? 0, 5)
+  assert_eq(made.matched, 0)
+  assert_eq(failure_of(c.find_and_delete(mongodb.all())).fields["written"] ?? "", "yes")
+  match c.insert(three[0]) {
+    err(Forbidden) -> {}
+    _ -> assert(false)
+  }
+  let plain = c.insert_with(three, mongodb.BulkOptions(report: true))
+  assert_eq(plain.errors[0].keys.len(), 0)
+  s.stop()
+}
+
+// More than one message when there's more than the server takes.
+fn test_large_groups_are_split() -> ! {
+  let small = pretend.hello().with("maxWriteBatchSize", 3).with("maxMessageSizeBytes", 17_000).with("maxBsonObjectSize", 1_000)
+  let s = start(fn(d) => d.names[0] == "hello" or d.names[0] == "isMaster" ? pretend.Say(small) : pretend.Say(done((d.list("documents") ?? []).len())))
+  let c = cafes(s)
+  var all: List[Doc] = []
+  for i in 0..7 {
+    all.push(Doc().with("_id", i))
+  }
+  assert_eq(c.insert_all(all)?.len(), 7)
+  assert_eq(s.all().len(), 3)
+  all = []
+  for i in 0..3 {
+    all.push(Doc().with("_id", i).with("text", "x".repeat(400)))
+  }
+  let _ = c.insert_all(all)
+  assert_eq(s.all().len(), 3)
+  let e = failure_of(c.insert_all([Doc().with("_id", 1), Doc().with("text", "x".repeat(20_000))]))
+  assert(e.message.contains("the server takes 1000 at most"))
+  assert_eq(e.fields["index"] ?? "", "1")
+  s.stop()
+}

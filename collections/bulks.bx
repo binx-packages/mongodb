@@ -416,7 +416,7 @@ type ClientBulk {
       names.string("ns", name)
       names.close(at)
     }
-    let m = most_of(self.place)
+    let m = most_of(self.place)?
     let room = m.message - 16_384 - names.bytes.len()
 
     var sum = Sum()

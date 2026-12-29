@@ -1,0 +1,163 @@
+/*
+  tests/words_test.bx: what each function asks of a server, and what it makes of
+  the answers, with a pretend server.
+*/
+
+import asking.pipelines
+import mongodb.{Doc, Document, Field, Id}
+import tests.pretend.{Act, Pretend, cursor, start}
+
+#[Document(collection: "cafes")]
+type Cafe {
+  #[Id]
+  id: String = ""
+  name: String = ""
+}
+
+// A type whose collection has its own name.
+#[Document]
+type OrderLine {
+  #[Id(kind: "as_is")]
+  number: Int = 0
+
+  #[Field(name: "what")]
+  item: String = ""
+}
+
+// A client of a pretend server that answers everything with `d`.
+private type Stage {
+  server: Pretend
+  client: mongodb.Client
+  cafes: mongodb.Collection[Cafe]
+  docs: mongodb.Collection[Doc]
+  shop: mongodb.Database
+
+  // The last command, without what every command has.
+  fn asked(self) -> String {
+    let d = self.server.next()
+    let _ = self.server.all()
+    d.without("lsid").without("$db").without("txnNumber").json()
+  }
+
+  fn end(self) {
+    self.client.close()
+    self.server.stop()
+  }
+}
+
+private fn stage(d: Doc) -> Stage! {
+  stage_with("", fn(c) => c.names[0] == "hello" or c.names[0] == "isMaster" ? pretend.Usual : pretend.Say(d))?
+}
+
+private fn stage_with(options: String, act: fn(Doc) -> Act) -> Stage! {
+  let s = start(act)?
+  let client = mongodb.connect(s.uri(options))?
+  let shop = client.default_database()?
+  Stage(s, client, Cafe.on(shop), shop.collection("cafes"), shop)
+}
+
+private fn done(n: Int) -> Doc {
+  Doc().with("ok", 1).with("n", n).with("nModified", n)
+}
+
+private fn all() -> mongodb.Filter {
+  mongodb.all()
+}
+
+// Every option of a question reaches the server.
+fn test_the_words_of_find() -> ! {
+  let t = stage(cursor(0, "firstBatch", [Doc().with("_id", 5).with("name", "Olimpico")]))
+  let f = t.docs.find(mongodb.equals("city", "Laval"))
+  let cases: Map[String, mongodb.Find[Doc]] = {
+    '{"find":"cafes","filter":{"city":"Laval"}}': f,
+    '{"find":"cafes","filter":{"city":"Laval"},"sort":{"name":1,"seats":-1,"score":{"$meta":"textScore"}},"skip":5,"limit":10}': f.sort("name").sort_down("seats").sort_by_score().skip(5).limit(10),
+    '{"find":"cafes","filter":{"city":"Laval"},"projection":{"name":1,"tags":{"$slice":-3},"best":{"$meta":"textScore"}}}': f.only(["name"]).some_items("tags", -3).with_score("best"),
+    '{"find":"cafes","filter":{"city":"Laval"},"projection":{"name":0}}': f.without(["name"]),
+    '{"find":"cafes","filter":{"city":"Laval"},"projection":{"first":{"$arrayElemAt":["$tags",0]}}}': f.fields(Doc().with("first", Doc().with("$arrayElemAt", [mongodb.Text("$tags"), mongodb.Int32(0)]))),
+    '{"find":"cafes","filter":{"city":"Laval"},"hint":"city_1","collation":{"locale":"fr_CA","strength":1,"caseLevel":true,"caseFirst":"upper","numericOrdering":true,"alternate":"shifted","maxVariable":"space","backwards":true},"let":{"n":1}}': f.hint("city_1").variables(Doc().with("n", 1)).collation(mongodb.Collation("fr_CA", 1, true, "upper", true, true, "space", true)),
+    '{"find":"cafes","filter":{"city":"Laval"},"collation":{"locale":"simple"},"min":{"a":1},"max":{"a":5}}': f.collation(mongodb.Collation("simple")).least(Doc().with("a", 1)).most(Doc().with("a", 5)),
+    '{"find":"cafes","filter":{"city":"Laval"},"batchSize":20,"allowDiskUse":true,"noCursorTimeout":true,"allowPartialResults":true,"returnKey":true,"showRecordId":true}': f.batch_size(20).allow_disk(true).keep_open().allow_partial().only_keys().show_record_id(),
+    '{"find":"cafes","filter":{"city":"Laval"},"limit":10,"batchSize":11}': f.limit(10).batch_size(10),
+    '{"find":"cafes","filter":{"city":"Laval"},"tailable":true}': f.tail("Tailable"),
+    '{"find":"cafes","filter":{"city":"Laval"},"tailable":true,"awaitData":true}': f.tail("TailableAwait").wait(100),
+    '{"find":"cafes","filter":{"city":"Laval"},"comment":"why","readConcern":{"level":"majority"}}': f.comment("why").reads_at("majority"),
+  }
+  for want in cases.keys() {
+    assert_eq((cases[want] ?? f).all()?.len(), 1)
+    assert_eq(t.asked(), want)
+  }
+  assert_eq(f.one()?.int("_id") ?? 0, 5)
+  assert_eq(t.asked(), '{"find":"cafes","filter":{"city":"Laval"},"limit":1,"singleBatch":true}')
+  assert_eq(f.reading(Cafe.form()).fields(Doc().with("_id", 0)).place.collection, "cafes")
+  let _ = f.within(500).tail("TailableAwait").wait(600).all() catch Invalid(e) {
+    assert_eq(e.message, "mongodb: the server can't wait longer (600 ms) than the whole time (500 ms)")
+    []
+  }
+  t.end()
+}
+
+fn test_the_words_of_aggregate() -> ! {
+  let t = stage(cursor(0, "firstBatch", [Doc().with("n", 5)]))
+  let p = mongodb.pipeline()
+  let a = t.docs.aggregate(p)
+  let cases: Map[String, mongodb.Aggregate[Doc]] = {
+    '{"aggregate":"cafes","pipeline":[],"cursor":{"batchSize":7},"hint":"a_1","collation":{"locale":"fr","strength":3},"let":{"x":1},"allowDiskUse":false,"bypassDocumentValidation":true}': a.batch_size(7).hint("a_1").collation(mongodb.Collation("fr")).variables(Doc().with("x", 1)).allow_disk(false).skip_rules(),
+    '{"aggregate":"cafes","pipeline":[],"cursor":{},"comment":7,"readConcern":{"level":"local"}}': a.comment(7).reads_at("local").prefers(mongodb.ReadPreference("nearest")).time_for("EachBatch"),
+    '{"aggregate":1,"pipeline":[{"$documents":{"a":1}}],"cursor":{}}': t.shop.aggregate(p.stage("$documents", Doc().with("a", 1))),
+    '{"aggregate":"cafes","pipeline":[{"$sample":{"size":3}},{"$sortByCount":"$city"}],"cursor":{}}': t.docs.aggregate(p.sample(3).count_by("city")),
+    '{"aggregate":"cafes","pipeline":[{"$sort":{"a":1,"b":-1}},{"$limit":2},{"$sort":{"c":1}}],"cursor":{}}': t.docs.aggregate(p.sort("a").sort_down("b").limit(2).sort("c")),
+    '{"aggregate":"cafes","pipeline":[{"$replaceWith":"$address"},{"$project":{"a":0}}],"cursor":{}}': t.docs.aggregate(p.replace_with(mongodb.field("address")).without(["a"])),
+    '{"aggregate":"cafes","pipeline":[{"$lookup":{"from":"b","localField":"x","foreignField":"y","as":"z"}},{"$out":"kept"}],"cursor":{}}': t.docs.aggregate(p.lookup("b", "x", "y", "z").out("kept")).batch_size(5),
+    '{"aggregate":"cafes","pipeline":[{"$merge":{"into":{"db":"other","coll":"kept"},"on":["a"],"whenMatched":"replace","whenNotMatched":"discard"}}],"cursor":{}}': t.docs.aggregate(p.merge("kept", mongodb.MergeOptions("other", ["a"], "replace", "discard"))),
+    '{"aggregate":"cafes","pipeline":[{"$bucketAuto":{"groupBy":"$a","buckets":4}},{"$bucketAuto":{"groupBy":"$a","buckets":4,"output":{"n":{"$sum":1}}}}],"cursor":{}}': t.docs.aggregate(p.bucket_evenly(mongodb.field("a"), 4, []).bucket_evenly(mongodb.field("a"), 4, [mongodb.how_many("n")])),
+    '{"aggregate":"cafes","pipeline":[{"$vectorSearch":{"index":"v","path":"p","queryVector":[0.5],"limit":10,"numCandidates":200}},{"$vectorSearch":{"index":"v","path":"p","queryVector":[0.5],"limit":3,"exact":true,"filter":{"a":1}}}],"cursor":{}}': t.docs.aggregate(p.vector_search(mongodb.VectorSearch("v", "p", [0.5])).vector_search(mongodb.VectorSearch("v", "p", [0.5], 3, exact: true, filter: mongodb.equals("a", 1)))),
+    '{"aggregate":"cafes","pipeline":[{"$group":{"_id":null,"l":{"$last":"$a"},"s":{"$addToSet":"$a"},"d":{"$stdDevPop":{"$subtract":["$a",{"$ifNull":["$b",0]}]}}}},{"$group":{"_id":{"$add":["$a",1]}}}],"cursor":{}}': t.docs.aggregate(p.group("", [mongodb.last_of("l", mongodb.field("a")), mongodb.collected_once("s", mongodb.field("a")), mongodb.total("d", "$stdDevPop", mongodb.field("a").minus(mongodb.field("b").or_else(mongodb.literal(0))))]).group_by(mongodb.field("a").plus(mongodb.literal(1)), [])),
+    '{"aggregate":"cafes","pipeline":[{"$match":{"a":1}},{"$set":{"b":{"$cond":["$open","yes","no"]}}}],"cursor":{}}': t.docs.aggregate(mongodb.pipeline_from('[{"$match": {"a": 1}}]')?.put("b", mongodb.expression('{"$cond": ["$open", "yes", "no"]}')?)),
+  }
+  for want in cases.keys() {
+    assert_eq((cases[want] ?? a).all()?.len(), 1)
+    assert_eq(t.asked(), want)
+  }
+  let first = a.first()
+  assert_eq((first ?? Doc()).int("n") ?? 0, 5)
+  a.within(5_000).run()
+  let kinds = a.reading(Cafe.form()).all()
+  assert_eq(kinds.len(), 1)
+
+  // What can't be asked is said before anything is sent.
+  let _ = t.server.all()
+  let bad: List[mongodb.Pipeline] = [
+    p.matching(mongodb.equals("$x", 1)),
+    p.only(["$x"]),
+    p.put("", mongodb.literal(1)),
+    p.put("a", mongodb.field("$x")),
+    p.group("$x", []),
+    p.group("a", [mongodb.sum("_id", mongodb.field("a"))]),
+    p.group("a", [mongodb.sum("x", mongodb.field(""))]),
+    p.group("a", [mongodb.sum("a.b", mongodb.field("a"))]),
+    p.replace_with(mongodb.field("")),
+    p.bucket(mongodb.field(""), [], mongodb.Null, []),
+    p.bucket_evenly(mongodb.field(""), 5, []),
+    p.bucket_evenly(mongodb.field("a"), 5, [mongodb.how_many("$a")]),
+    p.facet({"a": p.only(["$x"])}),
+    p.lookup_with("a", "b", "c", "d", p.only(["$x"])),
+    p.union("a", p.only(["$x"])),
+    p.vector_search(mongodb.VectorSearch("v", "p", [0.5], filter: mongodb.equals("$x", 1))),
+    p.only(["$x"]).only(["$y"]),
+    p.put("a", mongodb.field("$x").plus(mongodb.field("a"))),
+  ]
+  for b in bad {
+    match t.docs.aggregate(b).all() {
+      ok(_) -> assert(false)
+      err(e) -> assert(e.message.starts_with("mongodb: "))
+    }
+  }
+  assert_eq(t.server.all().len(), 0)
+  for text in ["5", "[5]", "[", '{"a": 1}'] {
+    match pipelines.pipeline_from(text) {
+      ok(_) -> assert(false)
+      err(e) -> assert(e.message.starts_with("mongodb: "))
+    }
+  }
+  t.end()
+}
