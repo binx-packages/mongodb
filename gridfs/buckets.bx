@@ -347,6 +347,11 @@ type Upload {
   private chunk_bytes: Int
   private metadata: Doc?
 
+  // Whether every piece with this id is ours. An id of the program's may be
+  // another file's: it's ours once a piece was kept, since two files can't have
+  // the same one.
+  private ours: Bool
+
   // Bytes that aren't a whole piece yet.
   private rest: List[Byte] = []
   private number: Int = 0
@@ -355,11 +360,6 @@ type Upload {
 
   // A part of it wasn't kept: it can only be given up.
   private broken: Bool = false
-
-  // Whether every piece with this id is ours. An id of the program's may be
-  // another file's: it's ours once a piece was kept, since two files can't have
-  // the same one.
-  private ours: Bool = false
 
   // When it was finished, or tried to be.
   private ended: time.Time? = none

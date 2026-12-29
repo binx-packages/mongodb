@@ -207,14 +207,14 @@ type Change {
   }
 
   // Every item, a document, that the filter fits:
-  // `pull_where("lines", mongodb.at_least("cents", 500))`.
+  // `pull_where("lines", mongodb.all().at_least("cents", 500))`.
   fn pull_where(self, field: String, filter: Filter) -> Change {
     let d = filter.doc() catch e { return self.refused(short(e)) }
     self.with("$pull", field, values.Nested(d))
   }
 
   // Which items "lines.$[big]" means. The filter's fields begin with the
-  // name: `only_items("big", mongodb.at_least("big.cents", 500))`.
+  // name: `only_items("big", mongodb.all().at_least("big.cents", 500))`.
   fn only_items(self, name: String, filter: Filter) -> Change {
     let d = filter.doc() catch e { return self.refused(short(e)) }
     for field in d.names {

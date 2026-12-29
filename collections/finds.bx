@@ -179,7 +179,7 @@ type Asked {
   A question to a collection. Each function gives a new one with a choice more;
   `all`, `first`, `one`, `each` and `cursor` ask it:
 
-    cafes.find(mongodb.at_least("seats", 30)).sort("name").limit(10).all()
+    cafes.find(mongodb.all().at_least("seats", 30)).sort("name").limit(10).all()
 */
 type Find[T] {
   place: Place
@@ -652,7 +652,7 @@ type Aggregate[T] {
         return Invalid("mongodb: a pipeline that writes has no batches to give a limit of time to")
       }
       // (Before MongoDB 5.0 only the primary writes what a pipeline keeps.)
-      if self.place.has_older(13) {
+      if self.place.has_older(13)? {
         job.read = ReadPreference()
       }
       job.write = self.place.write

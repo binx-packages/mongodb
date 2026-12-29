@@ -1,0 +1,172 @@
+/*
+  tests/corners_test.bx: what seldom happens: fields that this package doesn't
+  know, old servers, answers with half of what they usually have.
+*/
+
+import connection.options.{Host}
+import connection.wires
+import mongodb.{Doc}
+import running.jobs.{Job}
+import running.running
+import shared
+import tests.pretend.{Act, Pretend, cursor, hello, start}
+import time
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn is_greeting(d: Doc) -> Bool {
+  d.names[0] == "hello" or d.names[0] == "isMaster"
+}
+
+// A server with this greeting, where every question finds nothing.
+private fn with_greeting(greeting: Doc) -> Pretend! {
+  start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(greeting)
+    "find", "aggregate" -> pretend.Say(cursor(0, "firstBatch", []).with("operationTime", mongodb.Timestamp(100, 1)))
+    _ -> pretend.Say(Doc().with("ok", 1).with("n", 1).with("operationTime", mongodb.Timestamp(100, 1)))
+  })
+}
+
+// A field that a newer server takes goes with every command, from wherever it
+// was said.
+fn test_fields_of_your_own() -> ! {
+  let s = with_greeting(hello())
+  let c = mongodb.connect(s.uri(""))
+  let db = c.default_database()
+  let cafes = db.collection("cafes")
+  let _ = cafes.option("rawData", true).insert(Doc())
+  let _ = db.option("rawData", true).collection("cafes").delete(mongodb.all())
+  let _ = cafes.find(mongodb.all()).option("rawData", true).all()
+  let _ = cafes.aggregate(mongodb.pipeline().limit(1)).option("rawData", true).all()
+  let _ = c.option("rawData", true).database("shop")?.collection("cafes").count(mongodb.all())
+  let all = s.all()
+  assert_eq(all.len(), 5)
+  for d in all {
+    assert_eq(d.bool("rawData"), true)
+  }
+
+  // And only where it was said.
+  let _ = cafes.insert(Doc())
+  assert(not s.next().has("rawData"))
+  c.close()
+  s.stop()
+}
+
+// Before MongoDB 5.0 only the primary writes what a pipeline keeps.
+fn test_pipelines_that_write_on_old_servers() -> ! {
+  for wire in [9, 13] {
+    let s = with_greeting(hello().with("msg", "isdbgrid").with("maxWireVersion", wire))
+    let c = mongodb.connect(s.uri("readPreference=secondary"))
+    c.default_database()?.collection("cafes").aggregate(mongodb.pipeline().out("other")).run()
+    let read = s.next().doc("$readPreference") ?? Doc()
+    assert_eq(read.string("mode") ?? "primary", wire == 13 ? "secondary" : "primary")
+    c.close()
+    s.stop()
+  }
+}
+
+// An index that is made after a write waits for it too.
+fn test_indexes_wait_for_the_session() -> ! {
+  let s = with_greeting(hello().with("setName", "rs0"))
+  let c = mongodb.connect(s.uri("directConnection=true"))
+  let one = c.session()
+  let cafes = c.default_database()?.in_session(one).collection("cafes")
+  let _ = cafes.insert(Doc())
+  let _ = cafes.create_index(mongodb.index("city"))
+  let _ = s.next()
+  let made = s.next()
+  assert_eq(made.names[0], "createIndexes")
+  assert_eq((made.get("readConcern") ?? mongodb.Null).text(), '{"afterClusterTime":{"$timestamp":{"t":100,"i":1}}}')
+  one.close()
+  c.close()
+  s.stop()
+}
+
+// A commit whose write concern wasn't met, without a word about trying again.
+fn test_a_commit_without_labels() -> ! {
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(hello().with("setName", "rs0"))
+    "commitTransaction" -> pretend.Say(Doc().with("ok", 1).with("writeConcernError", Doc().with("code", 100).with("errmsg", "not enough members")))
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri("directConnection=true"))
+  let one = c.session()
+  one.start()
+  let _ = c.default_database()?.in_session(one).collection("cafes").insert(Doc())
+  let e = match one.commit() {
+    ok -> "it went well"
+    err(e) -> e.fields["code"] ?? ""
+  }
+  assert_eq(e, "100")
+  one.close()
+  c.close()
+  s.stop()
+}
+
+// A write that waited for a connection when the pool was emptied wasn't sent:
+// once more, whatever its kind.
+fn test_a_write_whose_pool_was_emptied() {
+  let s = mongodb.Settings()
+  let e = Unavailable("the pool was emptied", {"cleared": "yes", "network": "yes"})
+  var job = Job(name: "insert", database: "shop", front: [], retry: true, session: none, deadline: 0)
+  assert(running.may_retry(job, e, s, false))
+  job.retry = false
+  assert(not running.may_retry(job, e, s, false))
+}
+
+// ================================================================ connections that can't be made
+
+private fn meeting(s: mongodb.Settings, to: Host) -> Error {
+  failure_of(wires.meet(to, s, 1, 0, shared.number(0), Doc(), time.now_ms() + 2_000))
+}
+
+fn test_greetings_that_cant_be_read() -> ! {
+  // Deeper than the settings allow.
+  let deep = Doc().with("a", Doc().with("b", Doc().with("c", Doc().with("d", 1))))
+  let s = with_greeting(hello().with("odd", deep))
+  var o = mongodb.settings(s.uri(""))
+  o.max_depth = 2
+  let e = meeting(o, o.hosts[0])
+  assert(e.message != "it went well")
+  assert_eq(e.fields["network"] ?? "", "")
+
+  // A file that isn't there says nothing about the server.
+  o.tls = true
+  o.tls_ca_file = "/nowhere/ca.pem"
+  let f = meeting(o, o.hosts[0])
+  assert_eq(f.fields["labels"] ?? "", "")
+  s.stop()
+}
+
+// Connections that are opened ahead, while the server drops them: the pool goes
+// on with those it has.
+fn test_opening_ahead_fails() -> ! {
+  let full = shared.number(0)
+  let s = start(fn(d) => is_greeting(d) and full.get() == 1 ? pretend.Drop : pretend.Usual)
+  let c = mongodb.connect(s.uri("minPoolSize=2&heartbeatFrequencyMS=60000"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  for _ in 0..100 {
+    if pool.total.get() < 2 {
+      time.sleep(30)
+    }
+  }
+  assert_eq(pool.total.get(), 2)
+  let one = pool.check_out(0)
+  let so_far = s.connections.get()
+  full.set(1)
+  pool.check_in(one, "error")
+  for _ in 0..100 {
+    if s.connections.get() == so_far {
+      time.sleep(30)
+    }
+  }
+  assert(s.connections.get() > so_far)
+  c.close()
+  s.stop()
+}

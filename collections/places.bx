@@ -13,6 +13,7 @@ import connection.replies.{Reply}
 import documents.fields
 import running.jobs.{Job}
 import running.sessions.{Engine, Session}
+import topology.descriptions.{Server}
 
 type Place {
   engine: Engine
@@ -52,9 +53,22 @@ type Place {
     self.collection == "" ? self.database : "{self.database}.{self.collection}"
   }
 
+  // The servers, once somebody has answered: before that, nothing is known of
+  // what they can do.
+  fn known_servers(self) -> List[Server]! {
+    let cluster = self.engine.cluster
+    for s in cluster.topology().servers {
+      if s.has_data() {
+        return cluster.topology().servers
+      }
+    }
+    let _ = cluster.choose(true, self.read, [], self.deadline())?
+    cluster.topology().servers
+  }
+
   // Whether some server is of a version before this one.
-  fn has_older(self, wire: Int) -> Bool {
-    for s in self.engine.cluster.topology().servers {
+  fn has_older(self, wire: Int) -> Bool! {
+    for s in self.known_servers()? {
       if s.has_data() and s.max_wire < wire {
         return true
       }

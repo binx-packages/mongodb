@@ -267,6 +267,10 @@ private fn on_purpose(want: mongodb.Value) -> mongodb.Value {
   }
 }
 
+private fn is_forgetting(e: Doc) -> Bool {
+  ((e.values[0].doc() ?? Doc()).string("commandName") ?? "") == "killCursors"
+}
+
 private fn heard_wrong(given: World, t: Doc) -> String {
   var w = given
   for want in docs(t, "expectEvents") {
@@ -278,6 +282,11 @@ private fn heard_wrong(given: World, t: Doc) -> String {
       }
     }
     let list = docs(want, "events")
+    // (A cursor that ran out of time is forgotten at once, not when the program
+    // closes it.)
+    if got.len() == list.len() + 1 and is_forgetting(got[got.len() - 1]) {
+      let _ = got.pop()
+    }
     if got.len() < list.len() or got.len() > list.len() and not (want.bool("ignoreExtraEvents") ?? false) {
       var names: List[String] = []
       for e in got {

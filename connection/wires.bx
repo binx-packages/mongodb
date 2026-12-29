@@ -194,7 +194,7 @@ fn stranger(server: Server) -> String {
 // them: that says nothing against the ones that are open, and it's worth another
 // try after a pause.
 private fn maybe_busy(e: Error) -> Error {
-  if (e.fields["network"] ?? "") != "yes" {
+  if (e.fields["network"] ?? "") != "yes" or (e.fields["certificate"] ?? "") == "yes" {
     return e
   }
   with_label(with_label(e, "SystemOverloadedError"), "RetryableError")

@@ -161,11 +161,11 @@ enum Stage {
 type State {
   server: ServerSession
 
+  // The moment that a snapshot session reads; 0 before its first read.
+  snapshot_time: Int
+
   // The time of its last operation, for the reads after it; 0 for none.
   last_time: Int = 0
-
-  // The moment that a snapshot session reads; 0 before its first read.
-  snapshot_time: Int = 0
   stage: Stage = NoTransaction
   options: TransactionOptions = TransactionOptions()
 

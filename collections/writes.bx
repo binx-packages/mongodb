@@ -207,18 +207,8 @@ type Most {
 }
 
 fn most_of(place: Place) -> Most! {
-  let cluster = place.engine.cluster
-  var known = false
-  for s in cluster.topology().servers {
-    known = known or s.has_data()
-  }
-  if not known {
-    // Nobody has answered yet: the first one that does says it.
-    let _ = cluster.choose(true, place.read, [], place.deadline())?
-  }
-
   var m = Most()
-  for s in cluster.topology().servers {
+  for s in place.known_servers()? {
     if s.has_data() {
       m.count = s.max_batch < m.count ? s.max_batch : m.count
       m.message = s.max_message < m.message ? s.max_message : m.message

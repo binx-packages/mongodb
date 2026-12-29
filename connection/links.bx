@@ -133,7 +133,8 @@ fn connect(to: Host, s: Settings, deadline: Int) -> Link! {
     err(Unavailable) -> return lost(name, "the TLS handshake didn't end")
     // A certificate or a key that's wrong: the next try would end the same way,
     // but another server may do, so it's still about the network.
-    err(e) -> return lost(name, e.message)
+    // (Nor does it say that the server has too much to do.)
+    err(e) -> return Unavailable("mongodb: {name}: {e.message}", {"network": "yes", "certificate": "yes"})
   }
 }
 
