@@ -10,7 +10,7 @@ import bson.values.{Doc, Value}
 import collections.cursors.{Batches, Source, opened}
 import collections.finds.{Collation}
 import collections.places.{Form, Place, command}
-import connection.replies.{find_in, has_label}
+import connection.replies.{Reply, find_in, has_label}
 import connection.watching
 import documents.fields
 import running.jobs
@@ -163,7 +163,7 @@ type Changes[T] {
     if not self.source.has() {
       self.ask(until)?
       if not self.source.has() {
-        match self.batch_token() {
+        match token_of(self.source.reply) {
           some(t) -> self.token = t
           none -> {}
         }
@@ -176,7 +176,7 @@ type Changes[T] {
     self.given = true
     self.token = event.token
     if not self.source.has() {
-      match self.batch_token() {
+      match token_of(self.source.reply) {
         some(t) -> self.token = t
         none -> {}
       }
@@ -212,7 +212,7 @@ type Changes[T] {
     self.source.deadline = until
     let address = self.source.address
     self.source.more() catch e {
-      if not can_resume(e, self.wire_of(address)) {
+      if not can_resume(e, wire_of(self.place, address)) {
         return e
       }
       self.place.settings().hooks.said(watching.LogInfo, "the stream of {self.place.name()} goes on after: {e.message.replace("mongodb: ", "")}")
@@ -228,13 +228,6 @@ type Changes[T] {
     self.source.close()
     self.source = begin(self.place, self.pipeline, self.resumed())?
     self.lost = false
-  }
-
-  private fn wire_of(self, address: String) -> Int {
-    match self.place.engine.cluster.topology().server(address) {
-      some(s) -> s.max_wire
-      none -> 0
-    }
   }
 
   // The options that go on where this stream was.
@@ -261,13 +254,6 @@ type Changes[T] {
       }
     }
     o
-  }
-
-  private fn batch_token(self) -> Doc? {
-    match self.source.reply {
-      some(r) -> token_in(r.spot("cursor"))
-      none -> none
-    }
   }
 
   // ================================================================ one change
@@ -310,6 +296,22 @@ type Changes[T] {
       }
       none -> none
     }
+  }
+}
+
+// The version of a server; 0 for one that left.
+private fn wire_of(place: Place, address: String) -> Int {
+  match place.engine.cluster.topology().server(address) {
+    some(s) -> s.max_wire
+    none -> 0
+  }
+}
+
+// Where a stream goes on after a batch, when the server said.
+private fn token_of(reply: Reply?) -> Doc? {
+  match reply {
+    some(r) -> token_in(r.spot("cursor"))
+    none -> none
   }
 }
 

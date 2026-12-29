@@ -1,0 +1,418 @@
+/*
+  tests/routers_test.bx: sessions, transactions and streams of changes where the
+  servers are routers, or go away, or answer oddly, with a pretend server.
+*/
+
+import collections.watches
+import connection.replies
+import mongodb.{Doc}
+import running.running
+import shared
+import tests.pretend.{Act, Pretend, cursor, fault, hello, start}
+import time
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn why(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn router() -> Doc {
+  hello().with("msg", "isdbgrid")
+}
+
+// A server that greets with `greeting`; the rest gets these acts in order, and
+// then all goes well.
+private fn serving(greeting: Doc, acts: List[Act]) -> Pretend! {
+  let next = shared.number(0)
+  start(fn(d) => reply(d, greeting, acts, next))?
+}
+
+private fn reply(d: Doc, greeting: Doc, acts: List[Act], next: shared.Number) -> Act {
+  match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(greeting)
+    "endSessions", "killCursors" -> pretend.Usual
+    _ -> {
+      let i = next.add(1) - 1
+      i < acts.len() ? acts[i] : pretend.Usual
+    }
+  }
+}
+
+private fn good(name: String, v: mongodb.Value) -> Act {
+  pretend.Say(Doc().with("ok", 1).with("n", 1).with(name, v))
+}
+
+// ================================================================ routers
+
+fn test_a_transaction_through_a_router() -> ! {
+  let token = mongodb.Nested(Doc().with("recovery", 1))
+  let lost = pretend.Say(fault(91, "stopping", ["RetryableWriteError"]))
+  let s = serving(router(), [good("recoveryToken", token), pretend.Usual, lost, pretend.Usual, pretend.Usual, good("recoveryToken", token)])
+  let c = mongodb.connect(s.uri(""))
+  let cafes = c.default_database()?.collection("cafes")
+  let one = c.session()
+  one.start()
+  let _ = cafes.in_session(one).insert(Doc().with("_id", 1))
+  assert_eq(one.state()?.address, s.host())
+  let _ = cafes.in_session(one).insert(Doc().with("_id", 2))
+  one.commit()
+  let _ = s.next()
+  let _ = s.next()
+  let first = s.next()
+  assert_eq((first.get("recoveryToken") ?? mongodb.Null).text(), '{"recovery":1}')
+  assert_eq(first.get("writeConcern"), none)
+
+  // The second one may go to another router, and waits for most members.
+  let second = s.next()
+  assert_eq((second.get("recoveryToken") ?? mongodb.Null).text(), '{"recovery":1}')
+  assert_eq((second.get("writeConcern") ?? mongodb.Null).text(), '{"w":"majority","wtimeout":10000}')
+
+  // The next write is in no transaction.
+  let _ = cafes.in_session(one).insert(Doc().with("_id", 3))
+  assert_eq(one.state()?.stage.text(), "NoTransaction")
+  assert_eq(s.next().get("autocommit"), none)
+
+  one.start()
+  let _ = cafes.in_session(one).insert(Doc().with("_id", 4))
+  one.abort()
+  let _ = s.next()
+  assert_eq((s.next().get("recoveryToken") ?? mongodb.Null).text(), '{"recovery":1}')
+  one.close()
+
+  // A router chooses the member: it's told how.
+  let _ = cafes.prefers(mongodb.ReadPreference("nearest")).find(mongodb.all()).all() catch _ { [] }
+  assert_eq((s.next().get("$readPreference") ?? mongodb.Null).text(), '{"mode":"nearest"}')
+  c.close()
+  s.stop()
+}
+
+fn test_transactions_that_read_from_copies() -> ! {
+  let s = serving(router(), [])
+  let c = mongodb.connect(s.uri(""))
+  let db = c.default_database()
+  let copies = mongodb.ReadPreference("secondary")
+  let e = failure_of(db.transaction(fn(tx) => read_from(tx, copies)))
+  assert_eq(e.message, "mongodb: a transaction reads from the primary")
+  let f = failure_of(db.transaction_with(mongodb.TransactionOptions(read: copies), fn(tx) => read_from(tx, copies)))
+  assert_eq(f.message, "mongodb: a transaction reads from the primary")
+  assert_eq(s.all().len(), 0)
+  c.close()
+  s.stop()
+}
+
+private fn read_from(tx: mongodb.Database, how: mongodb.ReadPreference) -> Int! {
+  tx.collection("cafes").prefers(how).find(mongodb.all()).all()?.len()
+}
+
+// ================================================================ transactions
+
+fn test_transactions_that_end_oddly() -> ! {
+  // The work ends it by itself.
+  let s = serving(router(), [pretend.Usual, pretend.Usual, pretend.Usual])
+  let c = mongodb.connect(s.uri(""))
+  let one = c.session()
+  let cafes = c.default_database()?.collection("cafes")
+  let n = one.run(mongodb.TransactionOptions(), 1_000, fn(x) => ended(x, cafes))
+  assert_eq(n, 5)
+  assert_eq(s.all().len(), 2)
+  one.close()
+
+  // Closed, and asked again.
+  assert_eq(failure_of(one.state()).message, "mongodb: the session is closed")
+  assert(why(one.start()).contains("the session is closed"))
+  let two = c.session()
+  let _ = two.kept.forget(0)
+  assert_eq(failure_of(two.state()).message, "mongodb: the session is closed")
+  assert_eq(two.next_number(), 1)
+  assert(not two.in_transaction())
+  two.close()
+  c.close()
+  s.stop()
+
+  // Nobody ever knows whether it was done: it stops at its limit.
+  let unknown = pretend.Say(fault(64, "waiting", ["UnknownTransactionCommitResult"]))
+  let t = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(router())
+    "commitTransaction" -> unknown
+    _ -> pretend.Usual
+  })
+  let u = mongodb.connect(t.uri(""))
+  let there = u.default_database()?.collection("cafes")
+  let e = failure_of(u.session().run(mongodb.TransactionOptions(), 80, fn(x) => written(x, there)))
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert_eq(e.fields["code"] ?? "", "64")
+  u.close()
+  t.stop()
+}
+
+private fn ended(x: mongodb.Session, cafes: mongodb.Collection[Doc]) -> Int! {
+  let _ = cafes.in_session(x).insert(Doc())
+  x.commit()
+  5
+}
+
+private fn written(x: mongodb.Session, cafes: mongodb.Collection[Doc]) -> Int! {
+  let _ = cafes.in_session(x).insert(Doc())
+  5
+}
+
+// ================================================================ what servers tell
+
+fn test_the_time_of_the_cluster() -> ! {
+  let clock = fn(n: Int) => mongodb.Nested(Doc().with("clusterTime", mongodb.Timestamp(n, 1)))
+  let s = serving(router(), [good("$clusterTime", clock(7)), good("$clusterTime", clock(5)), good("$clusterTime", mongodb.Nested(Doc()))])
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  c.ping()
+  c.ping()
+  c.ping()
+  assert_eq(s.next().get("$clusterTime"), none)
+  for _ in 0..3 {
+    // (An older one changes nothing.)
+    assert_eq((s.next().get("$clusterTime") ?? mongodb.Null).text(), '{"clusterTime":{"$timestamp":{"t":7,"i":1}}}')
+  }
+  c.close()
+  s.stop()
+}
+
+fn test_the_words_of_a_version() -> ! {
+  let s = serving(hello(), [])
+  var o = mongodb.settings(s.uri("w=majority&wtimeoutMS=500&timeoutMS=5000"))
+  o.api = mongodb.ServerApi("1", true, true)
+  let c = mongodb.connect_with(o)
+  let _ = c.default_database()?.collection("cafes").insert(Doc().with("_id", 1))
+  let d = s.next()
+  assert_eq("{d.string("apiVersion") ?? ""} {d.bool("apiStrict") ?? false} {d.bool("apiDeprecationErrors") ?? false}", "1 true true")
+
+  // The whole time is the limit, and not the write concern's.
+  assert_eq((d.get("writeConcern") ?? mongodb.Null).text(), '{"w":"majority"}')
+  c.close()
+  s.stop()
+}
+
+// One member asked directly answers though it isn't the primary.
+fn test_one_member_alone() -> ! {
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(pretend.member("secondary", "", []))
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri("directConnection=true"))
+  c.ping()
+  assert_eq((s.next().get("$readPreference") ?? mongodb.Null).text(), '{"mode":"primaryPreferred"}')
+  c.close()
+  s.stop()
+}
+
+// Sessions are given back at the end; whether the server hears it or not.
+fn test_a_server_that_hears_no_goodbye() -> ! {
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Usual
+    "endSessions" -> pretend.Drop
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  c.close()
+  s.stop()
+}
+
+// ================================================================ who is told
+
+fn test_secrets_and_silence_are_told_briefly() -> ! {
+  let s = serving(hello(), [pretend.Say(fault(51003, "User ana@shop has the password olimpico", []).with("codeName", "Location51003")), pretend.Usual])
+  let heard: Channel[String] = channel()
+  var o = mongodb.settings(s.uri(""))
+  o.hooks.command_done = fn(d) => heard.send("{d.name}: {told(d.failure)}")
+  let c = mongodb.connect_with(o)
+  let _ = failure_of(c.default_database()?.run(Doc().with("createUser", "ana").with("pwd", "olimpico")))
+  let line = heard.receive() ?? ""
+  assert(line.starts_with("createUser: ") and line.contains("51003"))
+  assert(not line.contains("olimpico") and not line.contains("ana"))
+
+  // A write without an answer.
+  let silent = c.default_database()?.collection("cafes").writes_with(mongodb.WriteConcern("0"))
+  let _ = silent.insert(Doc().with("_id", 1))
+  assert_eq(heard.receive() ?? "", "insert: ")
+
+  // Too large for the connection to send: the failure is told too.
+  s.stop()
+  c.close()
+}
+
+private fn told(e: Error?) -> String {
+  match e {
+    some(e) -> e.message
+    none -> ""
+  }
+}
+
+fn test_a_command_that_never_left() -> ! {
+  let s = serving(hello(), [])
+  let heard: Channel[String] = channel()
+  var o = mongodb.settings(s.uri("retryReads=false"))
+  o.hooks.command_done = fn(d) => heard.send("{d.name}: {told(d.failure)}")
+  o.check_idle_ms = 60_000
+  let c = mongodb.connect_with(o)
+  c.ping()
+  assert_eq(heard.receive() ?? "", "ping: ")
+
+  // The connection is closed under it.
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let wire = pool.check_out(0)
+  wire.link.close()
+  pool.check_in(wire, "")
+  let e = failure_of(c.default_database()?.run(Doc().with("ping", 1)))
+  assert_eq(e.fields["network"] ?? "", "yes")
+  assert((heard.receive() ?? "").contains("the connection is closed"))
+  c.close()
+  s.stop()
+}
+
+fn test_the_kinds_have_names() {
+  let kinds: List[Error] = [NotFound(""), Invalid(""), Unauthorized(""), Forbidden(""), Conflict(""), Unavailable(""), Failed("")]
+  var out: List[String] = []
+  for k in kinds {
+    out.push(running.kind_text(k.kind))
+  }
+  assert_eq(out.join(" "), "NotFound Invalid Unauthorized Forbidden Conflict Unavailable Failed")
+}
+
+// ================================================================ failures of servers
+
+// A write that was done, and a server that stops: it's asked again.
+fn test_a_write_while_the_server_stops() -> ! {
+  let stopping = Doc().with("ok", 1).with("n", 1).with("writeConcernError", Doc().with("code", 91).with("errmsg", "stopping")).with("errorLabels", ["Odd"])
+  let version = Doc().with("processId", mongodb.ObjectId("507f1f77bcf86cd799439011")).with("counter", 3)
+  let s = serving(hello().with("setName", "rs0").with("topologyVersion", version), [pretend.Say(stopping), pretend.Usual, pretend.Say(fault(10107, "not primary", []).with("topologyVersion", version.with("counter", 4)))])
+  let c = mongodb.connect(s.uri("directConnection=true&retryReads=false"))
+  let cafes = c.default_database()?.collection("cafes")
+  let _ = cafes.insert(Doc().with("_id", 1))
+  assert_eq(s.all().len(), 2)
+  let e = failure_of(cafes.find(mongodb.all()).all())
+  assert_eq("{e.fields["life"] ?? ""} {e.fields["changes"] ?? ""}", "507f1f77bcf86cd799439011 4")
+  c.close()
+  s.stop()
+}
+
+fn test_what_a_code_says() {
+  for code in [11602, 13436, 189] {
+    assert_eq(replies.state_of(code, ""), "recovering")
+  }
+  assert_eq(replies.state_of(0, "Node is recovering now"), "recovering")
+  assert_eq(replies.state_of(0, "not master or secondary"), "recovering")
+  assert_eq(replies.state_of(0, "not master"), "not primary")
+  assert_eq(replies.state_of(0, "something else"), "")
+  assert(replies.is_transient(89) and not replies.is_transient(5))
+  assert_eq(running.kind_text(replies.of_code(17280, "KeyTooLong", "too long", "a:1").kind), "Invalid")
+}
+
+fn test_a_limit_shorter_than_the_way() -> ! {
+  // The answers take 100 ms, and there are 60: nothing is sent.
+  let s = start(fn(d) => d.names[0] == "hello" or d.names[0] == "isMaster" ? pretend.Late(100, hello()) : pretend.Usual)
+  let c = mongodb.connect(s.uri("heartbeatFrequencyMS=500"))
+  c.ping()
+  for _ in 0..100 {
+    if c.topology().servers[0].least_trip_ms() < 60 {
+      time.sleep(30)
+    }
+  }
+  let _ = s.all()
+  let e = failure_of(c.default_database()?.collection("cafes").within(60).find(mongodb.all()).all())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert_eq(s.all().len(), 0)
+  c.close()
+  s.stop()
+}
+
+// Too busy, and no time for a pause.
+fn test_no_time_for_a_pause() -> ! {
+  let busy = fault(462, "too busy", ["SystemOverloadedError", "RetryableError"]).with("baseBackoffMS", 9_000)
+  for _ in 0..3 {
+    let s = serving(hello(), [pretend.Say(busy), pretend.Say(busy), pretend.Say(busy)])
+    let c = mongodb.connect(s.uri("timeoutMS=400"))
+    let begun = time.now_ms()
+    assert_eq(failure_of(c.default_database()?.collection("cafes").insert(Doc())).fields["code"] ?? "", "462")
+    assert(time.now_ms() - begun < 1_500)
+    c.close()
+    s.stop()
+  }
+}
+
+// ================================================================ changes
+
+private fn change(n: Int) -> Doc {
+  Doc().with("_id", Doc().with("n", n)).with("operationType", "insert").with("documentKey", Doc().with("_id", n)).with("fullDocument", Doc().with("_id", n)).with("fullDocumentBeforeChange", mongodb.Null)
+}
+
+fn test_changes_one_by_one() -> ! {
+  let said = cursor(5, "nextBatch", [])
+  let with_token = Doc().with("ok", 1).with("cursor", Doc().with("id", mongodb.Int64(5)).with("ns", "a.b").with("nextBatch", mongodb.Array([])).with("postBatchResumeToken", Doc().with("n", 9)))
+  let s = serving(hello(), [pretend.Say(cursor(5, "firstBatch", [change(1)])), pretend.Say(said), pretend.Say(with_token), pretend.Say(fault(43, "no such cursor", [])), pretend.Say(cursor(5, "firstBatch", [change(2)]))])
+  let c = mongodb.connect(s.uri(""))
+  var w = c.default_database()?.collection("cafes").watch()
+  let first = w.next_now()
+  match first {
+    some(e) -> {
+      assert_eq((e.document ?? Doc()).int("_id"), 1)
+      assert_eq(e.before, none)
+    }
+    none -> assert(false)
+  }
+  let _ = w.next_now()
+  assert_eq(w.resume_token(), Doc().with("n", 1))
+  let _ = w.next_now()
+  assert_eq(w.resume_token(), Doc().with("n", 9))
+
+  // Its cursor was forgotten: another one goes on.
+  assert_eq(w.next()?.id.int(), 2)
+
+  // A server that left has no version.
+  assert_eq(watches.wire_of(c.default_database()?.place, "nowhere:1"), 0)
+  assert_eq(watches.token_of(none), none)
+  w.close()
+  let end = w.next() catch e {
+    assert_eq(e.message, "mongodb: the stream of changes is closed")
+    nothing()
+  }
+  assert_eq(end.kind.text(), "drop")
+  c.close()
+  s.stop()
+}
+
+fn test_changes_that_dont_come() -> ! {
+  let s = start(fn(d) => match d.names[0] {
+    "aggregate" -> pretend.Say(cursor(5, "firstBatch", []))
+    "getMore" -> pretend.Late(20, cursor(5, "nextBatch", []))
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri(""))
+  var w = c.default_database()?.collection("cafes").within(150).watch()
+  let got = w.next() catch e {
+    assert_eq(e.fields["timeout"] ?? "", "yes")
+    nothing()
+  }
+  assert_eq(got.kind.text(), "drop")
+  c.close()
+  s.stop()
+}
+
+fn test_which_failures_a_stream_survives() {
+  let coded = fn(code: Int) => replies.of_code(code, "", "x", "a:1")
+  assert(watches.can_resume(coded(43), 25))
+  assert(watches.can_resume(coded(133), 0))
+  assert(not watches.can_resume(coded(133), 25))
+  assert(not watches.can_resume(coded(5), 0))
+}
+
+private fn nothing() -> mongodb.ChangeEvent[Doc] {
+  mongodb.ChangeEvent(mongodb.Dropped)
+}
