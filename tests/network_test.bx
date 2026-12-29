@@ -1,0 +1,335 @@
+/*
+  tests/network_test.bx: what the network and the servers can do at the wrong
+  moment, with a pretend server.
+*/
+
+import bson.reading.{Limits}
+import connection.links
+import connection.messages
+import connection.options.{Settings}
+import connection.watching
+import connection.wires
+import login.tokens
+import mongodb.{Doc}
+import shared
+import tests.pretend.{Act, answer, hello, member, start}
+import time
+import topology.descriptions.{Server, described}
+import topology.lists
+import topology.monitors
+import topology.pools
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn why(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn is_greeting(d: Doc) -> Bool {
+  d.names[0] == "hello" or d.names[0] == "isMaster"
+}
+
+private fn soon(is_so: fn() -> Bool) -> Bool {
+  for _ in 0..100 {
+    if is_so() {
+      return true
+    }
+    time.sleep(30)
+  }
+  false
+}
+
+// ================================================================ what servers say of themselves
+
+private fn about(d: Doc) -> Server! {
+  described("a:1", messages.opened(answer(d, 1, 0, 0), "a:1", Limits())?)?
+}
+
+fn test_a_server_describes_itself() -> ! {
+  let when = time.parse_unix_ms(1_700_000_000_000)?
+  let s = about(member("secondary", "a:1", ["a:1"]).with("tags", Doc().with("city", "laval").with("odd", 5)).with("lastWrite", Doc().with("lastWriteDate", when)))
+  assert_eq("{s.kind} {s.tags["city"] ?? "-"} {s.tags["odd"] ?? "-"} {s.last_write_ms}", "RSSecondary laval  1700000000000")
+  assert_eq(about(hello().with("lastWrite", Doc()))?.last_write_ms, 0)
+  assert_eq(about(hello().with("ok", 0))?.kind.text(), "Unknown")
+  assert_eq(about(hello().with("msg", "isdbgrid"))?.kind.text(), "Mongos")
+  assert_eq(about(member("secondary", "a:1", []).with("hidden", true))?.kind.text(), "RSOther")
+  assert_eq(about(member("", "a:1", []).with("arbiterOnly", true))?.kind.text(), "RSArbiter")
+}
+
+// A server that becomes too new, or too old, while the client runs.
+fn test_a_server_that_changes_its_version() -> ! {
+  let old = shared.number(0)
+  let s = start(fn(d) => is_greeting(d) ? pretend.Say(old.get() == 0 ? hello() : hello().with("minWireVersion", 2).with("maxWireVersion", 3)) : pretend.Usual)
+  let c = mongodb.connect(s.uri("heartbeatFrequencyMS=500"))
+  c.ping()
+  old.set(1)
+  assert(soon(fn() => c.topology().stranger != ""))
+  let e = failure_of(c.default_database()?.collection("cafes").insert(Doc()))
+  assert_eq(e.fields["stranger"] ?? "", "yes")
+  c.close()
+  s.stop()
+
+  // Or one that was too old from the beginning.
+  let t = start(fn(d) => is_greeting(d) ? pretend.Say(hello().with("maxWireVersion", 3)) : pretend.Usual)
+  let f = failure_of(mongodb.connect(t.uri("serverSelectionTimeoutMS=300"))?.default_database()?.collection("cafes").insert(Doc()))
+  assert(f.message.starts_with("mongodb: "))
+  t.stop()
+}
+
+// Two members, then one: the other's pool and monitor end.
+fn test_a_member_that_leaves() -> ! {
+  let both = shared.number(1)
+  let at: shared.Table[Int, String] = shared.table()
+  let act = fn(d: Doc) => is_greeting(d) ? pretend.Say(member("primary", "", both.get() == 1 ? [at.peek(0) ?? "", "127.0.0.1:1"] : [at.peek(0) ?? ""])) : pretend.Usual
+  let s = start(act)
+  at.put(0, s.host())
+  let said: Channel[String] = channel()
+  var o = mongodb.settings(s.uri("replicaSet=rs0&heartbeatFrequencyMS=500"))
+  o.hooks.servers = fn(e) => said.send("{e.change} {e.address}")
+  o.hooks.log = fn(level, line) => said.send(line)
+  let c = mongodb.connect_with(o)
+  c.ping()
+  assert_eq(c.topology().servers.len(), 2)
+  let cluster = c.place.engine.cluster
+  both.set(0)
+  assert(soon(fn() => cluster.all_pools().len() == 1))
+  c.close()
+  var all: List[String] = []
+  while true {
+    match said.receive_within(100).value() {
+      some(line) -> all.push(line)
+      none -> break
+    }
+  }
+  assert(all.contains("server closed 127.0.0.1:1"))
+  assert(all.contains("127.0.0.1:1 isn't one of the servers any more"))
+  s.stop()
+}
+
+fn test_of_two_servers() -> ! {
+  let s = start(fn(_d) => pretend.Usual)
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  let cluster = c.place.engine.cluster
+  let known = Server(s.host())
+  for _ in 0..20 {
+    // One of the two has no pool any more: it's the other.
+    match cluster.one_of([known, Server("gone:1")]) {
+      some(p) -> assert_eq(p.address, s.host())
+      none -> assert(false)
+    }
+  }
+  match cluster.one_of([]) {
+    some(_) -> assert(false)
+    none -> {}
+  }
+
+  // A failure that says nothing of the server, and one for a server that left.
+  let pool = cluster.all_pools()[0]
+  cluster.trouble(pool, Failed("the document is odd"), 0, "")
+  assert_eq(pool.generation_of(""), 0)
+  let _ = cluster.pools.forget(s.host())
+  cluster.trouble(pool, Unavailable("x", {"network": "yes"}), 0, "")
+  time.sleep(50)
+  assert_eq(pool.generation_of(""), 0)
+  c.close()
+  s.stop()
+}
+
+// Without a limit, it waits as long as it takes.
+fn test_waiting_without_a_limit() -> ! {
+  let s = start(fn(d) => is_greeting(d) ? pretend.Late(150, hello()) : pretend.Usual)
+  var o = mongodb.settings(s.uri(""))
+  o.selection_ms = 0
+  let c = mongodb.connect_with(o)
+  c.ping()
+  c.close()
+  s.stop()
+}
+
+// ================================================================ greetings that fail
+
+fn test_greetings_that_fail() -> ! {
+  for which in 0..3 {
+    let s = start(fn(d) => is_greeting(d) ? greeting(which) : pretend.Usual)
+    let c = mongodb.connect(s.uri("serverSelectionTimeoutMS=300"))
+    assert(why(c.ping()).contains("there was no server"))
+    c.close()
+    s.stop()
+  }
+}
+
+private fn greeting(which: Int) -> Act {
+  match which {
+    0 -> pretend.Drop
+    1 -> pretend.Say(hello().with("ok", 0).with("errmsg", "no"))
+
+    // Not a document, though the message is whole.
+    _ -> pretend.Send(broken())
+  }
+}
+
+private fn broken() -> Bytes {
+  var b = answer(hello(), 1, 0, 0).to_list()
+  b[b.len() - 2] = 9
+  b.to_bytes()
+}
+
+fn test_a_monitor_that_is_answered_badly() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(d) => is_greeting(d) and kind.get() == 1 ? pretend.Say(hello().with("ok", 0).with("errmsg", "no")) : pretend.Usual)
+  let c = mongodb.connect(s.uri("heartbeatFrequencyMS=500&serverSelectionTimeoutMS=300"))
+  c.ping()
+  kind.set(1)
+  assert(soon(fn() => c.topology().servers[0].kind == descriptions.Unknown))
+  c.close()
+  s.stop()
+  match monitors.followed(none) {
+    some(_) -> assert(false)
+    none -> {}
+  }
+}
+
+// The connection that measures the way can't be opened for a while.
+fn test_a_way_that_cant_be_measured() -> ! {
+  let life = mongodb.ObjectId("507f1f77bcf86cd799439011")
+  let version = Doc().with("processId", life).with("counter", 1)
+  let greeted = shared.number(0)
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> if d.has("topologyVersion") {
+      pretend.Late(200, hello().with("topologyVersion", version))
+    } else {
+      greeted.add(1) == 3 ? pretend.Drop : pretend.Say(hello().with("topologyVersion", version))
+    }
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect("mongodb://{s.host()}/shop?serverMonitoringMode=stream&heartbeatFrequencyMS=500&serverSelectionTimeoutMS=2000")
+  c.ping()
+  assert(soon(fn() => greeted.get() > 5))
+  c.close()
+  s.stop()
+}
+
+// ================================================================ connections
+
+fn test_a_connection_that_is_closed() -> ! {
+  let s = start(fn(_d) => pretend.Usual)
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let wire = pool.check_out(0)
+  let refused = failure_of(wire.run("admin", Doc().with("a\0b", 1), 0))
+  assert(refused.message.contains("this can't be sent"))
+  assert_eq(wires.system_type("linux"), "Linux")
+  assert_eq(wires.system_type("macos"), "Darwin")
+  assert_eq(wires.system_type("plan9"), "Unknown")
+  pool.check_in(wire, "")
+
+  // The pool ends while a connection is being opened: nobody gets it.
+  c.close()
+  let gone = failure_of(pool.made(99, links.after(2_000)))
+  assert_eq(gone.message, "mongodb: {s.host()}: the connection was closed at once")
+  s.stop()
+}
+
+// Whoever waits is told when a connection goes, however it goes.
+fn test_who_waits_is_told() -> ! {
+  let s = start(fn(d) => is_greeting(d) ? pretend.Usual : pretend.Late(40, Doc().with("ok", 1)))
+  let c = mongodb.connect(s.uri("maxPoolSize=1&retryReads=false"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let done: Channel[String] = channel()
+  let wire = pool.check_out(0)
+  for _ in 0..3 {
+    spawn ask(c, done)
+  }
+  time.sleep(50)
+  pool.check_in(wire, "error")
+  for _ in 0..3 {
+    assert_eq(done.receive_within(3_000).value() ?? "late", "")
+  }
+
+  // Cleared while they wait.
+  let again = pool.check_out(0)
+  spawn ask(c, done)
+  time.sleep(50)
+  pool.clear("", false)
+  assert((done.receive_within(3_000).value() ?? "late").contains("closed after an error"))
+  pool.check_in(again, "")
+  pool.sweep()
+  c.close()
+  s.stop()
+}
+
+private fn ask(c: mongodb.Client, done: Channel[String]) {
+  done.send(why(c.ping()))
+}
+
+// A word for who waits lies among the connections that rest.
+fn test_the_keeper_finds_a_word() -> ! {
+  let s = start(fn(_d) => pretend.Usual)
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let wire = pool.check_out(0)
+  pool.free.send(pools.Nudge)
+  pool.free.send(pools.Free(wire, time.now_ms()))
+  let _ = pool.total.add(1)
+  pool.sweep()
+  match pool.free.receive_within(0).value() {
+    some(Free(_, _)) -> {}
+    _ -> assert(false)
+  }
+  c.close()
+  s.stop()
+}
+
+// Connections ahead that can't be opened: the pool goes on, and tries again.
+fn test_connections_ahead_that_fail() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(d) => is_greeting(d) and kind.get() > 0 ? slowly(kind) : pretend.Usual)
+  let c = mongodb.connect(s.uri("minPoolSize=4&heartbeatFrequencyMS=60000"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  assert(soon(fn() => pool.total.get() == 4))
+  kind.set(1)
+  let one = pool.check_out(0)
+  pool.check_in(one, "error")
+  assert(soon(fn() => kind.get() > 3))
+  c.close()
+  s.stop()
+}
+
+// The first fails, and the others take longer than the keeper's pause.
+private fn slowly(kind: shared.Number) -> Act {
+  kind.add(1) == 2 ? pretend.Drop : pretend.Late(1_200, hello())
+}
+
+fn test_commands_nobody_should_see() {
+  assert(watching.is_secret("copydbsaslstart"))
+  assert(watching.is_secret("SaslStart"))
+  assert(not watching.is_secret("insert"))
+  let one = watching.Hooks()
+  assert(not one.commands())
+  let two = watching.Hooks(command_done: fn(_c) {})
+  assert(two.commands())
+}
+
+// ================================================================ names and tokens
+
+fn test_who_asks_dns() -> ! {
+  // The system's own resolver, when nobody says another.
+  let _ = lists.resolver(Settings()) catch _ { lists.resolver(Settings(dns_servers: ["127.0.0.1"])) }
+}
+
+fn test_a_token_that_nobody_gives() {
+  assert_eq(tokens.CLUSTER_FILE, "/var/run/secrets/kubernetes.io/serviceaccount/token")
+}

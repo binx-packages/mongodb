@@ -96,7 +96,7 @@ type Cluster {
   }
 
   // Of two chosen at random, the one with less to do.
-  private fn one_of(self, all: List[Server]) -> Pool? {
+  fn one_of(self, all: List[Server]) -> Pool? {
     if all.len() == 1 {
       return self.pools.peek(all[0].address)
     }

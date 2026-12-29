@@ -204,16 +204,19 @@ type Pool {
     made
   }
 
-  private fn made(self, id: Int, until: Int) -> Wire! {
+  fn made(self, id: Int, until: Int) -> Wire! {
     var wire = open(self.host, self.base.settings, id, self.generation.get(), self.base.requests, self.base.ring, until)?
     if wire.server.service != "" {
       wire.generation = self.generation_of(wire.server.service)
     }
-    let reply: Channel[Bool] = channel()
-    self.care.send(Adopt(id, wire.link, reply))
-    match reply.receive_within(5000).value() {
-      some(true) -> return wire
-      _ -> {}
+    // (A closed pool has no keeper to watch it.)
+    if self.state.get() != 2 {
+      let reply: Channel[Bool] = channel()
+      self.care.send(Adopt(id, wire.link, reply))
+      match reply.receive_within(5000).value() {
+        some(true) -> return wire
+        _ -> {}
+      }
     }
     wire.link.close()
     return links.lost(self.address, "the connection was closed at once")
@@ -310,7 +313,7 @@ type Pool {
   // ================================================================ the keeper
 
   // Free connections that are too old, or from before an error.
-  private fn sweep(self) {
+  fn sweep(self) {
     let count = self.total.get()
     for _ in 0..count {
       match self.free.receive_within(0).value() {
