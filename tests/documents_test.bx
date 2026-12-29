@@ -255,6 +255,22 @@ fn test_what_cant_be_written() {
   assert(why(Everything("x").to_doc()).contains("24 hex digits"))
 }
 
+#[Document]
+type Photo {
+  data: Bytes = "".to_bytes()
+}
+
+// The old way to write bytes has a second length inside: one that lies.
+fn test_bytes_with_a_length_that_lies() -> ! {
+  var b = Doc().with("data", mongodb.Binary("abc".to_bytes(), 2)).to_bytes()?.to_list()
+  for i in 0..b.len() {
+    if b[i] == 3 {
+      b[i] = 9
+    }
+  }
+  assert(why(Photo.from_bson(b.to_bytes())).contains("data"))
+}
+
 #[Document(omit_empty: true)]
 type Thin {
   name: String = ""

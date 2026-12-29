@@ -40,6 +40,9 @@ type Job {
 
   // A command of yours: nobody knows what it does.
   yours: Bool = false
+
+  // Its words are kept from hooks and logs.
+  secret: Bool = false
   session: Session?
 
   // When the whole operation must be over; 0 for no limit.
@@ -126,7 +129,7 @@ fn back(engine: Engine, job: Job, server: Server, kind: TopologyKind, terms: Ter
   w.bytes
 }
 
-private fn ends(name: String) -> Bool {
+fn ends(name: String) -> Bool {
   name == "commitTransaction" or name == "abortTransaction"
 }
 
@@ -142,24 +145,38 @@ private fn with_api(given: Out, api: ServerApi) -> Out {
   w
 }
 
+// The commands that can wait for what the session saw before. (A command of
+// yours says that by itself.)
+private fn takes_a_time(job: Job) -> Bool {
+  if job.yours {
+    return false
+  }
+  match job.name {
+    "find", "aggregate", "count", "distinct" -> true
+    "insert", "update", "delete", "findAndModify", "bulkWrite" -> true
+    "create", "createIndexes", "drop", "dropDatabase", "dropIndexes" -> true
+    _ -> false
+  }
+}
+
 private fn with_level(given: Out, job: Job, server: Server, terms: Terms) -> Out {
   var w = given
   // In a transaction only its first command says it.
-  if terms.inside and not terms.starts or not terms.inside and not job.reads {
+  if terms.inside and not terms.starts {
     return w
   }
-  var level = job.level
+  var level = job.reads ? job.level : ""
   var since = 0
   var moment = 0
   match terms.state {
     some(s) -> {
       if terms.inside {
-        level = s.options.level == options.ServerDefault ? job.level : s.options.level.text()
+        level = s.options.level == options.ServerDefault ? "" : s.options.level.text()
       }
-      if terms.snapshot {
+      if terms.snapshot and job.reads {
         level = "snapshot"
         moment = s.snapshot_time
-      } else if terms.causal and server.kind != descriptions.Standalone {
+      } else if terms.causal and server.kind != descriptions.Standalone and (terms.inside or takes_a_time(job)) {
         since = s.last_time
       }
     }

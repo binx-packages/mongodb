@@ -52,7 +52,7 @@ private fn soon(is_so: fn() -> Bool) -> Bool {
 // ================================================================ what servers say of themselves
 
 private fn about(d: Doc) -> Server! {
-  described("a:1", messages.opened(answer(d, 1, 0, 0), "a:1", Limits())?)?
+  described("a:1", messages.opened(answer(d, 1, 0, 0), "a:1", Limits())?.doc()?)
 }
 
 fn test_a_server_describes_itself() -> ! {
@@ -137,6 +137,7 @@ fn test_of_two_servers() -> ! {
   // A failure that says nothing of the server, and one for a server that left.
   let pool = cluster.all_pools()[0]
   cluster.trouble(pool, Failed("the document is odd"), 0, "")
+  cluster.trouble(pool, Unavailable("x", {"network": "yes", "cleared": "yes"}), 0, "")
   assert_eq(pool.generation_of(""), 0)
   let _ = cluster.pools.forget(s.host())
   cluster.trouble(pool, Unavailable("x", {"network": "yes"}), 0, "")
@@ -160,7 +161,7 @@ fn test_waiting_without_a_limit() -> ! {
 // ================================================================ greetings that fail
 
 fn test_greetings_that_fail() -> ! {
-  for which in 0..3 {
+  for which in 0..4 {
     let s = start(fn(d) => is_greeting(d) ? greeting(which) : pretend.Usual)
     let c = mongodb.connect(s.uri("serverSelectionTimeoutMS=300"))
     assert(why(c.ping()).contains("there was no server"))
@@ -169,14 +170,57 @@ fn test_greetings_that_fail() -> ! {
   }
 }
 
+// A server that has too much to do drops new connections: that says nothing
+// against the ones that are open, and it's worth another try.
+fn test_new_connections_that_are_dropped() -> ! {
+  let full = shared.number(0)
+  let s = start(fn(d) => is_greeting(d) and full.get() == 1 ? pretend.Drop : pretend.Usual)
+  let c = mongodb.connect(s.uri("heartbeatFrequencyMS=60000"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let first = pool.check_out(0)
+  full.set(1)
+  match pool.check_out(0) {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert(replies.has_label(e, "SystemOverloadedError"))
+      assert(replies.has_label(e, "RetryableError"))
+      c.place.engine.cluster.trouble(pool, e, pool.generation_of(""), "")
+    }
+  }
+  assert_eq(pool.generation_of(""), first.generation)
+  pool.check_in(first, "")
+  c.ping()
+  c.close()
+  s.stop()
+
+  // Not for a name that isn't there.
+  let far = mongodb.connect("mongodb://nosuch.invalid/?serverSelectionTimeoutMS=300")
+  assert(why(far.ping()).contains("no such host"))
+  far.close()
+}
+
 private fn greeting(which: Int) -> Act {
   match which {
     0 -> pretend.Drop
     1 -> pretend.Say(hello().with("ok", 0).with("errmsg", "no"))
 
     // Not a document, though the message is whole.
-    _ -> pretend.Send(broken())
+    2 -> pretend.Send(broken())
+
+    // A document with a text that isn't one.
+    _ -> pretend.Send(garbled())
   }
+}
+
+private fn garbled() -> Bytes {
+  var b = answer(hello().with("motd", "zz"), 1, 0, 0).to_list()
+  for i in 1..b.len() {
+    if b[i] == 122 and b[i - 1] == 122 {
+      b[i] = 255
+    }
+  }
+  b.to_bytes()
 }
 
 private fn broken() -> Bytes {

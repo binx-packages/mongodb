@@ -234,6 +234,49 @@ fn test_a_closed_pool_takes_nothing_back() -> ! {
   s.stop()
 }
 
+fn test_a_closed_pool_wakes_who_waits() -> ! {
+  let s = start(usual)
+  let c = mongodb.connect(s.uri("maxPoolSize=1&waitQueueTimeoutMS=5000"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let one = pool.check_out(0)
+  let told: Channel[String] = channel()
+  spawn waits(c, told)
+  let _ = until_so(fn() => pool.waiting.get() == 1)
+  pool.close()
+  assert((told.receive_within(2_000).value() ?? "nothing").contains("the client is closed"))
+  pool.check_in(one, "")
+  c.close()
+  s.stop()
+}
+
+private fn waits(c: mongodb.Client, told: Channel[String]) {
+  match c.place.engine.cluster.all_pools()[0].check_out(time.now_ms() + 5_000) {
+    ok(_) -> told.send("a connection")
+    err(e) -> told.send(e.message)
+  }
+}
+
+private fn until_so(is_so: fn() -> Bool) -> Bool {
+  for _ in 0..100 {
+    if is_so() {
+      return true
+    }
+    time.sleep(20)
+  }
+  false
+}
+
+// A port that is taken: the pretend server says so.
+fn test_a_port_that_is_taken() -> ! {
+  let s = start(usual)
+  match pretend.start_on(s.port, usual) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("can't listen"))
+  }
+  s.stop()
+}
+
 // ================================================================ behind a load balancer
 
 private fn balanced(d: Doc, service: String, other: shared.Number) -> Act {

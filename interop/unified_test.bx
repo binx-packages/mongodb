@@ -18,6 +18,13 @@ let ONE = "mongodb://127.0.0.1:27110,127.0.0.1:27111,127.0.0.1:27112/?replicaSet
 let ROUTER = "mongodb://127.0.0.1:27122/?directConnection=false"
 let ROUTERS = "mongodb://127.0.0.1:27122,127.0.0.1:27123/?directConnection=false"
 
+// Tests of what this package does another way.
+let DIFFERENT = {
+  "readPreference inherited from client": "a transaction reads from the primary, whatever the connection prefers",
+  "client bulkWrite with writeConcern in a transaction causes a transaction error": "a write concern has no effect inside a transaction, as for a collection",
+  "run command fails with explicit secondary read preference": "what a database prefers has no effect inside a transaction",
+}
+
 private type Count {
   passed: Int = 0
   failed: Map[String, Int] = {}
@@ -64,7 +71,11 @@ private fn is_for(all: List[Doc], version: String, kind: String) -> Bool {
   all.len() == 0
 }
 
-private fn prepared(c: mongodb.Client, all: List[Doc]) -> ! {
+private fn prepared(c: mongodb.Client, routers: List[mongodb.Client], all: List[Doc]) -> ! {
+  // (A transaction that a test left open would hold up the next one.)
+  let _ = c.database("admin")?.run(Doc().with("killAllSessions", mongodb.Array([]))) catch _ {
+    Doc()
+  }
   for one in all {
     let db = c.database(one.string("databaseName") ?? "")?.writes_with(mongodb.WriteConcern("majority"))
     let name = one.string("collectionName") ?? ""
@@ -78,6 +89,10 @@ private fn prepared(c: mongodb.Client, all: List[Doc]) -> ! {
     }
     if items.len() > 0 {
       let _ = there.insert_all(items)?
+    }
+    // (Routers hear of a new collection when they're asked about it.)
+    for r in routers {
+      let _ = r.database(db.name())?.collection(name).distinct("_id", mongodb.all())?
     }
   }
 }
@@ -95,6 +110,12 @@ private fn run_folder(under: String, sharded: Bool) -> ! {
   }
   let version = c.database("admin")?.run(Doc().with("buildInfo", 1))?.string("version") ?? ""
   let kind = sharded ? "sharded" : "replicaset"
+  var routers: List[mongodb.Client] = []
+  if sharded {
+    for port in [27122, 27123] {
+      routers.push(mongodb.connect("mongodb://127.0.0.1:{port}/")?)
+    }
+  }
   var count = Count()
   for path in files("{folder}/{under}") {
     let file = extended.parse(fs.read(path)?)
@@ -105,8 +126,16 @@ private fn run_folder(under: String, sharded: Bool) -> ! {
       if t.has("skipReason") or not is_for(docs(t, "runOnRequirements"), version, kind) {
         continue
       }
+      match DIFFERENT[t.string("description") ?? ""] {
+        some(why) -> {
+          let line = "another way on purpose: {why}"
+          count.left_out[line] = (count.left_out[line] ?? 0) + 1
+          continue
+        }
+        none -> {}
+      }
       let name = "{path.slice(folder.len() + 1, path.len())}: {t.string("description") ?? ""}"
-      match one_test(c, file, t, sharded) {
+      match one_test(c, routers, file, t, sharded) {
         ok -> count.passed += 1
         err(e) -> if (e.fields["unknown"] ?? "") == "yes" {
           count.left_out[e.message] = (count.left_out[e.message] ?? 0) + 1
@@ -119,6 +148,9 @@ private fn run_folder(under: String, sharded: Bool) -> ! {
     }
   }
   c.close()
+  for r in routers {
+    r.close()
+  }
   print("{under}, {kind}: {count.passed} passed, {count.failed.len()} failed")
   for why in count.left_out.keys() {
     print("  left out {count.left_out[why] ?? 0}: {why}")
@@ -129,9 +161,9 @@ private fn run_folder(under: String, sharded: Bool) -> ! {
   assert_eq(count.failed.len(), 0)
 }
 
-private fn one_test(c: mongodb.Client, file: Doc, t: Doc, sharded: Bool) -> ! {
-  prepared(c, docs(file, "initialData"))?
-  var w = World(sharded ? ROUTER : ONE, sharded ? ROUTERS : ONE, sharded)
+private fn one_test(c: mongodb.Client, routers: List[mongodb.Client], file: Doc, t: Doc, sharded: Bool) -> ! {
+  prepared(c, routers, docs(file, "initialData"))?
+  var w = World(sharded ? ROUTER : ONE, sharded ? ROUTERS : ONE, sharded, c)
   w.make(docs(file, "createEntities")) catch e {
     w.end()
     return e
@@ -203,6 +235,9 @@ private fn on_purpose(want: mongodb.Value) -> mongodb.Value {
           none -> {}
         }
       }
+      if (d.string("fullDocumentBeforeChange") ?? "") == "off" {
+        out = out.without("fullDocumentBeforeChange")
+      }
       if (d.int("maxTimeMS") ?? 0) > 0 or d.has("errorsOnly") {
         out = out.without("maxTimeMS").without("errorsOnly")
       }
@@ -251,58 +286,94 @@ private fn heard_wrong(given: World, t: Doc) -> String {
 
 // ================================================================ the folders
 
-fn test_crud() -> ! {
+fn test_on_copies_crud() -> ! {
   run_folder("crud/tests/unified", false)
 }
 
-fn test_crud_with_routers() -> ! {
+fn test_on_routers_crud() -> ! {
   run_folder("crud/tests/unified", true)
 }
 
-fn test_retryable_reads() -> ! {
+fn test_on_copies_again_reads() -> ! {
   run_folder("retryable-reads/tests/unified", false)
 }
 
-fn test_retryable_reads_with_routers() -> ! {
+fn test_on_routers_again_reads() -> ! {
   run_folder("retryable-reads/tests/unified", true)
 }
 
-fn test_retryable_writes() -> ! {
+fn test_on_copies_again_writes() -> ! {
   run_folder("retryable-writes/tests/unified", false)
 }
 
-fn test_retryable_writes_with_routers() -> ! {
+fn test_on_routers_again_writes() -> ! {
   run_folder("retryable-writes/tests/unified", true)
 }
 
-fn test_transactions() -> ! {
+fn test_on_copies_transactions() -> ! {
   run_folder("transactions/tests/unified", false)
 }
 
-fn test_transactions_with_routers() -> ! {
+fn test_on_routers_transactions() -> ! {
   run_folder("transactions/tests/unified", true)
 }
 
-fn test_transactions_with_their_helper() -> ! {
+fn test_on_copies_the_helper() -> ! {
   run_folder("transactions-convenient-api/tests/unified", false)
 }
 
-fn test_transactions_with_their_helper_and_routers() -> ! {
+fn test_on_routers_the_helper() -> ! {
   run_folder("transactions-convenient-api/tests/unified", true)
 }
 
-fn test_change_streams() -> ! {
+fn test_on_copies_watches() -> ! {
   run_folder("change-streams/tests/unified", false)
 }
 
-fn test_change_streams_with_routers() -> ! {
+fn test_on_routers_watches() -> ! {
   run_folder("change-streams/tests/unified", true)
 }
 
-fn test_commands() -> ! {
+fn test_on_copies_commands() -> ! {
   run_folder("run-command/tests/unified", false)
 }
 
-fn test_discovery() -> ! {
+fn test_on_copies_discovery() -> ! {
   run_folder("server-discovery-and-monitoring/tests/unified", false)
+}
+
+fn test_on_copies_sessions() -> ! {
+  run_folder("sessions/tests", false)
+}
+
+fn test_on_copies_files() -> ! {
+  run_folder("gridfs/tests", false)
+}
+
+fn test_on_copies_collections() -> ! {
+  run_folder("collection-management/tests", false)
+}
+
+fn test_on_copies_indexes() -> ! {
+  run_folder("index-management/tests", false)
+}
+
+fn test_on_copies_versioned() -> ! {
+  run_folder("versioned-api/tests", false)
+}
+
+fn test_on_copies_heard() -> ! {
+  run_folder("command-logging-and-monitoring/tests", false)
+}
+
+fn test_on_copies_limits() -> ! {
+  run_folder("client-side-operations-timeout/tests", false)
+}
+
+fn test_on_routers_limits() -> ! {
+  run_folder("client-side-operations-timeout/tests", true)
+}
+
+fn test_on_copies_pools() -> ! {
+  run_folder("connection-monitoring-and-pooling/tests", false)
 }

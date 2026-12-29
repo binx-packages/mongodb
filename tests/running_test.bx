@@ -194,6 +194,61 @@ private fn two_writes(tx: mongodb.Database) -> Int! {
   c.count(mongodb.all())?
 }
 
+// What a transaction doesn't say comes from its session, then the connection.
+fn test_what_transactions_take_from_the_settings() -> ! {
+  let s = set_of_one([])
+  let c = client(s, "readConcernLevel=majority&w=2")
+  let _ = c.default_database()?.transaction(two_writes)
+  assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"majority"}')
+  let _ = s.next()
+  let _ = s.next()
+  assert_eq((s.next().get("writeConcern") ?? mongodb.Null).text(), '{"w":2}')
+
+  let own = mongodb.TransactionOptions("local", mongodb.WriteConcern("majority"), max_commit_ms: 70)
+  let one = c.session_with(mongodb.SessionOptions(transactions: own))
+  let db = c.default_database()
+  let _ = one.run(mongodb.TransactionOptions(), 5_000, fn(x) => two_writes(db.in_session(x)))
+  assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"local"}')
+  let _ = s.next()
+  let _ = s.next()
+  let last = s.next()
+  assert_eq((last.get("writeConcern") ?? mongodb.Null).text(), '{"w":"majority"}')
+  assert_eq(last.int("maxTimeMS"), 70)
+  one.close()
+  c.close()
+  s.stop()
+}
+
+// In a session, writes wait for what it saw too; what a cursor asks later and a
+// command of yours don't.
+fn test_what_waits_for_the_session() -> ! {
+  let s = set_of_one([
+    pretend.Usual,
+    pretend.Usual,
+    pretend.Say(pretend.cursor(9, "firstBatch", [Doc().with("a", 1)])),
+    pretend.Say(pretend.cursor(0, "nextBatch", [Doc().with("a", 2)])),
+  ])
+  let c = client(s, "readConcernLevel=majority")
+  let one = c.session()
+  one.advance(429_496_729_601)
+  let db = c.default_database()?.in_session(one)
+  let there = db.collection("cafes")
+  let _ = there.insert(Doc().with("_id", 1))
+  assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"afterClusterTime":{"$timestamp":{"t":100,"i":1}}}')
+  let _ = db.run(Doc().with("dbStats", 1))
+  assert(not s.next().has("readConcern"))
+  var found = db.run_cursor(Doc().with("find", "cafes").with("comment", "mine"), mongodb.Batches())
+  let both = found.all()
+  assert_eq(both.len(), 2)
+  let first = s.next()
+  assert(not first.has("readConcern"))
+  assert_eq(first.string("comment"), "mine")
+  assert(not s.next().has("readConcern"))
+  one.close()
+  c.close()
+  s.stop()
+}
+
 fn test_the_words_of_transactions() -> ! {
   let s = set_of_one([])
   let c = client(s, "")
@@ -228,8 +283,6 @@ fn test_the_words_of_transactions() -> ! {
     ok -> assert(false)
     err(e) -> assert(e.message.contains("already"))
   }
-  let far = shop.collection("cafes").in_session(one).prefers(mongodb.ReadPreference("secondary"))
-  assert(failure_of(far.find(mongodb.all()).all()).message.contains("reads from the primary"))
   one.commit()
   one.commit()
   match one.abort() {
@@ -271,7 +324,7 @@ private fn wrong_step(one: mongodb.Session, which: Int) -> ! {
     0 -> one.commit()?
     1 -> one.abort()?
     2 -> one.start_with(mongodb.TransactionOptions(write: mongodb.WriteConcern("0")))?
-    3 -> one.start_with(mongodb.TransactionOptions(read: mongodb.ReadPreference("nearest")))?
+    3 -> one.commit()?
     _ -> return Invalid("mongodb: enough")
   }
 }
@@ -470,6 +523,10 @@ fn test_who_is_told() -> ! {
   let _ = failure_of(cafes.find(mongodb.all()).all())
   let _ = failure_of(cafes.find(mongodb.all()).all())
   let _ = c.default_database()?.run(Doc().with("createUser", "ana").with("pwd", "secret"))
+
+  // A greeting can carry a login; and nobody waits for the answer to a write of "0".
+  let _ = c.default_database()?.run(Doc().with("hello", 1).with("speculativeAuthenticate", Doc().with("payload", "secret")))
+  let _ = cafes.writes_with(mongodb.WriteConcern("0")).insert(Doc().with("_id", 2))
   var all: List[String] = []
   while true {
     match heard.receive_within(100).value() {
@@ -492,6 +549,12 @@ fn test_who_is_told() -> ! {
       "started createUser \{}",
       "done createUser -1 ",
       "db.system.name mongodb db.namespace shop db.operation.name createUser|",
+      "started hello \{}",
+      "done hello -1 ",
+      "db.system.name mongodb db.namespace shop db.operation.name hello|",
+      'started insert {"insert":"cafes"',
+      "done insert -1 ",
+      "db.system.name mongodb db.namespace shop db.operation.name insert|",
     ],
   )
   s.stop()

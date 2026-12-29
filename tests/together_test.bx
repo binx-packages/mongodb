@@ -128,6 +128,42 @@ fn test_groups_over_collections_that_cant_be() -> ! {
   r.end()
 }
 
+// With `each`, the result says what every write did.
+fn test_what_each_write_did() -> ! {
+  let r = room("", fn(d) => match d.names[0] {
+    "bulkWrite" -> pretend.Say(went(Doc(), 3, [
+      Doc().with("ok", 1).with("idx", 0).with("n", 1),
+      Doc().with("ok", 1).with("idx", 1).with("n", 1).with("nModified", 1),
+      Doc().with("ok", 1).with("idx", 2).with("n", 1).with("nModified", 0).with("upserted", Doc().with("_id", 9)),
+    ]))
+    _ -> pretend.Usual
+  })
+  var g = r.client.comment("night").option("rawData", true).bulk_with(mongodb.BulkOptions(each: true))
+  g.insert(r.cafes, Doc().with("_id", 5))
+  g.update(r.cafes, all(), mongodb.set("b", 2))
+  g.replace_with(r.cafes, all(), Doc(), mongodb.UpdateOptions(upsert: true))
+  let done = g.run()
+  assert_eq(done.each.len(), 3)
+  assert_eq(done.each[0], mongodb.WriteDone(1, 0, none))
+  assert_eq(done.each[1], mongodb.WriteDone(1, 1, none))
+  assert_eq(done.each[2], mongodb.WriteDone(1, 0, mongodb.Int32(9)))
+  assert_eq((done.upserts[2] ?? mongodb.Null).int(), 9)
+  let d = r.server.next()
+  assert_eq(d.bool("errorsOnly"), false)
+  assert_eq(d.string("comment"), "night")
+  assert_eq(d.bool("rawData"), true)
+
+  // Nothing can be said of writes that wait for no answer, nor by one collection.
+  let silent = r.client.writes_with(mongodb.WriteConcern("0"))
+  var two = silent.bulk_with(mongodb.BulkOptions(ordered: false, each: true))
+  two.insert(r.cafes, Doc())
+  assert(why(two.run()).contains("can't say what each did"))
+  var one = r.cafes.bulk_with(mongodb.BulkOptions(each: true))
+  one.insert(Doc())
+  assert(why(one.run()).contains("only a group over collections"))
+  r.end()
+}
+
 fn test_a_large_group_is_split() -> ! {
   // Three writes a message, then messages of a megabyte or so.
   let r = room("", fn(d) => match d.names[0] {

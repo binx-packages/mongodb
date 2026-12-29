@@ -96,12 +96,15 @@ fn test_a_transaction_through_a_router() -> ! {
 }
 
 fn test_transactions_that_read_from_copies() -> ! {
-  let s = serving(router(), [])
+  let s = serving(router(), [pretend.Say(cursor(0, "firstBatch", []))])
   let c = mongodb.connect(s.uri(""))
   let db = c.default_database()
   let copies = mongodb.ReadPreference("secondary")
-  let e = failure_of(db.transaction(fn(tx) => read_from(tx, copies)))
-  assert_eq(e.message, "mongodb: a transaction reads from the primary")
+  // What a collection prefers has no effect: a transaction has one server.
+  let n = db.transaction(fn(tx) => read_from(tx, copies))
+  assert_eq(n, 0)
+  assert_eq(s.next().get("$readPreference"), none)
+  let _ = s.next()
   let f = failure_of(db.transaction_with(mongodb.TransactionOptions(read: copies), fn(tx) => read_from(tx, mongodb.ReadPreference())))
   assert_eq(f.message, "mongodb: a transaction reads from the primary")
   assert_eq(s.all().len(), 0)
@@ -114,6 +117,64 @@ private fn read_from(tx: mongodb.Database, how: mongodb.ReadPreference) -> Int! 
 }
 
 // ================================================================ transactions
+
+// The end of a transaction is tried again when the server says so, even without
+// `retryWrites`; and once more without an answer.
+fn test_the_second_try_of_a_commit() -> ! {
+  let again = pretend.Say(fault(91, "stopping", ["RetryableWriteError"]))
+  let no = pretend.Say(fault(91, "stopping", []))
+  for which in 0..3 {
+    let act = [again, no, pretend.Drop][which]
+    let s = serving(router(), [pretend.Usual, act])
+    let c = mongodb.connect(s.uri("retryWrites=false"))
+    let db = c.default_database()
+    let one = c.session()
+    one.start()
+    let _ = db.in_session(one).collection("cafes").insert(Doc().with("_id", 1))
+    let e = why(one.commit())
+    assert_eq(e, which == 1 ? "mongodb: stopping [91]" : "")
+    assert_eq(s.all().len(), which == 1 ? 2 : 3)
+    one.close()
+    c.close()
+    s.stop()
+  }
+
+  // Twice without an answer: the failure says that a try was worth it.
+  let s = serving(router(), [pretend.Usual, pretend.Drop, pretend.Drop])
+  let c = mongodb.connect(s.uri(""))
+  let one = c.session()
+  one.start()
+  let _ = c.default_database()?.in_session(one).collection("cafes").insert(Doc().with("_id", 1))
+  match one.commit() {
+    ok -> assert(false)
+    err(e) -> {
+      assert(replies.has_label(e, "RetryableWriteError"))
+      assert(replies.has_label(e, "UnknownTransactionCommitResult"))
+    }
+  }
+  one.close()
+  c.close()
+  s.stop()
+}
+
+// A server with too much work did nothing: the transaction begins with the
+// second try, and a commit is as it was.
+fn test_a_transaction_while_the_server_is_busy() -> ! {
+  let busy = pretend.Say(fault(462, "too busy", ["SystemOverloadedError", "RetryableError"]).with("baseBackoffMS", 1))
+  let s = serving(router(), [busy, pretend.Usual, busy, pretend.Usual])
+  let c = mongodb.connect(s.uri(""))
+  let one = c.session()
+  one.start()
+  let _ = c.default_database()?.in_session(one).collection("cafes").insert(Doc().with("_id", 1))
+  assert_eq(s.next().bool("startTransaction"), true)
+  assert_eq(s.next().bool("startTransaction"), true)
+  one.commit()
+  assert_eq(s.next().get("writeConcern"), none)
+  assert_eq(s.next().get("writeConcern"), none)
+  one.close()
+  c.close()
+  s.stop()
+}
 
 fn test_transactions_that_end_oddly() -> ! {
   // The work ends it by itself.

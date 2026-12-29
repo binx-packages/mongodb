@@ -279,9 +279,10 @@ type Database {
     w.fields(d)
     var job = self.place.reading(d.names[0], w)?
     job.yours = true
+    job.secret = d.has("speculativeAuthenticate")
     job.retry = false
     job.reads = self.place.read.mode != options.Primary
-    job.level = d.has("readConcern") ? "" : job.level
+    job.level = ""
     self.place.ask(job)?
   }
 
@@ -292,10 +293,16 @@ type Database {
     }
     var w = Out()
     w.fields(d)
-    var job = self.place.reading(d.names[0], w)?
+    // (A comment is for what the cursor asks later: the command is as you gave it.)
+    var place = self.place
+    if d.has("comment") {
+      place.comment = none
+    }
+    var job = place.reading(d.names[0], w)?
     job.yours = true
     job.retry = false
     job.reads = self.place.read.mode != options.Primary
+    job.level = ""
     Cursor(opened(self.place, job, batches)?, free_form(self.place.settings().limits()))
   }
 

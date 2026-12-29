@@ -13,7 +13,7 @@ import bson.writing.{Out}
 import connection.links.{Link, connect}
 import connection.messages.{Sequence, receive, squeezed, written}
 import connection.options.{Compressor, Host, Settings}
-import connection.replies.{Reply, failure}
+import connection.replies.{Reply, failure, with_label}
 import topology.descriptions.{Server, described}
 
 // The version of this package, as servers see it in their logs.
@@ -190,10 +190,23 @@ fn stranger(server: Server) -> String {
   ""
 }
 
+// A server that has too much to do drops new connections before it has greeted
+// them: that says nothing against the ones that are open, and it's worth another
+// try after a pause.
+private fn maybe_busy(e: Error) -> Error {
+  if (e.fields["network"] ?? "") != "yes" {
+    return e
+  }
+  with_label(with_label(e, "SystemOverloadedError"), "RetryableError")
+}
+
 // A connection that nobody has logged in on, with its greeting said and
 // answered. `extra` goes with the greeting.
 fn meet(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number, extra: Doc, deadline: Int) -> Met! {
-  let link = connect(to, s, deadline)?
+  let link = connect(to, s, deadline) catch e {
+    // (A name that isn't there and a proxy say nothing of the server's work.)
+    return s.proxy_host != "" or e.message.contains("no such host") ? e : maybe_busy(e)
+  }
   let limits = Limits(s.max_depth, s.max_message, s.max_values)
   let address = to.text()
   var wire = Wire(
@@ -210,7 +223,7 @@ fn meet(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
   )
   let r = wire.run_raw("admin", greeting(s).merged(extra), deadline) catch e {
     link.close()
-    return e
+    return maybe_busy(e)
   }
   match failure(r, address) {
     some(e) -> {
@@ -219,10 +232,11 @@ fn meet(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
     }
     none -> {}
   }
-  wire.server = described(address, r) catch e {
+  let answer = r.doc() catch e {
     link.close()
     return e
   }
+  wire.server = described(address, answer)
   let why = stranger(wire.server)
   if why != "" {
     link.close()
@@ -233,10 +247,6 @@ fn meet(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
     return Failed("mongodb: loadBalanced is set, and the server at {address} isn't behind a load balancer that knows it")
   }
   wire.how = agreed(s, wire.server.compressors)
-  let answer = r.doc() catch e {
-    link.close()
-    return e
-  }
   Met(wire, answer)
 }
 

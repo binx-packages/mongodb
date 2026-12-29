@@ -5,6 +5,7 @@
 */
 
 import interop.unified.matching.{difference}
+import connection.watching.{is_secret}
 import mongodb.{Doc, Value}
 import time
 
@@ -23,6 +24,9 @@ type World {
   one: String
   all: String
   sharded: Bool
+
+  // A client that no test hears.
+  setup: mongodb.Client
   clients: Map[String, mongodb.Client] = {}
   databases: Map[String, mongodb.Database] = {}
   collections: Map[String, mongodb.Collection[Doc]] = {}
@@ -113,16 +117,17 @@ type World {
     let wanted = about.strings("observeEvents") ?? []
     let ignored = about.strings("ignoreCommandMonitoringEvents") ?? []
     let ear: Channel[Doc] = channel(100_000)
+    let secrets = about.bool("observeSensitiveCommands") ?? false
     self.ears[id] = ear
     self.heard[id] = []
     s.hooks.command_started = fn(c) {
-      if wanted.contains("commandStartedEvent") and c.command.len() > 0 and not ignored.contains(c.name) and c.name != "configureFailPoint" {
+      if wanted.contains("commandStartedEvent") and (secrets or c.command.len() > 0) and not ignored.contains(c.name) and c.name != "configureFailPoint" {
         ear.send(Doc().with("commandStartedEvent", Doc().with("command", c.command).with("commandName", c.name).with("databaseName", c.database).with("connectionId", c.address)))
       }
     }
     s.hooks.command_done = fn(c) {
       let name = is_there(c.failure) ? "commandFailedEvent" : "commandSucceededEvent"
-      if wanted.contains(name) and not ignored.contains(c.name) and c.name != "configureFailPoint" {
+      if wanted.contains(name) and (secrets or not is_secret(c.name)) and not ignored.contains(c.name) and c.name != "configureFailPoint" {
         ear.send(Doc().with(name, Doc().with("reply", c.reply).with("commandName", c.name).with("databaseName", c.database).with("connectionId", c.address)))
       }
     }
@@ -393,14 +398,14 @@ type World {
         }
       }
       "assertCollectionExists", "assertCollectionNotExists" -> {
-        let names = self.any_client()?.database(a.string("databaseName") ?? "")?.collection_names()?
+        let names = self.setup.database(a.string("databaseName") ?? "")?.collection_names()?
         if names.contains(a.string("collectionName") ?? "") != (name == "assertCollectionExists") {
           return Failed(name)
         }
       }
       "assertIndexExists", "assertIndexNotExists" -> {
         var there = false
-        for i in self.any_client()?.database(a.string("databaseName") ?? "")?.collection(a.string("collectionName") ?? "").indexes() catch _ { [] } {
+        for i in self.setup.database(a.string("databaseName") ?? "")?.collection(a.string("collectionName") ?? "").indexes() catch _ { [] } {
           there = there or i.name == (a.string("indexName") ?? "")
         }
         if there != (name == "assertIndexExists") {
@@ -455,10 +460,6 @@ type World {
       _ -> return unknown("the runner's {name}")
     }
     mongodb.Null
-  }
-
-  private fn any_client(self) -> mongodb.Client! {
-    self.client(self.clients.keys()[0])?
   }
 
   // ---------------------------------------------------------------- sessions
@@ -825,6 +826,24 @@ private fn found(given: mongodb.Find[Doc], a: Doc) -> mongodb.Find[Doc] {
     some(h) -> f = f.hint(h)
     none -> {}
   }
+  match a.doc("projection") {
+    some(p) -> f = f.fields(p)
+    none -> {}
+  }
+  match a.doc("min") {
+    some(d) -> f = f.least(d)
+    none -> {}
+  }
+  match a.doc("max") {
+    some(d) -> f = f.most(d)
+    none -> {}
+  }
+  if a.bool("showRecordId") ?? false {
+    f = f.show_record_id()
+  }
+  if a.bool("returnKey") ?? false {
+    f = f.only_keys()
+  }
   match a.doc("let") {
     some(l) -> f = f.variables(l)
     none -> {}
@@ -957,10 +976,7 @@ private fn wrong_failure(e: Error, want: Doc) -> String {
       "isClientError" -> if (v.bool() ?? false) != (code == "") {
         return "it should {v.text() == "true" ? "" : "not "}be a failure without the server"
       }
-      // (Our own words for the same two things.)
-      "errorContains" -> if (v.string() ?? "").starts_with("Cannot request unacknowledged") {
-        return e.message.contains("writes that wait for no answer") ? "" : "other words"
-      } else if not e.message.lower().contains((v.string() ?? "").lower()) {
+      "errorContains" -> if not e.message.lower().contains(in_our_words((v.string() ?? "").lower())) {
         return "the words should have \"{v.string() ?? ""}\""
       }
       "errorCode" -> if code != v.shown() {
@@ -1018,5 +1034,21 @@ private fn server_event(what: String) -> String {
     "heartbeat started" -> "serverHeartbeatStartedEvent"
     "heartbeat succeeded" -> "serverHeartbeatSucceededEvent"
     _ -> "serverHeartbeatFailedEvent"
+  }
+}
+
+// What other drivers say, as this package says it.
+private fn in_our_words(theirs: String) -> String {
+  match theirs {
+    "cannot request unacknowledged write concern and ordered writes" -> "writes that wait for no answer can't be in order"
+    "cannot request unacknowledged write concern and verbose results" -> "writes that wait for no answer can't say"
+    "cannot call aborttransaction twice" -> "the transaction was given up already"
+    "no transaction started" -> "there's no transaction to"
+    "cannot call aborttransaction after calling committransaction" -> "the transaction was committed: it can't be given up"
+    "cannot call committransaction after calling aborttransaction" -> "the transaction was given up: it can't be committed"
+    "transaction already in progress" -> "the session is in a transaction already"
+    "read preference in a transaction must be primary" -> "a transaction reads from the primary"
+    "transactions do not support unacknowledged write concern" -> "a transaction can't use a write concern of \"0\""
+    _ -> theirs
   }
 }

@@ -196,6 +196,7 @@ type Cluster {
     var watched: Map[String, Watched] = {}
     var waiting: List[Channel[Bool]] = []
     self.tell(watching.TopologyOpened, "", "", "", none)
+    self.compare(unknown(t), t)
     watched = self.staffed(watched, t)
 
     while true {
@@ -299,7 +300,8 @@ type Cluster {
           for reply in waiting {
             reply.send(true)
           }
-          self.tell(watching.TopologyClosed, "", t.kind.text(), "", none)
+          self.compare(t, unknown(t))
+    self.tell(watching.TopologyClosed, "", t.kind.text(), "", none)
           return
         }
       }
@@ -374,9 +376,11 @@ type Cluster {
   }
 
   private fn compare(self, before: Topology, now: Topology) {
+    var news = false
     for s in now.servers {
       match before.server(s.address) {
         some(old) -> if not old.same(s) {
+          news = true
           self.tell(watching.ServerChanged, s.address, old.kind.text(), s.kind.text(), reason(s.why))
           if old.kind != s.kind {
             let why = s.why == "" ? "" : ": {s.why.replace("mongodb: ", "")}"
@@ -384,19 +388,23 @@ type Cluster {
             self.base.settings.hooks.said(level, "{s.address} was {old.kind} and is {s.kind}{why}")
           }
         }
-        none -> self.tell(watching.ServerOpened, s.address, "", s.kind.text(), none)
+        none -> {
+          news = true
+          self.tell(watching.ServerOpened, s.address, "", s.kind.text(), none)
+        }
       }
     }
     for s in before.servers {
       match now.find(s.address) {
         some(_) -> {}
         none -> {
+          news = true
           self.tell(watching.ServerClosed, s.address, s.kind.text(), "", none)
           self.base.settings.hooks.said(watching.LogInfo, "{s.address} isn't one of the servers any more")
         }
       }
     }
-    if before.kind != now.kind {
+    if news or before.kind != now.kind {
       self.tell(watching.TopologyChanged, "", before.kind.text(), now.kind.text(), none)
     }
   }
@@ -483,4 +491,12 @@ fn cluster(given: Settings) -> Cluster! {
     spawn c.relist(s)
   }
   c
+}
+
+// Before anything was known, and after the end.
+private fn unknown(t: Topology) -> Topology {
+  var none_yet = t
+  none_yet.kind = topologies.NotKnown
+  none_yet.servers = []
+  none_yet
 }

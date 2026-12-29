@@ -119,7 +119,7 @@ type Monitor {
       some(e) -> return e
       none -> {}
     }
-    described(self.address, r)
+    described(self.address, r.doc()?)
   }
 
   // ================================================================ without end

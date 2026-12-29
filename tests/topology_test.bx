@@ -433,7 +433,7 @@ fn test_a_primary_changes() -> ! {
     }
   }
   let text = lines.join("\n")
-  for part in ["server changed {all[0].host()} Unknown RSPrimary", "server changed {all[2].host()} RSSecondary RSPrimary", "topology changed  ReplicaSetNoPrimary ReplicaSetWithPrimary", "server opened {all[0].host()}"] {
+  for part in ["server changed {all[0].host()} Unknown RSPrimary", "server changed {all[2].host()} RSSecondary RSPrimary", "topology changed  ReplicaSetNoPrimary ReplicaSetWithPrimary", "server opened {all[0].host()}", "topology changed  Unknown ReplicaSetNoPrimary", "server closed {all[0].host()}", "topology closed"] {
     if not text.contains(part) {
       assert_eq(part, text)
     }

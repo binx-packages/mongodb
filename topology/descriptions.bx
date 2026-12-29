@@ -5,7 +5,6 @@
 
 import time
 import bson.values.{Doc}
-import connection.replies.{Reply}
 
 enum ServerKind {
   Unknown = "Unknown"
@@ -135,8 +134,7 @@ type Server {
 }
 
 // The answer to `hello` as a description.
-fn described(address: String, r: Reply) -> Server! {
-  let d = r.doc()
+fn described(address: String, d: Doc) -> Server {
   var s = Server(address)
   s.updated_ms = time.now_ms()
   s.max_wire = d.int("maxWireVersion") ?? 0

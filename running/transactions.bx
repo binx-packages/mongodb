@@ -19,8 +19,9 @@ extend Session {
     self.start_with(self.settings.transactions)?
   }
 
-  fn start_with(self, o: TransactionOptions) -> ! {
+  fn start_with(self, given: TransactionOptions) -> ! {
     let _ = self.state()?
+    let o = self.completed(given)
     if self.settings.snapshot {
       return Invalid("mongodb: a snapshot session has no transactions")
     }
@@ -29,9 +30,6 @@ extend Session {
     }
     if not o.write.answered() {
       return Invalid("mongodb: a transaction can't use a write concern of \"0\"")
-    }
-    if o.read.mode != options.Primary {
-      return Invalid("mongodb: a transaction reads from the primary")
     }
     self.unpin()
     self.change(
@@ -45,6 +43,26 @@ extend Session {
         now
       },
     )
+  }
+
+  // What wasn't said comes from the session's options, then from the settings.
+  private fn completed(self, given: TransactionOptions) -> TransactionOptions {
+    var o = given
+    let own = self.settings.transactions
+    let all = self.engine.cluster.base.settings
+    if o.level == options.ServerDefault {
+      o.level = own.level == options.ServerDefault ? all.read_level : own.level
+    }
+    if o.write == options.WriteConcern() {
+      o.write = own.write == options.WriteConcern() ? all.write : own.write
+    }
+    if o.read == options.ReadPreference() {
+      o.read = own.read
+    }
+    if o.max_commit_ms == 0 {
+      o.max_commit_ms = own.max_commit_ms
+    }
+    o
   }
 
   // Keeps everything the transaction did. After a failure with the label
@@ -129,16 +147,6 @@ extend Session {
       return
     }
     self.unpin()
-  }
-
-  private fn be(self, stage: sessions.Stage) {
-    self.change(
-      fn(old) {
-        var now = old
-        now.stage = stage
-        now
-      },
-    )
   }
 
   /*

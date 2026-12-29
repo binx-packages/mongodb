@@ -117,8 +117,10 @@ private fn new_session() -> ServerSession {
 /*
   What a transaction reads and how it's written.
 
-    - `level`: "snapshot" sees everything as it was at one moment
-    - `write`: when the commit counts as done
+    - `level`: "snapshot" sees everything as it was at one moment. Without it,
+      the level of the connection's settings
+    - `write`: when the commit counts as done. Without it, the write concern of
+      the connection's settings
     - `read`: a transaction reads from the primary
     - `max_commit_ms`: how long the commit may take on the server; 0 for the
       server's limit
@@ -133,8 +135,8 @@ type TransactionOptions {
 /*
   A session's settings.
 
-    - `causal`: a read sees the writes that this session did before, on any
-      member
+    - `causal`: an operation sees what this session read and wrote before, on
+      any member. (Not writes that wait for no answer.)
     - `snapshot`: all reads see the data of one moment (MongoDB 5.0; no writes)
     - `transactions`: what its transactions use when they don't say
 */
@@ -250,10 +252,14 @@ type Session {
 
   fn leave(self) {
     self.unpin()
+    self.be(NoTransaction)
+  }
+
+  fn be(self, stage: Stage) {
     self.change(
       fn(s) {
         var now = s
-        now.stage = NoTransaction
+        now.stage = stage
         now
       },
     )

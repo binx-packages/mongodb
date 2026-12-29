@@ -9,7 +9,7 @@ import connection.links.{Link, after, connect, sooner}
 import connection.messages.{opened, receive, squeezed, written}
 import connection.options.{Host, Settings}
 import connection.wires.{agreed, cloud, greeting, stranger}
-import connection.replies.{Reply}
+import connection.replies.{Reply, with_field}
 import env
 import gzip
 import mongodb
@@ -389,6 +389,18 @@ fn test_functions_as_a_service() -> ! {
   env.set("AWS_EXECUTION_ENV", "AWS_Lambda_provided")
   assert_eq(cloud(), "aws.lambda")
   env.set("AWS_EXECUTION_ENV", "")
+}
+
+fn test_a_failure_keeps_its_kind() {
+  let all: List[Error] = [
+    NotFound("a"), Invalid("a"), Unauthorized("a"), Forbidden("a"), Conflict("a"), Unavailable("a"), Failed("a"),
+  ]
+  for e in all {
+    let more = with_field(e, "code", "5")
+    assert(more.kind == e.kind)
+    assert_eq(more.fields["code"], "5")
+    assert_eq(with_field(more, "code", "").fields["code"], none)
+  }
 }
 
 // Servers that this package can't talk to.

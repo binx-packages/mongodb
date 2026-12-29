@@ -136,7 +136,7 @@ fn test_discovery() -> ! {
             t = t.after(Server(at))
           } else {
             let r = opened(answer(said, 1, 0, 0), at, Limits())?
-            let news = described(at, r)
+            let news = described(at, r.doc()?)
             let old = t.server(at) ?? Server(at)
             if not old.newer_than(news.life, news.changes) {
               t = t.after(news)

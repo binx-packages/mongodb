@@ -27,7 +27,7 @@ import connection.watching.{CommandDone, CommandStarted, is_secret}
 import connection.wires.{Wire}
 import documents.fields
 import login.logging_in.{again}
-import running.jobs.{Answer, Job, Terms, back, is_over, out_of_time, pause}
+import running.jobs.{Answer, Job, Terms, back, ends, is_over, out_of_time, pause}
 import running.sessions.{Engine, Pin, ServerSession, State}
 import topology.descriptions
 import topology.pools.{Pool}
@@ -40,6 +40,9 @@ private type Trying {
   failed: List[String] = []
   attempt: Int = 0
   operation: Int
+
+  // This try had the first command of a transaction.
+  started: Bool = false
 }
 
 extend Engine {
@@ -94,7 +97,7 @@ extend Engine {
           answered = true
         } else if session.settings.snapshot and not job.reads {
           return Invalid("mongodb: a snapshot session only reads")
-        } else if state.stage != sessions.NoTransaction and job.name != "commitTransaction" and job.name != "abortTransaction" {
+        } else if state.stage != sessions.NoTransaction and not ends(job.name) {
           // The last transaction is over, and any server will do again.
           session.leave()
         }
@@ -150,11 +153,15 @@ extend Engine {
         t.failed.push(e.fields["address"] ?? "")
       }
       match job.session {
-        some(session) -> if job.name == "commitTransaction" or job.name == "abortTransaction" {
+        some(session) -> if ends(job.name) {
           if self.cluster.topology().kind == topologies.Sharded {
             session.unpin()
           }
-          job = more_careful(job)
+          // (A server with too much work did nothing at all.)
+          job = overload ? job : more_careful(job)
+        } else if overload and t.started {
+          // The transaction never began there: this command begins it again.
+          session.be(sessions.Starting)
         }
         none -> {}
       }
@@ -187,7 +194,7 @@ extend Engine {
     match job.session {
       some(session) -> {
         state = session.state()?
-        if session.in_transaction() or job.name == "commitTransaction" or job.name == "abortTransaction" {
+        if session.in_transaction() or ends(job.name) {
           pin = session.pinned()
         }
       }
@@ -221,7 +228,7 @@ extend Engine {
       some(session) -> {
         let now = session.state()?
         terms = Terms(now.server.id, 0, now, causal: session.settings.causal, snapshot: session.settings.snapshot)
-        let ending = job.name == "commitTransaction" or job.name == "abortTransaction"
+        let ending = ends(job.name)
         if session.in_transaction() or ending {
           terms.inside = true
           terms.starts = now.stage == sessions.Starting and not ending
@@ -263,6 +270,7 @@ extend Engine {
     }
 
     let end = back(self, job, server, topology.kind, terms, max_ms)
+    t.started = terms.starts
     if terms.starts {
       match job.session {
         some(session) -> session.change(
@@ -299,7 +307,7 @@ extend Engine {
         )
         none -> {}
       }
-      return Done(failed: in_transaction_too(job, t.number > 0 ? with_label(told, "RetryableWriteError") : told), trying: t, answer: nothing(pool))
+      return Done(failed: in_transaction_too(job, t.number > 0 or ends(job.name) ? with_label(told, "RetryableWriteError") : told), trying: t, answer: nothing(pool))
     }
 
     self.learn(job, reply)
@@ -394,7 +402,7 @@ extend Engine {
     let until = sooner(job.deadline, links.after(s.socket_ms))
     let begun = time.now_ns()
     let request = wire.next_request()
-    let secret = is_secret(job.name)
+    let secret = job.secret or is_secret(job.name)
     let told = s.hooks.commands()
     if told {
       self.started(job, wire, end, request, operation, secret)
@@ -445,7 +453,7 @@ extend Engine {
   private fn ended(self, job: Job, wire: Wire, request: Int, operation: Int, begun: Int, r: Reply?, e: Error?) {
     match self.cluster.base.settings.hooks.command_done {
       some(f) -> {
-        let secret = is_secret(job.name)
+        let secret = job.secret or is_secret(job.name)
         var reply = Doc()
         var failed = e
         match e {
@@ -457,7 +465,8 @@ extend Engine {
             some(answer) -> if not secret {
               reply = answer.doc() catch _ { Doc() }
             }
-            none -> {}
+            // (Nobody waited for an answer.)
+            none -> reply = Doc().with("ok", 1)
           }
         }
         f(
@@ -544,8 +553,7 @@ extend Engine {
           // A write that some members don't have yet was done: whoever asked
           // for it is told with the result. A server that can't go on is
           // another thing: the write is tried again.
-          let ending = job.name == "commitTransaction" or job.name == "abortTransaction"
-          if ending or (replies.is_transient(code) and numbered) {
+          if ends(job.name) or (replies.is_transient(code) and numbered) {
             e = wce
             bad = true
             for label in labels_of(d) {
@@ -568,7 +576,7 @@ extend Engine {
     }
     let code = (e.fields["code"] ?? "").to_int() ?? 0
     // (From MongoDB 4.4 on the server says by itself what's worth another try.)
-    if numbered and server.max_wire < 9 and code != 134 and (replies.is_transient(code) or (e.fields["state"] ?? "") != "") {
+    if (numbered or ends(job.name)) and server.max_wire < 9 and code != 134 and (replies.is_transient(code) or (e.fields["state"] ?? "") != "") {
       e = with_label(e, "RetryableWriteError")
     }
     e
@@ -679,16 +687,13 @@ private fn shown(job: Job, end: List[Byte]) -> Doc {
 
 private fn inside(given: Job, state: State) -> Job! {
   var job = given
-  let theirs = state.options.read
-  if job.reads and job.read.mode != options.Primary and job.read != theirs {
+  // What the collection prefers doesn't count: a transaction has one server.
+  job.read = state.options.read
+  if job.reads and job.read.mode != options.Primary {
     return Invalid("mongodb: a transaction reads from the primary")
   }
-  if theirs.mode != options.Primary {
-    return Invalid("mongodb: a transaction reads from the primary")
-  }
-  job.read = theirs
   // Only a whole transaction is tried again, and its end.
-  if job.name != "commitTransaction" and job.name != "abortTransaction" {
+  if not ends(job.name) {
     job.retry = false
   }
   job
@@ -719,6 +724,9 @@ private fn in_transaction_too(job: Job, given: Error) -> Error {
       if job.name == "commitTransaction" {
         let code = (given.fields["code"] ?? "").to_int() ?? 0
         let unknown = network or has_label(given, "RetryableWriteError") or code == 50 or code == 64 or replies.is_transient(code)
+        if has_label(given, "TransientTransactionError") {
+          session.unpin()
+        }
         return unknown ? with_label(replies.without_label(given, "TransientTransactionError"), "UnknownTransactionCommitResult") : given
       }
       if not session.in_transaction() {
@@ -751,12 +759,13 @@ private fn may_retry(job: Job, e: Error, s: Settings, numbered: Bool) -> Bool {
   if job.reads {
     return s.retry_reads and passing
   }
-  if not s.retry_writes {
-    return job.name == "commitTransaction" or job.name == "abortTransaction" ? passing : false
+  // The end of a transaction is always worth a second try.
+  if not s.retry_writes and not ends(job.name) {
+    return false
   }
   // A connection that couldn't be had: nothing was sent.
   if (e.fields["cleared"] ?? "") == "yes" or (e.fields["opening"] ?? "") == "yes" {
     return passing
   }
-  has_label(e, "RetryableWriteError") and (numbered or job.name == "commitTransaction" or job.name == "abortTransaction") or (job.name == "commitTransaction" or job.name == "abortTransaction") and passing
+  has_label(e, "RetryableWriteError") and (numbered or ends(job.name))
 }

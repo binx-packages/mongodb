@@ -1,0 +1,141 @@
+/*
+  bench/speed.bx: the driver at work with a server, and BSON alone. Each case has
+  a few short turns; a line is "case|program|nanoseconds for one|an answer", which
+  run.sh puts together with those of the Go and the Rust program.
+*/
+
+import env
+import mongodb
+import orders.{Order, order, orders}
+import time
+
+let SINGLE = 500
+let BULK = 10_000
+let FINDS = 1_000
+let WORKERS = 64
+let EACH = 200
+let ALL = 100_000
+
+fn show(name: String, since: Int, n: Int, answer: Int) {
+  print("{name}|mongodb|{(time.now_ns() - since) / n}|{answer}")
+}
+
+fn bson_alone() -> ! {
+  let list = orders(BULK)
+  for _ in 0..10 {
+    var t = time.now_ns()
+    var data: List[Bytes] = []
+    for o in list {
+      data.push(o.bson()?)
+    }
+    show("BSON: a type written", t, BULK, data.len())
+
+    t = time.now_ns()
+    var total = 0
+    for d in data {
+      let o = Order.from_bson(d)?
+      total += o.number
+    }
+    show("BSON: a type read", t, BULK, total)
+
+    t = time.now_ns()
+    var docs: List[mongodb.Doc] = []
+    for d in data {
+      docs.push(mongodb.decode(d)?)
+    }
+    show("BSON: a free document read", t, BULK, docs.len())
+
+    t = time.now_ns()
+    var n = 0
+    for d in docs {
+      let b = d.to_bytes()?
+      n += b.len() > 0 ? 1 : 0
+    }
+    show("BSON: a free document written", t, BULK, n)
+  }
+}
+
+fn worker(there: mongodb.Collection[Order], ids: List[mongodb.Value], from: Int, done: Channel[Int!]) {
+  done.send(finds(there, ids, from))
+}
+
+fn finds(there: mongodb.Collection[Order], ids: List[mongodb.Value], from: Int) -> Int! {
+  var total = 0
+  for i in 0..EACH {
+    let o = there.get(ids[(from + i * 37) % ids.len()])?
+    total += o.lines.len()
+  }
+  total
+}
+
+fn with_a_server(uri: String) -> ! {
+  let client = mongodb.connect(uri)
+  let db = client.database("bench_binx")
+  db.drop()?
+  let there = Order.on(db)
+
+  for _ in 0..4 {
+    let t = time.now_ns()
+    for i in 0..SINGLE {
+      let _ = there.insert(order(i))?
+    }
+    show("insert one", t, SINGLE, SINGLE)
+  }
+  there.drop()?
+
+  var ids: List[mongodb.Value] = []
+  let list = orders(BULK)
+  for _ in 0..4 {
+    there.drop()?
+    let t = time.now_ns()
+    ids = there.insert_all(list)?
+    show("insert 10,000 at once", t, BULK, ids.len())
+  }
+
+  for _ in 0..4 {
+    let t = time.now_ns()
+    var total = 0
+    for i in 0..FINDS {
+      let o = there.get(ids[i * 7 % ids.len()])?
+      total += o.lines.len()
+    }
+    show("find by id, 1 process", t, FINDS, total)
+  }
+
+  for _ in 0..4 {
+    let done: Channel[Int!] = channel()
+    let t = time.now_ns()
+    for w in 0..WORKERS {
+      spawn worker(there, ids, w * 101, done)
+    }
+    var total = 0
+    for _ in 0..WORKERS {
+      match done.receive() {
+        some(r) -> match r {
+          ok(n) -> total += n
+          err(e) -> return e
+        }
+        none -> {}
+      }
+    }
+    show("find by id, 64 processes", t, WORKERS * EACH, total)
+  }
+
+  for _ in 1..ALL / BULK {
+    let _ = there.insert_all(list)?
+  }
+  for _ in 0..3 {
+    let t = time.now_ns()
+    let all = there.find(mongodb.all()).all()?
+    show("read 100,000 into a type", t, ALL, all.len())
+  }
+  db.drop()?
+  client.close()
+}
+
+fn main() -> ! {
+  match env.get("MONGO_URI") {
+    some(uri) -> with_a_server(uri)
+    none -> bson_alone()
+  }
+}
