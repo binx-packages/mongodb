@@ -3,7 +3,9 @@
   and says so in MONGODB_SERVERS; without them these tests pass over.
 */
 
-import mongodb.{Document, Id, One}
+import bson.extended
+import mongodb.{Doc, Document, Id, One}
+import time
 import env
 
 let ONE = "mongodb://root:r@127.0.0.1:27100/shop?authSource=admin"
@@ -70,4 +72,187 @@ fn test_writing_and_finding() -> ! {
   assert_eq(cafes.update_all(mongodb.all(), mongodb.change().add("seats", 1))?.modified, 3)
   assert_eq(cafes.delete(mongodb.equals("_id", id)), 1)
   assert_eq(cafes.delete_all(mongodb.all()), 2)
+}
+
+private fn numbers(name: String, n: Int) -> mongodb.Collection[Doc]! {
+  let c = mongodb.connect(ONE)?.default_database()?.collection(name)
+  c.drop()?
+  var all: List[Doc] = []
+  for i in 0..n {
+    all.push(Doc().with("_id", i).with("n", i % 10).with("name", "café {i}"))
+  }
+  let _ = c.insert_all(all)?
+  c
+}
+
+fn test_questions() -> ! {
+  if not there() {
+    return
+  }
+  let c = numbers("questions", 1000)
+  let all = c.find(mongodb.all()).sort("_id").batch_size(100).all()
+  assert_eq(all.len(), 1000)
+  assert_eq(all[999].string("name") ?? "", "café 999")
+  assert_eq(c.find(mongodb.all()).sort("n").sort_down("_id").limit(3).skip(1).all()?.len(), 3)
+  assert_eq(c.find(mongodb.all()).limit(250).batch_size(100).all()?.len(), 250)
+  assert_eq(c.find(mongodb.all()).limit(100).batch_size(100).all()?.len(), 100)
+  assert_eq(c.find(mongodb.equals("n", 3)).count(), 100)
+  assert_eq(c.find(mongodb.equals("n", 3)).skip(90).limit(20).count(), 10)
+  assert_eq(c.distinct("n", mongodb.all().less_than("n", 4))?.len(), 4)
+  assert_eq(c.find(mongodb.equals("_id", 5)).only(["name"]).one()?.names, ["_id", "name"])
+  assert_eq(c.find(mongodb.equals("_id", 5)).without(["name"]).one()?.names, ["_id", "n"])
+
+  // One by one, and stopping early.
+  var cursor = c.find(mongodb.all()).batch_size(2).cursor()
+  let first = cursor.next()
+  assert_eq((first ?? Doc()).has("_id"), true)
+  assert_eq(cursor.is_open(), true)
+  cursor.close()
+  assert_eq(cursor.is_open(), false)
+  let after = cursor.next()
+  assert_eq((after ?? Doc()).len(), 0)
+
+  let plan = c.find(mongodb.equals("_id", 5)).explain("executionStats")
+  assert_eq((plan.at("executionStats.nReturned") ?? mongodb.Null).int() ?? 0, 1)
+}
+
+fn test_every_filter() -> ! {
+  if not there() {
+    return
+  }
+  let c = mongodb.connect(ONE)?.default_database()?.collection("filters")
+  c.drop()
+  let place = Doc().with("type", "Point").with("coordinates", [-73.5673, 45.5017])
+  let _ = c.insert_all(
+    [
+      Doc().with("_id", 1).with("city", "Montreal").with("seats", 40).with("tags", ["patio", "wifi"]).with("place", place).with("bits", 5).with("text", "bon café du matin"),
+      Doc().with("_id", 2).with("city", "Laval").with("seats", 25).with("tags", ["wifi"]).with("bits", 2).with("text", "a quiet place").with("gone", mongodb.Null),
+      Doc().with("_id", 3).with("city", Doc().with("$ne", 1)).with("seats", 12.5).with("lines", [Doc().with("a", 1).with("b", 2), Doc().with("a", 3).with("b", 4)]),
+    ],
+  )
+  let _ = c.create_index(mongodb.index_of("place", "2dsphere"))
+  let _ = c.create_index(mongodb.index_of("text", "text"))
+
+  let a = mongodb.all()
+  let cases: Map[String, mongodb.Filter] = {
+    "1 ": a.equals("city", "Montreal"),
+    "3": a.equals("city", Doc().with("$ne", 1)),
+    "2,3": a.differs("city", "Montreal"),
+    "1  ": a.more_than("seats", 25),
+    "1,2": a.at_least("seats", 25),
+    "3 ": a.less_than("seats", 25),
+    "2,3 ": a.at_most("seats", 25),
+    "1,2 ": a.one_of("city", ["Laval", "Montreal"]),
+    "3  ": a.none_of("city", ["Laval", "Montreal"]),
+    "2": a.exists("gone"),
+    "1,3": a.missing("gone"),
+    "3   ": a.of_type("city", "object"),
+    "1   ": a.starts_with("city", "Mont"),
+    "": a.starts_with("city", "M.nt"),
+    "2 ": a.has_text("city", "ava"),
+    "1,2  ": a.has_text_ignoring_case("city", "AL"),
+    "1    ": a.matches("city", "^m", "i"),
+    "1     ": a.text("matin"),
+    "1      ": a.text_with("CAFE", "none", false, false),
+    "1       ": a.has_all("tags", ["wifi", "patio"]),
+    "2  ": a.count_is("tags", 1),
+    "3    ": a.has_item("lines", mongodb.equals("a", 1).equals("b", 2)),
+    " ": a.has_item("lines", mongodb.equals("a", 1).equals("b", 4)),
+    "1        ": a.remainder("seats", 40, 0),
+    "1         ": a.bits_set("bits", 5),
+    "2   ": a.bits_clear("bits", 5),
+    "1          ": a.any_bit_set("bits", 1),
+    "1,2   ": a.any_bit_clear("bits", 7),
+    "1           ": a.near("place", -73.56, 45.50, 5000.0),
+    "1            ": a.around("place", -73.56, 45.50, 5000.0),
+    "  ": a.around("place", -71.2, 46.8, 5000.0),
+    "1,2    ": a.either([mongodb.equals("city", "Laval"), mongodb.equals("seats", 40)]),
+    "3     ": a.neither([mongodb.equals("city", "Laval"), mongodb.equals("seats", 40)]),
+    "2    ": a.at_least("seats", 10).at_least("seats", 20).less_than("seats", 30),
+    "1             ": a.also(mongodb.equals("city", "Montreal")).also(mongodb.equals("seats", 40)),
+    "1,2     ": a.with_operator("city", "$gt", ""),
+    "1              ": a.expression(Doc().with("$gt", ["$seats", "$bits"])).equals("_id", 1),
+    "3      ": mongodb.filter('{"seats": {"$lt": 20}}')?.missing("tags"),
+  }
+  for want in cases.keys() {
+    var found: List[String] = []
+    for d in c.find(cases[want] ?? a).sort("_id").all() catch e { return Failed("{want}: {e.message}") } {
+      found.push("{d.int("_id") ?? 0}")
+    }
+    found.sort()
+    assert_eq(found.join(","), want.trim())
+  }
+
+  // What a visitor sends stays a value.
+  assert_eq(c.count(mongodb.equals("city", mongodb.decode(Doc().with("$ne", "x").to_bytes()))), 0)
+  for bad in [mongodb.equals("$where", "sleep(1000)"), a.one_of("city", "Laval"), a.one_of("city", [mongodb.Regex(".*", "")]), a.either([])] {
+    let _ = c.count(bad) catch Invalid(e) {
+      assert(e.message.starts_with("mongodb: "))
+      0
+    }
+  }
+}
+
+fn test_every_change() -> ! {
+  if not there() {
+    return
+  }
+  let c = mongodb.connect(ONE)?.default_database()?.collection("changes")
+  c.drop()
+  let start = Doc().with("_id", 1).with("n", 10).with("s", "a").with("old", true).with("list", [1, 2, 3]).with("lines", [Doc().with("a", 1), Doc().with("a", 5)])
+  let one = mongodb.equals("_id", 1)
+  let u = mongodb.change()
+  let cases: Map[String, mongodb.Change] = {
+    '{"n":11,"s":"b","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': u.add("n", 1).set("s", "b"),
+    '{"n":10,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"$x":1,"old":true}': u.set("$x", 1),
+    '{"n":30,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"new":true}': u.multiply("n", 3).rename("old", "new"),
+    '{"n":5,"s":"$n","list":[1,2,3],"lines":[{"a":1},{"a":5}]}': u.at_most("n", 5).unset("old").set_all(Doc().with("s", "$n")),
+    '{"n":15,"s":"a","list":[1,2,3,4],"lines":[{"a":1},{"a":5}],"old":true}': u.at_least("n", 15).push("list", 4),
+    '{"n":10,"s":"a","list":[9,8,3],"lines":[{"a":1},{"a":5}],"old":true}': u.push_with("list", [8, 9], mongodb.PushOptions(sort_by: ".", down: true, keep: 3)),
+    '{"n":10,"s":"a","list":[0,1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': u.push_with("list", [0], mongodb.PushOptions(at: 0)),
+    '{"n":10,"s":"a","list":[1,2,3,7],"lines":[{"a":1},{"a":5}],"old":true}': u.push_all_new("list", [1, 7]),
+    '{"n":10,"s":"a","list":[1,2,3],"lines":[{"a":5}],"old":true}': u.push_new("list", 2).pull_where("lines", mongodb.equals("a", 1)),
+    '{"n":10,"s":"a","list":[2,3],"lines":[{"a":1}],"old":true}': u.drop_first("list").drop_last("lines"),
+    '{"n":10,"s":"a","list":[1],"lines":[{"a":1}],"old":true}': u.pull_all("list", [2, 3]).pull("lines", Doc().with("a", 5)),
+    '{"n":10,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":6}],"old":true}': u.add("lines.$[big].a", 1).only_items("big", mongodb.all().more_than("big.a", 2)),
+    '{"n":2,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': u.bits_and("n", 6),
+    '{"n":11,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': u.bits_or("n", 1),
+    '{"n":8,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': u.bits_xor("n", 2),
+    '{"n":20,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': mongodb.computed(mongodb.pipeline().put("n", mongodb.field("n").times(mongodb.literal(2)))),
+    '{"n":12,"s":"a","list":[1,2,3],"lines":[{"a":1},{"a":5}],"old":true}': mongodb.change_from('{"$inc": {"n": 2}}'),
+  }
+  for want in cases.keys() {
+    let _ = c.delete_all(mongodb.all())
+    let _ = c.insert(start)
+    let _ = c.update(one, cases[want] ?? u) catch Invalid(e) {
+      assert_eq(e.message, 'mongodb: a field to change needs a name that doesn\'t begin with $: "$x"')
+      mongodb.Updated()
+    }
+    let d = c.get(1)?.without("_id")
+    if not want.contains("$x") {
+      let wanted = extended.read_doc(want)?
+      for name in wanted.names {
+        assert_eq("{name} {(d.get(name) ?? mongodb.Null).text()}", "{name} {(wanted.get(name) ?? mongodb.Null).text()}")
+      }
+      assert_eq(d.len(), wanted.len())
+    }
+  }
+  let _ = c.update(one, u.set_now("at"))
+  let at = c.get(1)?.time("at") ?? time.from_unix(0)
+  assert(time.now().unix() - at.unix() < 60)
+  let made = c.update_with(mongodb.equals("_id", 7), u.set_when_new("fresh", true).set("n", 1), mongodb.UpdateOptions(upsert: true))
+  assert_eq((made.upserted ?? mongodb.Null).int() ?? 0, 7)
+
+  // In one step with reading.
+  let before = c.find_and_update(one, mongodb.set("n", 99))
+  assert(((before ?? Doc()).int("n") ?? 0) != 99)
+  let new = c.find_and_update_with(one, u.add("n", 1), mongodb.FindAndOptions(new: true, fields: Doc().with("n", 1)))
+  assert_eq((new ?? Doc()).int("n") ?? 0, 100)
+  let was = c.find_and_replace(one, Doc().with("whole", true))
+  assert_eq((was ?? Doc()).int("n") ?? 0, 100)
+  assert_eq(c.replace(one, Doc().with("whole", false))?.modified, 1)
+  let gone = c.find_and_delete(one)
+  assert_eq((gone ?? Doc()).bool("whole") ?? true, false)
+  let none_left = c.find_and_delete(one)
+  assert_eq((none_left ?? Doc()).len(), 0)
 }

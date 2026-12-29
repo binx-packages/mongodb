@@ -315,7 +315,7 @@ fn computed(steps: Pipeline) -> Change! {
   Changes as MongoDB's own language writes them, in JSON that your program
   wrote:
 
-    mongodb.change_from('\{"$inc": \{"visits": 1}}')
+    mongodb.change_from('{"$inc": {"visits": 1}}')
 */
 @code(json)
 fn change_from(json: String) -> Change! {

@@ -247,6 +247,7 @@ type ClientBulk {
   // The collections, each once: the writes say its number.
   private names: List[String] = []
   private many: Bool = false
+  private upserts: Bool = false
   private wrong: String = ""
 
   var fn insert[T](self, into: Collection[T], item: T) {
@@ -297,6 +298,7 @@ type ClientBulk {
     self.ops = w
     self.ends.push(self.ops.bytes.len())
     self.many = self.many or many
+    self.upserts = self.upserts or o.upsert
   }
 
   var fn replace[T](self, of: Collection[T], filter: Filter, item: T) {
@@ -321,6 +323,7 @@ type ClientBulk {
     w = update_rest(w, [], false, o)
     w.close(at)
     self.ops = w
+    self.upserts = self.upserts or o.upsert
     self.ends.push(self.ops.bytes.len())
   }
 
@@ -443,7 +446,9 @@ type ClientBulk {
     var sum = given
     let silent = is_silent(self.place)
     var w = command("bulkWrite", "")
-    w.bool("errorsOnly", true)
+    // (Without the ones that went well, unless one may have made a document:
+    // only the answer knows its id.)
+    w.bool("errorsOnly", silent or not self.upserts)
     w.bool("ordered", self.options.ordered)
     if self.options.skip_rules {
       w.bool("bypassDocumentValidation", true)

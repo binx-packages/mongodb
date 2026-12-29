@@ -356,11 +356,11 @@ fn pipeline() -> Pipeline {
 /*
   Steps in MongoDB's own language, in a JSON list that your program wrote:
 
-    mongodb.pipeline_from('[\{"$match": \{"seats": \{"$gte": 30}}}]')
+    mongodb.pipeline_from('[{"$match": {"seats": {"$gte": 30}}}]')
 */
 @code(json)
 fn pipeline_from(json: String) -> Pipeline! {
-  let d = extended.read_doc('\{"steps": ' + json + "}")?
+  let d = extended.read_doc('{"steps": ' + json + "}")?
   match d.list("steps") {
     some(steps) -> {
       var all: List[Doc] = []

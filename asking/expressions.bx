@@ -77,7 +77,7 @@ fn literal(value: Valued) -> Expression {
 /*
   An expression in MongoDB's own language, in JSON that your program wrote:
 
-    mongodb.expression('\{"$cond": ["$open", "yes", "no"]}')
+    mongodb.expression('{"$cond": ["$open", "yes", "no"]}')
 */
 @code(json)
 fn expression(json: String) -> Expression! {

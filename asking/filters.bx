@@ -425,7 +425,7 @@ fn either(filters: List[Filter]) -> Filter {
 /*
   A filter as MongoDB's own language writes it, in JSON that your program wrote:
 
-    mongodb.filter('\{"seats": \{"$gte": 30}}')
+    mongodb.filter('{"seats": {"$gte": 30}}')
 
   Only for text of your program: values of people go to the functions above, or
   after it: `mongodb.filter('...').equals("city", city)`.

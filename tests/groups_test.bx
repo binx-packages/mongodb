@@ -1,0 +1,343 @@
+/*
+  tests/groups_test.bx: groups of writes, indexes, files, databases, pipelines
+  and logins against real servers.
+*/
+
+import env
+import mongodb.{Doc}
+import time
+
+let ONE = "mongodb://root:r@127.0.0.1:27100/shop?authSource=admin"
+let SHARDS = "mongodb://127.0.0.1:27122,127.0.0.1:27123/shop"
+
+fn there() -> Bool {
+  (env.get("MONGODB_SERVERS") ?? "") == "yes"
+}
+
+private fn clean(name: String) -> mongodb.Collection[Doc]! {
+  let c = mongodb.connect(ONE)?.default_database()?.collection(name)
+  c.drop()?
+  c
+}
+
+private fn doc(id: Int, city: String) -> Doc {
+  Doc().with("_id", id).with("city", city)
+}
+
+fn test_groups_of_writes() -> ! {
+  if not there() {
+    return
+  }
+  let c = clean("groups")
+  var b = c.bulk()
+  for i in 0..10 {
+    b.insert(doc(i, "Montreal"))
+  }
+  b.update(mongodb.equals("_id", 1), mongodb.set("city", "Laval"))
+  b.update_all(mongodb.all().at_least("_id", 5), mongodb.set("city", "Quebec"))
+  b.replace(mongodb.equals("_id", 2), Doc().with("city", "Gatineau"))
+  b.update_with(mongodb.equals("_id", 50), mongodb.set("city", "Sherbrooke"), false, mongodb.UpdateOptions(upsert: true))
+  b.delete(mongodb.equals("_id", 3))
+  b.delete_all(mongodb.equals("city", "Quebec"))
+  assert_eq(b.len(), 16)
+  let done = b.run()
+  assert_eq("{done.inserted} {done.matched} {done.modified} {done.upserted} {done.deleted}", "10 7 7 1 6")
+  assert_eq(done.ids.len(), 10)
+  assert_eq((done.upserts[13] ?? mongodb.Null).int() ?? 0, 50)
+  assert_eq(c.count(mongodb.all()), 5)
+
+  // In order, the first failure ends it.
+  let e = refusal(c.insert_all([doc(100, "a"), doc(0, "b"), doc(101, "c")]))
+  assert_eq(e.fields["at"] ?? "", "1")
+  assert_eq(e.fields["inserted"] ?? "", "1")
+  assert_eq(e.fields["code"] ?? "", "11000")
+  assert_eq(e.fields["keys"] ?? "", "_id")
+  assert_eq(e.message, "mongodb: 1 of 3 writes failed: the first is number 1 (from 0): E11000 duplicate key error collection: shop.groups index: _id_ [11000]")
+
+  // In no order, all the good ones are done, and the others are told.
+  let report = c.insert_with([doc(200, "a"), doc(0, "b"), doc(201, "c"), doc(1, "d")], mongodb.BulkOptions(ordered: false, report: true))
+  assert_eq(report.inserted, 2)
+  assert_eq(report.errors.len(), 2)
+  assert_eq(report.errors[1].index, 3)
+  assert_eq(report.errors[1].key_index, "_id_")
+
+  // One duplicate is a Conflict.
+  let _ = c.insert(doc(0, "again")) catch Conflict(e) {
+    assert(not e.message.contains("again"))
+    mongodb.Null
+  }
+
+  // Writes nobody waits for.
+  let quiet = c.writes_with(mongodb.WriteConcern("0")).update(mongodb.equals("_id", 0), mongodb.set("city", "x"))
+  assert_eq(quiet.answered, false)
+}
+
+private fn refusal[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+fn test_groups_over_collections() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(ONE)
+  if (client.database("admin")?.run(Doc().with("buildInfo", 1))?.string("version") ?? "") < "8" {
+    return
+  }
+  let a = clean("group_a")
+  let z = clean("group_z")
+  var b = client.bulk_with(mongodb.BulkOptions(ordered: false, report: true))
+  for i in 0..5 {
+    b.insert(a, doc(i, "Montreal"))
+    b.insert(z, doc(i, "Laval"))
+  }
+  b.insert(a, doc(0, "again"))
+  b.update(a, mongodb.equals("_id", 1), mongodb.set("city", "x"))
+  b.update_all(z, mongodb.all(), mongodb.set("city", "y"))
+  b.replace(a, mongodb.equals("_id", 2), Doc().with("whole", true))
+  b.update_with(z, mongodb.equals("_id", 9), mongodb.set("city", "z"), false, mongodb.UpdateOptions(upsert: true))
+  b.delete(a, mongodb.equals("_id", 3))
+  b.delete_all(z, mongodb.equals("_id", 4))
+  let done = b.run()
+  assert_eq("{done.inserted} {done.matched} {done.modified} {done.upserted} {done.deleted}", "10 7 7 1 2")
+  assert_eq(done.errors.len(), 1)
+  assert_eq(done.errors[0].index, 10)
+  assert_eq((done.upserts[14] ?? mongodb.Null).int() ?? 0, 9)
+  assert_eq(done.ids.len(), 11)
+}
+
+fn test_indexes() -> ! {
+  if not there() {
+    return
+  }
+  let c = clean("indexed")
+  let _ = c.insert(doc(1, "Montreal"))
+  assert_eq(c.create_index(mongodb.index("city").and("seats", "-1")), "city_1_seats_-1")
+  var i = mongodb.index("email")
+  i.unique = true
+  i.only = mongodb.all().exists("email")
+  assert_eq(c.create_index(i), "email_1")
+  i = mongodb.index("until")
+  i.expire_seconds = 3600
+  i.name = "gone"
+  let names = c.create_indexes([i, mongodb.index_of("place", "2dsphere"), mongodb.index_of("$**", "wildcard")])
+  assert_eq(names, ["gone", "place_2dsphere", "$**_1"])
+  let all = c.indexes()
+  assert_eq(all.len(), 6)
+  for one in all {
+    if one.name == "email_1" {
+      assert(one.unique)
+    }
+    if one.name == "gone" {
+      assert_eq(one.expire_seconds ?? 0, 3600)
+    }
+  }
+  c.drop_index("gone")
+  c.drop_indexes()
+  assert_eq(c.indexes()?.len(), 1)
+  assert_eq(clean("no_such")?.indexes()?.len(), 0)
+  c.drop_index("nothing") catch NotFound { }
+  let _ = c.create_index(mongodb.Index()) catch Invalid { "" }
+}
+
+fn test_files() -> ! {
+  if not there() {
+    return
+  }
+  let db = mongodb.connect(ONE)?.default_database()
+  let files = db.files_with(mongodb.BucketOptions("menus", 1000))
+  files.drop()
+  var big: List[Byte] = []
+  for i in 0..2500 {
+    big.push(i % 251)
+  }
+  let data = big.to_bytes()
+  let id = files.upload_with("menu.pdf", data, mongodb.FileOptions(metadata: Doc().with("city", "Laval")))
+  assert_eq(files.download(id)?.hex(), data.hex())
+  let about = files.file(id)
+  assert_eq(about.length, 2500)
+  assert_eq(about.metadata.string("city") ?? "", "Laval")
+  assert_eq(db.collection("menus.chunks").count(mongodb.all()), 3)
+
+  var part = files.open_part(id, 990, 2010)
+  assert_eq(part.all()?.hex(), data.slice(990, 2010).hex())
+  let empty = files.upload("menu.pdf", data.slice(0, 0))
+  assert_eq(files.download(empty)?.len(), 0)
+  assert_eq(files.download_named("menu.pdf", 0)?.len(), 2500)
+  assert_eq(files.download_named("menu.pdf", -1)?.len(), 0)
+  assert_eq(files.find(mongodb.equals("filename", "menu.pdf")).all()?.len(), 2)
+
+  var up = files.open_upload("parts", mongodb.FileOptions(id: "mine".to_bson()))
+  for _ in 0..7 {
+    up.write(data.slice(0, 333))
+  }
+  assert_eq(up.finish()?.string() ?? "", "mine")
+  assert_eq(files.download("mine")?.len(), 2331)
+  var left = files.open_upload("left", mongodb.FileOptions())
+  left.write(data)
+  left.abort()
+  assert_eq(db.collection("menus.chunks").count(mongodb.all()), 6)
+
+  files.rename("mine", "other")
+  files.rename_all("other", "third")
+  files.delete("mine")
+  files.delete_named("menu.pdf")
+  assert_eq(db.collection("menus.chunks").count(mongodb.all()), 0)
+  let _ = files.download("mine") catch NotFound(e) {
+    assert_eq(e.message, "mongodb: menus has no file \"mine\"")
+    data
+  }
+  files.delete("mine") catch NotFound { }
+}
+
+fn test_databases() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(ONE)
+  client.ping()
+  let db = client.database("shop_two")
+  db.drop()
+  let _ = db.create_collection("logs", mongodb.CollectionOptions(capped_bytes: 100_000, capped_documents: 10))
+  let _ = db.create_collection("rules", mongodb.CollectionOptions(rules: Doc().with("seats", Doc().with("$gte", 1))))
+  let _ = db.create_collection("heat", mongodb.CollectionOptions(time_series: mongodb.TimeSeries("at", "room"), expire_seconds: 3600))
+  let _ = db.create_collection("small", mongodb.CollectionOptions(view_on: "rules", steps: mongodb.pipeline().matching(mongodb.all().less_than("seats", 10))))
+  let _ = db.create_collection("sorted", mongodb.CollectionOptions(clustered: true, clustered_name: "by_id"))
+  let kinds = db.collections_with(mongodb.equals("type", "view"))
+  assert_eq(kinds[0].name, "small")
+  assert(db.collection_names()?.contains("logs"))
+  let _ = db.create_collection("logs", mongodb.CollectionOptions()) catch Conflict { db.collection("logs") }
+  let _ = db.collection("rules").insert(Doc().with("seats", 0)) catch Invalid(e) {
+    assert_eq(e.fields["code"] ?? "", "121")
+    mongodb.Null
+  }
+  let _ = db.collection("rules").insert_with([Doc().with("seats", 0)], mongodb.BulkOptions(skip_rules: true))
+  assert_eq(db.collection("small").count(mongodb.all()), 1)
+  let moved = db.collection("rules").rename("rules_two", false)
+  assert_eq(moved.name(), "rules_two")
+  assert_eq(moved.count(mongodb.all()), 1)
+  var found = false
+  for d in client.databases() {
+    found = found or d.name == "shop_two"
+  }
+  assert(found)
+
+  // A cursor that waits at the end of a capped collection.
+  let logs = db.collection("logs")
+  let _ = logs.insert(Doc().with("n", 1))
+  var tail = logs.find(mongodb.all()).tail(mongodb.TailableAwait).wait(200).cursor()
+  assert_eq((tail.next() ?? Doc()).int("n") ?? 0, 1)
+  let none_yet = tail.next_now()
+  assert_eq((none_yet ?? Doc()).len(), 0)
+  let _ = logs.insert(Doc().with("n", 2))
+  let two = tail.next()
+  assert_eq((two ?? Doc()).int("n") ?? 0, 2)
+  tail.close()
+  db.drop()
+}
+
+fn test_pipelines() -> ! {
+  if not there() {
+    return
+  }
+  let c = clean("sales")
+  let _ = c.insert_all(
+    [
+      Doc().with("_id", 1).with("city", "Montreal").with("cents", 500).with("items", ["latte", "tea"]).with("at", time.from_unix(1_800_000_000)),
+      Doc().with("_id", 2).with("city", "Montreal").with("cents", 700).with("items", ["latte"]).with("at", time.from_unix(1_800_000_000)),
+      Doc().with("_id", 3).with("city", "Laval").with("cents", 300).with("items", ["cake"]).with("at", time.from_unix(1_810_000_000)),
+    ],
+  )
+  let cents = mongodb.field("cents")
+  let p = mongodb.pipeline()
+  let cases: Map[String, mongodb.Pipeline] = {
+    '{"_id":"Montreal","orders":2,"total":1200,"mean":600.0,"least":500,"most":700},{"_id":"Laval","orders":1,"total":300,"mean":300.0,"least":300,"most":300}': p.group("city", [mongodb.how_many("orders"), mongodb.sum("total", cents), mongodb.average("mean", cents), mongodb.lowest("least", cents), mongodb.highest("most", cents)]).sort_down("total"),
+    '{"_id":"latte","count":2}': p.unwind("items").count_by("items").limit(1),
+    '{"n":2}': p.matching(mongodb.equals("city", "Montreal")).count("n"),
+    '{"_id":3,"dollars":3.0}': p.matching(mongodb.equals("_id", 3)).put("dollars", cents.divided_by(mongodb.literal(100))).only(["dollars"]),
+    '{"_id":1,"city":"$city"}': p.sort("_id").limit(1).put("city", mongodb.literal("$city")).without(["cents", "items", "at"]),
+    '{"_id":1,"items":"latte","i":0},{"_id":1,"items":"tea","i":1}': p.matching(mongodb.equals("_id", 1)).unwind_with("items", "i", true).without(["city", "cents", "at"]),
+    '{"_id":0,"n":1},{"_id":500,"n":2}': p.bucket(cents, [mongodb.Int32(0), mongodb.Int32(500), mongodb.Int32(1000)], "other".to_bson(), [mongodb.how_many("n")]),
+    '{"a":[{"n":3}],"b":[{"n":1}]}': p.facet({"a": p.count("n"), "b": p.skip(2).count("n")}),
+    '{"_id":"2027-01","n":2},{"_id":"2027-05","n":1}': p.group_by(mongodb.field("at").date_text("%Y-%m", "America/Montreal"), [mongodb.how_many("n")]).sort("_id"),
+    '{"_id":3,"twin":["Laval"]}': p.matching(mongodb.equals("_id", 3)).lookup_with("sales", "city", "city", "twin", p.only(["city"])).put("twin", mongodb.field("twin.city")).only(["twin"]),
+  }
+  for want in cases.keys() {
+    var got: List[String] = []
+    for d in c.aggregate(cases[want] ?? p).all() catch e { return Failed("{want}: {e.message}") } {
+      got.push(d.json())
+    }
+    assert_eq(got.join(","), want)
+  }
+  c.aggregate(p.group("city", [mongodb.collected("ids", mongodb.field("_id"))]).out("by_city")).run()
+  assert_eq(c.aggregate(p.union("by_city", p)).all()?.len(), 5)
+  c.aggregate(p.group("city", [mongodb.first_of("first", mongodb.field("_id"))]).merge("by_city", mongodb.MergeOptions())).run()
+  let _ = c.aggregate(p.put("$x", cents)).all() catch Invalid { [] }
+}
+
+fn test_logins() -> ! {
+  if not there() {
+    return
+  }
+  for uri in [
+    "mongodb://old:o@127.0.0.1:27100/?authSource=admin",
+    "mongodb://new:n@127.0.0.1:27100/?compressors=zstd,snappy",
+    "mongodb://%E2%85%A8:IV@127.0.0.1:27100/",
+    "mongodb://IX:I%C2%ADX@127.0.0.1:27100/",
+    "mongodb://a%3Db%2Cc:%C3%A9%2F%40%3A@127.0.0.1:27100/",
+    "mongodb://root:r@localhost:27100/?tls=true&tlsCAFile=tests/data/ca.pem&compressors=zlib",
+    "mongodb://localhost:27100/?authMechanism=MONGODB-X509&tls=true&tlsCAFile=tests/data/ca.pem&tlsCertificateKeyFile=tests/data/client.pem",
+  ] {
+    let client = mongodb.connect(uri)
+    client.ping() catch e { return Failed("{uri}: {e.message}") }
+    let _ = client.database("shop")?.collection("nothing").count(mongodb.all()) catch e { return Failed("{uri}: {e.message}") }
+    client.close()
+  }
+  mongodb.connect("mongodb://root:wrong@127.0.0.1:27100/")?.ping() catch Unauthorized(e) {
+    assert(e.message.contains("Authentication failed"))
+    assert(not e.message.contains("wrong"))
+  }
+}
+
+fn test_shards() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SHARDS)
+  let shop = client.default_database()
+  let c = shop.collection("carts")
+  c.drop()
+  let _ = client.database("admin")?.run(Doc().with("shardCollection", "shop.carts").with("key", Doc().with("_id", "hashed")))
+  var all: List[Doc] = []
+  for i in 0..500 {
+    all.push(doc(i, "Montreal"))
+  }
+  let _ = c.insert_all(all)
+  assert_eq(c.count(mongodb.all()), 500)
+  let left = shop.transaction(fn(tx) => take_ten(tx))
+  assert_eq(left, 490)
+  assert_eq(c.count(mongodb.all()), 490)
+  assert_eq(client.servers().kind.text(), "Sharded")
+  client.close()
+}
+
+private fn take_ten(tx: mongodb.Database) -> Int! {
+  let c = tx.collection("carts")
+  let _ = c.delete_all(mongodb.all().less_than("_id", 10))?
+  c.count(mongodb.all())?
+}
+
+fn test_limits_of_time() -> ! {
+  if not there() {
+    return
+  }
+  let c = clean("slow")
+  let _ = c.insert(doc(1, "Montreal"))
+  let begun = time.now_ms()
+  let e = refusal(c.within(200).find(mongodb.filter('{"$where": "sleep(3000) || true"}')?).all())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert(time.now_ms() - begun < 2000)
+}
