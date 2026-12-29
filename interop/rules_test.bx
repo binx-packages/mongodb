@@ -1,0 +1,435 @@
+/*
+  interop/rules_test.bx: the tests that the MongoDB specifications have for
+  what needs no server: how a cluster is discovered, how servers are chosen,
+  and connection strings. Read from the folder SPECS (see corpus_test.bx).
+*/
+
+import bson.extended
+import bson.reading.{Limits}
+import bson.values.{Doc}
+import connection.address
+import connection.messages.{opened}
+import connection.options.{ReadPreference, Settings}
+import env
+import fs
+import tests.pretend.{answer}
+import topology.choosing.{near, others_first}
+import topology.descriptions.{Server, described}
+import topology.topologies.{Topology, beginning}
+
+private fn folder() -> String {
+  env.get("SPECS") ?? ""
+}
+
+private fn files(under: String) -> List[String]! {
+  var out: List[String] = []
+  for name in fs.list("{folder()}/{under}") {
+    let path = "{folder()}/{under}/{name}"
+    if name.ends_with(".json") {
+      out.push(path)
+    } else if fs.is_dir(path) {
+      out.append(files("{under}/{name}")?)
+    }
+  }
+  out
+}
+
+private fn docs(d: Doc, name: String) -> List[Doc] {
+  var out: List[Doc] = []
+  for v in d.list(name) ?? [] {
+    out.push(v.doc() ?? Doc())
+  }
+  out
+}
+
+private fn last(path: String) -> String {
+  path.slice((path.find_last("/tests/") ?? 0) + 7, path.len())
+}
+
+private fn report(what: String, n: Int, bad: List[String]) {
+  print("{what}: {n - bad.len()} of {n}")
+  for b in bad {
+    print("  {b}")
+  }
+  assert_eq(bad.len(), 0)
+}
+
+// ================================================================ discovery
+
+private fn started(uri: String) -> Topology! {
+  let s = address.parse(uri)
+  var hosts: List[String] = []
+  for h in s.hosts {
+    hosts.push(h.text())
+  }
+  beginning(hosts, s.direct, s.load_balanced, s.replica_set)
+}
+
+// What a phase leaves, against what it should: "" when they agree.
+private fn difference(t: Topology, want: Doc) -> String {
+  if (want.string("topologyType") ?? "") != t.kind.text() {
+    return "it is {t.kind}, and should be {want.string("topologyType") ?? ""}"
+  }
+  let servers = want.doc("servers") ?? Doc()
+  if servers.len() != t.servers.len() {
+    return "{t.servers.len()} servers, and should be {servers.len()}"
+  }
+  for at in servers.names {
+    let w = servers.doc(at) ?? Doc()
+    match t.server(at) {
+      some(s) -> {
+        // (A possible primary is only for programs with one thread, which ask
+        // that one first: here it's unknown like the others.)
+        if s.kind.text() != (w.string("type") ?? "").replace("PossiblePrimary", "Unknown") {
+          return "{at} is {s.kind}, and should be {w.string("type") ?? ""}"
+        }
+        if s.set_name != (w.string("setName") ?? "") and s.kind != descriptions.Unknown {
+          return "{at} is in the set {s.set_name}"
+        }
+      }
+      none -> return "{at} isn't there"
+    }
+  }
+  if t.set_name != (want.string("setName") ?? "") and t.kind != topologies.Sharded and t.kind != topologies.NotKnown {
+    return "the set is {t.set_name}, and should be {want.string("setName") ?? ""}"
+  }
+  match want.get("maxElectionId") {
+    some(v) -> match v.id() {
+      some(id) -> if id.hex != t.election {
+        return "the election is {t.election}"
+      }
+      none -> {}
+    }
+    none -> {}
+  }
+  match want.bool("compatible") {
+    some(on) -> if on != (t.stranger == "") {
+      return "compatible: {t.stranger}"
+    }
+    none -> {}
+  }
+  let minutes = want.int("logicalSessionTimeoutMinutes") ?? -1
+  if t.kind != topologies.Balanced and minutes != (t.session_minutes() ?? -1) {
+    return "sessions live {t.session_minutes() ?? -1} minutes, and should live {minutes}"
+  }
+  ""
+}
+
+fn test_discovery() -> ! {
+  if folder() == "" {
+    return
+  }
+  var bad: List[String] = []
+  var n = 0
+  for kind in ["rs", "sharded", "single"] {
+    for path in files("server-discovery-and-monitoring/tests/{kind}") {
+      let file = extended.parse(fs.read(path)?)
+      n += 1
+      var t = started(file.string("uri") ?? "")
+      var i = 0
+      for phase in docs(file, "phases") {
+        for v in phase.list("responses") ?? [] {
+          let two = v.list() ?? []
+          let at = two[0].string() ?? ""
+          let said = two[1].doc() ?? Doc()
+          if said.len() == 0 {
+            t = t.after(Server(at))
+          } else {
+            let r = opened(answer(said, 1, 0, 0), at, Limits())?
+            let news = described(at, r)
+            let old = t.server(at) ?? Server(at)
+            if not old.newer_than(news.life, news.changes) {
+              t = t.after(news)
+            }
+          }
+        }
+        let why = difference(t, phase.doc("outcome") ?? Doc())
+        if why != "" {
+          bad.push("{last(path)} phase {i}: {why}")
+          break
+        }
+        i += 1
+      }
+    }
+  }
+  report("discovery", n, bad)
+}
+
+// ================================================================ choosing
+
+private fn preference(d: Doc) -> ReadPreference {
+  var p = ReadPreference()
+  let name = d.string("mode") ?? "Primary"
+  p.mode = options.ReadMode.from(name.slice(0, 1).lower() + name.slice(1, name.len())) catch _ { options.Primary }
+  p.max_staleness_seconds = d.int("maxStalenessSeconds") ?? -1
+  for set in docs(d, "tag_sets") {
+    var one: Map[String, String] = {}
+    for tag in set.names {
+      one[tag] = set.string(tag) ?? ""
+    }
+    p.tags.push(one)
+  }
+  p
+}
+
+private fn listed(d: Doc) -> Topology! {
+  var t = Topology(topologies.TopologyKind.from(d.string("type") ?? "")?)
+  for s in docs(d, "servers") {
+    var one = Server(s.string("address") ?? "", descriptions.ServerKind.from(s.string("type") ?? "") catch _ { descriptions.Unknown })
+    one.rtt_us = (s.int("avg_rtt_ms") ?? 0) * 1000
+    one.updated_ms = s.int("lastUpdateTime") ?? 0
+    one.last_write_ms = ((s.doc("lastWrite") ?? Doc()).get("lastWriteDate") ?? values.Null).int() ?? 0
+    let tags = s.doc("tags") ?? Doc()
+    for tag in tags.names {
+      one.tags[tag] = tags.string(tag) ?? ""
+    }
+    t.servers.push(one)
+  }
+  t
+}
+
+private fn names(all: List[Server]) -> String {
+  var out: List[String] = []
+  for s in all {
+    out.push(s.address)
+  }
+  out.sort()
+  out.join(" ")
+}
+
+private fn some_addresses(all: List[Doc]) -> List[String] {
+  var out: List[String] = []
+  for s in all {
+    out.push(s.string("address") ?? "")
+  }
+  out
+}
+
+private fn names_in(all: List[Doc]) -> String {
+  var out: List[String] = []
+  for s in all {
+    out.push(s.string("address") ?? "")
+  }
+  out.sort()
+  out.join(" ")
+}
+
+private fn choosing_in(under: String) -> ! {
+  var bad: List[String] = []
+  var n = 0
+  for path in files(under) {
+    let file = extended.parse(fs.read(path)?)
+    n += 1
+    let t = listed(file.doc("topology_description") ?? Doc())
+    let how = preference(file.doc("read_preference") ?? Doc())
+    let refused = file.bool("error") ?? false
+    let heartbeat = file.int("heartbeatFrequencyMS") ?? 10_000
+    match chosen(t, (file.string("operation") ?? "read") == "write", how, heartbeat, some_addresses(docs(file, "deprioritized_servers"))) {
+      ok(all) -> {
+        if refused {
+          bad.push("{last(path)}: it should fail")
+        } else if names(all) != names_in(docs(file, "suitable_servers")) {
+          bad.push("{last(path)}: suitable are {names(all)}, and should be {names_in(docs(file, "suitable_servers"))}")
+        } else if names(near(all, 15)) != names_in(docs(file, "in_latency_window")) {
+          bad.push("{last(path)}: near are {names(near(all, 15))}")
+        }
+      }
+      // (A limit under 90 seconds is refused for every kind of cluster.)
+      err(e) -> if not refused and not path.contains("SmallMaxStaleness") {
+        bad.push("{last(path)}: {e.message}")
+      }
+    }
+  }
+  report(under, n, bad)
+}
+
+private fn chosen(t: Topology, write: Bool, how: ReadPreference, heartbeat_ms: Int, failed: List[String]) -> List[Server]! {
+  if how.tags.len() == 1 and how.tags[0].len() == 0 and how.mode == options.Primary {
+    // (One empty set of tags fits every server.)
+    return others_first(t, write, ReadPreference(), heartbeat_ms, failed)
+  }
+  how.checked()?
+  others_first(t, write, how, heartbeat_ms, failed)?
+}
+
+fn test_choosing() -> ! {
+  if folder() != "" {
+    choosing_in("server-selection/tests/server_selection")?
+    choosing_in("max-staleness/tests")?
+  }
+}
+
+// The moving average of the round trip.
+fn test_round_trips() -> ! {
+  if folder() == "" {
+    return
+  }
+  for path in files("server-selection/tests/rtt") {
+    let file = extended.parse(fs.read(path)?)
+    var s = Server("a")
+    match (file.get("avg_rtt_ms") ?? values.Null).float() {
+      some(ms) -> s.rtt_us = (ms * 1000.0).to_int() ?? 0
+      none -> {}
+    }
+    let after = s.with_trip((((file.get("new_rtt_ms") ?? values.Null).float() ?? 0.0) * 1000.0).to_int() ?? 0)
+    let want = ((file.get("new_avg_rtt") ?? values.Null).float() ?? 0.0) * 1000.0
+    assert((after.rtt_us.to_float() - want).abs() <= 1.0)
+  }
+}
+
+// ================================================================ connection strings
+
+// What a connection string says of one option, as the tests write it.
+private fn said(s: Settings, name: String) -> String {
+  let on = fn(b: Bool) => "{b}"
+  match name.lower() {
+    "appname" -> s.app_name
+    "authmechanism" -> s.mechanism.text()
+    "authsource" -> s.auth_source
+    "connecttimeoutms" -> "{s.connect_ms}"
+    "heartbeatfrequencyms" -> "{s.heartbeat_ms}"
+    "journal" -> on(s.write.journal ?? false)
+    "localthresholdms" -> "{s.local_threshold_ms}"
+    "maxidletimems" -> "{s.max_idle_ms}"
+    "maxpoolsize" -> "{s.max_pool_size}"
+    "minpoolsize" -> "{s.min_pool_size}"
+    "maxconnecting" -> "{s.max_connecting}"
+    "maxstalenessseconds" -> "{s.read.max_staleness_seconds}"
+    "readconcernlevel" -> s.read_level_named ?: s.read_level.text()
+    "readpreference" -> s.read.mode.text()
+    "replicaset" -> s.replica_set
+    "retrywrites" -> on(s.retry_writes)
+    "retryreads" -> on(s.retry_reads)
+    "serverselectiontimeoutms" -> "{s.selection_ms}"
+    "servermonitoringmode" -> s.watching.text()
+    "sockettimeoutms" -> "{s.socket_ms}"
+    "srvmaxhosts" -> "{s.srv_max_hosts}"
+    "srvservicename" -> s.srv_service
+    "timeoutms" -> "{s.timeout_ms}"
+    "tls", "ssl" -> on(s.tls)
+    "tlscafile" -> s.tls_ca_file
+    "tlscertificatekeyfile" -> s.tls_certificate_key_file
+    "w" -> s.write.w
+    "wtimeoutms" -> "{s.write.timeout_ms}"
+    "zlibcompressionlevel" -> "{s.zlib_level}"
+    "directconnection" -> on(s.direct)
+    "loadbalanced" -> on(s.load_balanced)
+    "proxyhost" -> s.proxy_host
+    "proxyport" -> "{s.proxy_port}"
+    "proxyusername" -> s.proxy_user
+    "proxypassword" -> s.proxy_password
+    _ -> "?"
+  }
+}
+
+// What this package leaves out, and says so.
+private fn on_purpose(line: String) -> Bool {
+  line.contains("(Kerberos) isn't in this package") or line.contains("must have no password") or line.contains("always checks certificates") or line.contains("no Unix sockets") or line.contains("Escaped username (GSSAPI)")
+}
+
+// Keys of Amazon in the address: the tests both allow and refuse them, and here
+// they're allowed. A login with tokens may get its function after the address is
+// read, so `connect` is what refuses it.
+private fn refused_later(what: String) -> Bool {
+  what.contains("username and password provided (MONGODB-AWS)") or what.contains("neither environment nor callbacks")
+}
+
+private fn strings_in(under: String) -> ! {
+  var bad: List[String] = []
+  var refused: List[String] = []
+  var n = 0
+  for path in files(under) {
+    if path.contains("unix_socket") or path.contains("disclosure") {
+      // (BinX has no Unix sockets; the others have a test of their own.)
+      continue
+    }
+    let file = extended.parse(fs.read(path)?)
+    for t in docs(file, "tests") {
+      n += 1
+      let uri = t.string("uri") ?? ""
+      let what = "{last(path)}: {t.string("description") ?? ""}"
+      let valid = t.bool("valid") ?? true
+      let warned = t.bool("warning") ?? false
+      match address.parse(uri) {
+        ok(s) -> {
+          if not valid and not refused_later(what) {
+            bad.push("{what}: it should be refused")
+          }
+          if not valid {
+            continue
+          }
+          let want = t.doc("options") ?? Doc()
+          for name in want.names {
+            let v = (want.get(name) ?? values.Null).shown()
+            let ours = said(s, name)
+            if ours != "?" and ours != v {
+              bad.push("{what}: {name} is {ours}, and should be {v}")
+            }
+          }
+          let who = t.doc("auth") ?? Doc()
+          if (who.string("username") ?? s.user) != s.user or (who.string("password") ?? s.password) != s.password {
+            bad.push("{what}: another user or password")
+          }
+          let hosts = docs(t, "hosts")
+          for i in 0..hosts.len() {
+            if i >= s.hosts.len() {
+              if s.srv_name == "" {
+                bad.push("{what}: a host is missing")
+              }
+            } else if (hosts[i].string("host") ?? "").lower() != s.hosts[i].name or (hosts[i].int("port") ?? 27017) != s.hosts[i].port {
+              bad.push("{what}: {s.hosts[i].text()}")
+            }
+          }
+        }
+        err(e) -> if valid {
+          // This package refuses what the specification only warns of.
+          let line = "{what}: {e.message.replace("mongodb: the connection string is wrong: ", "")}"
+          if warned or on_purpose(line) {
+            refused.push(line)
+          } else {
+            bad.push(line)
+          }
+        }
+      }
+    }
+  }
+  print("{under}: {n} cases, {refused.len()} refused where the specification warns, or left out")
+  report(under, n, bad)
+}
+
+fn test_connection_strings() -> ! {
+  if folder() != "" {
+    strings_in("connection-string/tests")?
+  }
+}
+
+// Nothing of a password in the words of a failure.
+fn test_passwords_stay_out_of_failures() -> ! {
+  if folder() == "" {
+    return
+  }
+  let file = extended.parse(fs.read("{folder()}/connection-string/tests/credential-disclosure.json")?)
+  var bad: List[String] = []
+  let all = docs(file, "tests")
+  for t in all {
+    match address.parse(t.string("uri") ?? "") {
+      ok(_) -> {}
+      err(e) -> if e.message.contains("SENTINEL") or e.message.lower().contains("%53%45%4e") or e.message.contains("testuser") {
+        bad.push("{t.string("description") ?? ""}: {e.message}")
+      }
+    }
+  }
+  report("passwords in failures", all.len(), bad)
+}
+
+fn test_options_of_connection_strings() -> ! {
+  if folder() != "" {
+    strings_in("uri-options/tests")?
+  }
+}
+
+fn test_logins_of_connection_strings() -> ! {
+  if folder() != "" {
+    strings_in("auth/tests/legacy")?
+  }
+}

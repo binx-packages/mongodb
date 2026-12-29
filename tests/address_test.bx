@@ -39,7 +39,7 @@ fn test_who_and_where() -> ! {
 }
 
 fn test_every_option() -> ! {
-  let s = parse("mongodb://localhost/?appName=caisse&compressors=zstd,zlib,zstd&zlibCompressionLevel=9&connectTimeoutMS=1&socketTimeoutMS=2&timeoutMS=3&serverSelectionTimeoutMS=4&heartbeatFrequencyMS=500&localThresholdMS=6&waitQueueTimeoutMS=7&maxIdleTimeMS=8&maxPoolSize=9&minPoolSize=1&maxConnecting=3&directConnection=true&serverMonitoringMode=poll&serverSelectionTryOnce=true&retryReads=false&retryWrites=false&maxAdaptiveRetries=5&enableOverloadRetargeting=true&readConcernLevel=majority&readPreference=secondary&readPreferenceTags=dc:montreal,rack:1&readPreferenceTags=&maxStalenessSeconds=90&w=2&journal=true&wTimeoutMS=12&ssl=true&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=me.pem&proxyHost=proxy.example.ca&proxyPort=1081&proxyUsername=u&proxyPassword=p&uuidRepresentation=standard&tlsDisableOCSPEndpointCheck=true&tlsInsecure=false")
+  let s = parse("mongodb://localhost/?appName=caisse&compressors=zstd,zlib,zstd&zlibCompressionLevel=9&connectTimeoutMS=1&socketTimeoutMS=2&timeoutMS=3&serverSelectionTimeoutMS=4&heartbeatFrequencyMS=500&localThresholdMS=6&waitQueueTimeoutMS=7&maxIdleTimeMS=8&maxPoolSize=9&minPoolSize=1&maxConnecting=3&directConnection=true&serverMonitoringMode=poll&serverSelectionTryOnce=true&retryReads=false&retryWrites=false&maxAdaptiveRetries=5&enableOverloadRetargeting=true&readConcernLevel=majority&readPreference=secondary&readPreferenceTags=dc:montreal,rack:1&readPreferenceTags=&maxStalenessSeconds=90&w=2&journal=true&wTimeoutMS=12&ssl=true&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=me.pem&proxyHost=proxy.example.ca&proxyPort=1081&proxyUsername=u&proxyPassword=p&uuidRepresentation=standard&tlsDisableOCSPEndpointCheck=true")
   assert_eq(s.app_name, "caisse")
   assert_eq(s.compressors, ["zstd", "zlib"])
   assert_eq([s.zlib_level, s.connect_ms, s.socket_ms, s.timeout_ms, s.selection_ms, s.heartbeat_ms, s.local_threshold_ms, s.wait_queue_ms, s.max_idle_ms, s.max_pool_size, s.min_pool_size, s.max_connecting, s.overload_retries], [9, 1, 2, 3, 4, 500, 6, 7, 8, 9, 1, 3, 5])
@@ -86,14 +86,14 @@ fn test_mistakes_are_explained() {
     "mongodb://": "a host is missing",
     "mongodb://a,,b": "a host is missing",
     "mongodb://:27017": "a host is missing",
-    "mongodb://a:0": "a port is from 1 to 65535, not 0",
-    "mongodb://a:65536": "a port is from 1 to 65535, not 65536",
-    "mongodb://a:+1": "a port is from 1 to 65535, not +1",
-    "mongodb://a:b": 'a port is a number from 1 to 65535, not "b"',
+    "mongodb://a:0": "a port is from 1 to 65535",
+    "mongodb://a:65536": "a port is from 1 to 65535",
+    "mongodb://a:+1": "a port is from 1 to 65535",
+    "mongodb://a:b": "a port is a number from 1 to 65535. (Between a password and the host stands an @)",
     "mongodb://::1": "an IPv6 address stands in brackets, like [::1]",
     "mongodb://[::1": "a [ has no ] after it",
-    "mongodb://[::1]x": "after [::1] comes nothing, or a : and the port",
-    "mongodb://[abc]": 'only an IPv6 address stands in brackets, not "abc"',
+    "mongodb://[::1]x": "after an address in brackets comes nothing, or a : and the port",
+    "mongodb://[abc]": "only an IPv6 address stands in brackets",
     "mongodb://a%20b": "a host has a space or a control character in it",
     "mongodb://%2Ftmp%2Fmongodb-27017.sock": "BinX has no Unix sockets: use the server's name or address",
     "mongodb://%2ftmp%2fmongodb-27017.sock": "BinX has no Unix sockets: use the server's name or address",
@@ -110,11 +110,12 @@ fn test_mistakes_are_explained() {
     "mongodb+srv://": "mongodb+srv:// needs a name such as cluster.example.ca",
     "mongodb://a/?x": "an option is a name, an = and a value",
     "mongodb://a/?=x": "an option is a name, an = and a value",
-    "mongodb://a/?maxPoolSiz=1": 'there\'s no option "maxPoolSiz": did you mean maxPoolSize?',
-    "mongodb://a/?retryRaeds=true": 'there\'s no option "retryRaeds": did you mean retryReads?',
-    "mongodb://a/?xyzzyxyzzy=1": 'there\'s no option "xyzzyxyzzy"',
+    "mongodb://a/?maxPoolSiz=1": "option number 1 isn't one that exists: did you mean maxPoolSize?",
+    "mongodb://a/?retryRaeds=true": "option number 1 isn't one that exists: did you mean retryReads?",
+    "mongodb://a/?xyzzyxyzzy=1": "option number 1 isn't one that exists",
     "mongodb://a/?tls=true&ssl=false": "tls and ssl are the same option, and they say different things",
     "mongodb://a/?w=1&W=2": "w is there twice",
+    "mongodb://a/?tlsInsecure=false&tlsDisableOCSPEndpointCheck=false": "tlsInsecure and tlsDisableOCSPEndpointCheck can't be together",
     "mongodb://a/?w=": "w has no value",
     "mongodb://a/?proxyPort=1": "an option of the proxy needs proxyHost",
     "mongodb://a/?proxyHost=p&proxyUsername=u": "the proxy needs both a user and a password, or none",
@@ -125,7 +126,7 @@ fn test_mistakes_are_explained() {
     "mongodb://a/?authMechanism=GSSAPI": "the mechanism GSSAPI (Kerberos) isn't in this package",
     "mongodb://a/?authMechanism=X": "authMechanism is one of SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, PLAIN, MONGODB-AWS and MONGODB-OIDC",
     "mongodb://a/?authMechanismProperties=x": "authMechanismProperties is like NAME:value,NAME:value",
-    "mongodb://a/?authMechanismProperties=x:y": 'authMechanismProperties has no "x"',
+    "mongodb://a/?authMechanismProperties=x:y": "authMechanismProperties has only AWS_SESSION_TOKEN, ENVIRONMENT and TOKEN_RESOURCE",
     "mongodb://a/?authMechanismProperties=ENVIRONMENT:moon": "ENVIRONMENT is one of azure, gcp, k8s and test",
     "mongodb://a/?readPreference=secondary&readPreferenceTags=a": "readPreferenceTags is like dc:montreal,rack:1",
     "mongodb://a/?uuidRepresentation=javaLegacy": "uuidRepresentation is standard: UUIDs are written in their own form, subtype 4",
@@ -161,10 +162,10 @@ fn test_mistakes_are_explained() {
   }
   assert_eq(why(parse("mongodb://" + "a".repeat(70_000))), "it's longer than 65536 bytes")
   assert_eq(why(parse("mongodb://a/?appName=" + "a".repeat(129))), "appName has at most 128 bytes")
-  assert_eq(why(parse("mongodb://a/?" + "a".repeat(100) + "=1")), 'there\'s no option "' + "a".repeat(40) + '..."')
+  assert_eq(why(parse("mongodb://a/?" + "a".repeat(100) + "=1")), "option number 1 isn't one that exists")
 
   // A password is never in the words.
-  for address in ["mongodb://ana:s3same:x@h", "mongodb://ana:s3same@h:x", "mongodb://ana:s3same%@h", "mongodb://ana:s3same/@h", "mongodb://ana:s3same@h/?x=1"] {
+  for address in ["mongodb://ana:s3same:x@h", "mongodb://ana:s3same@h:x", "mongodb://ana:s3same%@h", "mongodb://ana:s3same/@h", "mongodb://ana:s3same@h/?x=1", "mongodb://ana:s3same", "mongodb://ana:s3same:27017", "mongodb://[s3same]", "mongodb://[::1]s3same", "mongodb://ana:x?s3same=1@h", "mongodb://h/?proxyPassword=a&s3same=b", "mongodb://h/?w1=s3same", "mongodb://h/?authMechanism=s3same", "mongodb://h/?maxPoolSize=s3same", "mongodb://h/?authMechanismProperties=s3same:x"] {
     let said = why(parse(address))
     assert(said != "" and not said.contains("s3same"))
   }

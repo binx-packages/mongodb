@@ -74,9 +74,25 @@ let OPTIONS = [
   "zlibCompressionLevel",
 ]
 
+// Options of TLS that say the same thing, or the opposite.
+let APART = [
+  "tlsInsecure tlsAllowInvalidCertificates",
+  "tlsInsecure tlsAllowInvalidHostnames",
+  "tlsInsecure tlsDisableCertificateRevocationCheck",
+  "tlsInsecure tlsDisableOCSPEndpointCheck",
+  "tlsAllowInvalidCertificates tlsDisableCertificateRevocationCheck",
+  "tlsAllowInvalidCertificates tlsDisableOCSPEndpointCheck",
+  "tlsDisableCertificateRevocationCheck tlsDisableOCSPEndpointCheck",
+]
+
 // The longest connection string that is read.
 let LONGEST = 65_536
 
+/*
+  Why a connection string can't be read. The words name the part that's wrong,
+  and never repeat what was written there: with one sign forgotten, a piece of
+  the password can stand anywhere, as the port or as the name of an option.
+*/
 private fn wrong(why: String) -> Error {
   Invalid("mongodb: the connection string is wrong: {why}")
 }
@@ -221,12 +237,12 @@ fn host(text: String) -> Host! {
         let rest = text.slice(end + 1, text.len())
         if rest != "" {
           if not rest.starts_with(":") {
-            return wrong("after [{name}] comes nothing, or a : and the port")
+            return wrong("after an address in brackets comes nothing, or a : and the port")
           }
           port = rest.slice(1, rest.len())
         }
         if not name.contains(":") {
-          return wrong("only an IPv6 address stands in brackets, not \"{name}\"")
+          return wrong("only an IPv6 address stands in brackets")
         }
       }
       none -> return wrong("a [ has no ] after it")
@@ -254,11 +270,11 @@ fn host(text: String) -> Host! {
   match port.to_int() {
     some(n) -> {
       if n < 1 or n > 65535 or port.starts_with("+") {
-        return wrong("a port is from 1 to 65535, not {port}")
+        return wrong("a port is from 1 to 65535")
       }
       Host(name.lower(), n)
     }
-    none -> return wrong("a port is a number from 1 to 65535, not \"{port}\"")
+    none -> return wrong("a port is a number from 1 to 65535. (Between a password and the host stands an @)")
   }
 }
 
@@ -296,7 +312,9 @@ fn with_options(given: Settings, text: String) -> Settings! {
     return s
   }
   var seen: Map[String, String] = {}
+  var i = 0
   for part in text.split("&") {
+    i += 1
     if part == "" {
       continue
     }
@@ -304,7 +322,7 @@ fn with_options(given: Settings, text: String) -> Settings! {
     if at == 0 {
       return wrong("an option is a name, an = and a value")
     }
-    let name = official(part.slice(0, at))?
+    let name = official(part.slice(0, at), i)?
     let raw = part.slice(at + 1, part.len())
     let value = decoded(raw, name)?
 
@@ -329,6 +347,12 @@ fn with_options(given: Settings, text: String) -> Settings! {
   }
 
   // What doesn't go together.
+  for pair in APART {
+    let two = pair.split(" ")
+    if seen.has(two[0]) and seen.has(two[1]) {
+      return wrong("{two[0]} and {two[1]} can't be together")
+    }
+  }
   if (seen.has("proxyPort") or seen.has("proxyUsername") or seen.has("proxyPassword")) and not seen.has("proxyHost") {
     return wrong("an option of the proxy needs proxyHost")
   }
@@ -336,7 +360,8 @@ fn with_options(given: Settings, text: String) -> Settings! {
 }
 
 // The name of an option as its documentation writes it.
-private fn official(name: String) -> String! {
+// `number`: which one it is, counted from 1.
+private fn official(name: String, number: Int) -> String! {
   let low = name.lower()
   for one in OPTIONS {
     if one.lower() == low {
@@ -348,12 +373,7 @@ private fn official(name: String) -> String! {
     }
   }
   let near = nearest(low)
-  return wrong("there's no option \"{shown(name)}\"" + (near == "" ? "" : ": did you mean {near}?"))
-}
-
-// Names people type are shown only when they're short and plain.
-private fn shown(name: String) -> String {
-  name.len() > 40 ? name.slice(0, 40) + "..." : name
+  return wrong("option number {number} isn't one that exists" + (near == "" ? "" : ": did you mean {near}?"))
 }
 
 // The option that has the same letters but for one or two.
@@ -564,7 +584,7 @@ private fn with_properties(given: Settings, raw: String) -> Settings! {
       "AWS_SESSION_TOKEN" -> s.aws_token = value
       "ENVIRONMENT" -> s.oidc_source = choice(name, TokenSource.from(value), "azure, gcp, k8s and test")?
       "TOKEN_RESOURCE" -> s.oidc_resource = value
-      _ -> return wrong("authMechanismProperties has no \"{shown(name)}\"")
+      _ -> return wrong("authMechanismProperties has only AWS_SESSION_TOKEN, ENVIRONMENT and TOKEN_RESOURCE")
     }
   }
   s

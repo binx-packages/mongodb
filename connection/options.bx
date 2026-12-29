@@ -303,6 +303,7 @@ type Settings {
 
   // ---------------------------------------------------------------- who
 
+  #[Sensitive]
   user: String = ""
   #[Sensitive]
   password: String = ""
@@ -427,6 +428,7 @@ type Settings {
 
   proxy_host: String = ""
   proxy_port: Int = 1080
+  #[Sensitive]
   proxy_user: String = ""
   #[Sensitive]
   proxy_password: String = ""

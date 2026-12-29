@@ -10,7 +10,7 @@ import mongodb.{Doc}
 import shared
 import tests.pretend.{Act, Pretend, fault, hello, member, start}
 import time
-import topology.choosing.{near, suitable, without}
+import topology.choosing.{near, others_first, suitable}
 import topology.descriptions.{Server}
 import topology.lists.{is_good, some_of, with_texts, without_dots}
 import topology.topologies.{Topology, beginning}
@@ -135,13 +135,17 @@ fn test_how_long_sessions_live() {
 
 // ================================================================ choosing
 
-private fn picked(t: Topology, write: Bool, how: ReadPreference) -> String {
+private fn addresses_of(all: List[Server]) -> String {
   var out: List[String] = []
-  let all = suitable(t, write, how, 10_000) catch e { return e.message }
   for s in all {
     out.push(s.address)
   }
   out.join(" ")
+}
+
+private fn picked(t: Topology, write: Bool, how: ReadPreference) -> String {
+  let all = suitable(t, write, how, 10_000) catch e { return e.message }
+  addresses_of(all)
 }
 
 private fn placed(at: String, kind: descriptions.ServerKind, rack: String, behind_ms: Int) -> Server {
@@ -172,6 +176,14 @@ fn test_who_takes_a_read() {
   assert_eq(picked(headless, false, ReadPreference("primaryPreferred")), "s1 s2")
   assert_eq(picked(headless, true, ReadPreference()), "")
 
+  // Those that failed the same operation come last, whatever they are.
+  let after = fn(failed: List[String], how: ReadPreference) => addresses_of(others_first(t, false, how, 10_000, failed) catch _ { [] })
+  assert_eq(after(["p"], ReadPreference("primaryPreferred")), "s1 s2")
+  assert_eq(after(["s1", "s2"], ReadPreference("secondaryPreferred")), "p")
+  assert_eq(after(["s1"], ReadPreference("nearest")), "p s2")
+  assert_eq(after(["p"], ReadPreference()), "p")
+  assert_eq(after([], ReadPreference()), "p")
+
   assert_eq(picked(Topology("Unknown", all), false, ReadPreference()), "")
   assert_eq(picked(Topology("Sharded", [Server("m", "Mongos")]), true, ReadPreference("secondary")), "m")
 }
@@ -181,9 +193,6 @@ fn test_the_near_ones() {
   assert_eq(near(all, 15).len(), 2)
   assert_eq(near(all, 0).len(), 1)
   assert_eq(near([Server("a")], 15).len(), 1)
-  assert_eq(without(all, ["a", "b"])[0].address, "c")
-  assert_eq(without(all, ["a", "b", "c"]).len(), 3)
-  assert_eq(without(all, []).len(), 3)
 
   // The round trip is a moving average of the last ones.
   var s = Server("a")

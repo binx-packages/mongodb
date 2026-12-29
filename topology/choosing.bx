@@ -8,6 +8,19 @@ import topology.descriptions.{Server}
 import topology.topologies.{Topology}
 
 // The servers that may take an operation, before looking at how fast they are.
+// Those in `failed` failed it already: only when there's no other.
+fn others_first(t: Topology, write: Bool, how: ReadPreference, heartbeat_ms: Int, failed: List[String]) -> List[Server]! {
+  if failed.len() > 0 {
+    var rest = t
+    rest.servers = of_kind(t.servers, fn(s) => not failed.contains(s.address))
+    let fit = suitable(rest, write, how, heartbeat_ms)?
+    if fit.len() > 0 {
+      return fit
+    }
+  }
+  suitable(t, write, how, heartbeat_ms)?
+}
+
 fn suitable(t: Topology, write: Bool, how: ReadPreference, heartbeat_ms: Int) -> List[Server]! {
   let known = of_kind(t.servers, fn(s) => s.has_data())
   match t.kind {
@@ -121,13 +134,4 @@ fn near(all: List[Server], threshold_ms: Int) -> List[Server] {
     return all
   }
   of_kind(all, fn(s) => s.rtt_us <= least + threshold_ms * 1000)
-}
-
-// Without the servers that failed this operation already, if any other is left.
-fn without(all: List[Server], failed: List[String]) -> List[Server] {
-  if failed.len() == 0 {
-    return all
-  }
-  let rest = of_kind(all, fn(s) => not failed.contains(s.address))
-  rest.len() > 0 ? rest : all
 }
