@@ -199,10 +199,7 @@ type Cluster {
     watched = self.staffed(watched, t)
 
     while true {
-      let news = match self.box.receive() {
-        some(n) -> n
-        none -> return
-      }
+      let news = self.box.receive() ?? monitors.Close
       let before = t
       match news {
         Said(server, us) -> {

@@ -7,6 +7,7 @@ import connection.address
 import connection.options.{Host, ReadPreference, Settings}
 import dns
 import mongodb.{Doc}
+import process
 import shared
 import tests.pretend.{Act, Pretend, fault, hello, member, start}
 import time
@@ -498,4 +499,47 @@ private fn streamed(d: Doc, kind: shared.Number) -> Act {
     return pretend.Late(100, hello().with("topologyVersion", Doc().with("processId", life).with("counter", 1)))
   }
   pretend.Late(20, hello().with("topologyVersion", Doc().with("processId", life).with("counter", 5)))
+}
+
+// Several addresses and no name of a set: the first member tells it.
+fn test_a_set_that_nobody_named() {
+  var t = beginning(["a:1", "b:1"], false, false, "")
+  t = t.after(Server("a:1", "RSPrimary", set_name: "rs0", hosts: ["a:1", "b:1"]))
+  assert_eq("{t.kind} {t.set_name}", "ReplicaSetWithPrimary rs0")
+  var u = beginning(["a:1", "b:1"], false, false, "")
+  u = u.after(Server("b:1", "RSSecondary", set_name: "rs0", hosts: ["a:1", "b:1"]))
+  assert_eq("{u.kind} {u.set_name}", "ReplicaSetNoPrimary rs0")
+  assert_eq(Topology().servers.len(), 0)
+}
+
+// The list is read again only for routers.
+fn test_a_set_isnt_listed_again() -> ! {
+  let s = start(fn(_d) => pretend.Usual)
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  let again = spawn c.place.engine.cluster.relist(Settings(srv_rescan_ms: 10))
+  time.sleep(60)
+  c.close()
+  match process.wait_within(again, 2_000) {
+    some(_) -> {}
+    none -> assert(false)
+  }
+  s.stop()
+}
+
+// The servers are found, and the TXT record isn't.
+fn test_a_text_that_dns_cant_give() -> ! {
+  let zone = dns.authority([records(["_mongodb._tcp.cluster.example.ca. 60 IN SRV 0 5 27017 a.example.ca."])?])
+  let running = dns.serve(dns.Server(address: "127.0.0.1", port: -1), fn(r) => half_answered(zone, r))
+  var o = mongodb.settings("mongodb+srv://cluster.example.ca")
+  o.dns_servers = ["127.0.0.1:{running.port}"]
+  assert(why(mongodb.connect_with(o)).contains("the servers of cluster.example.ca can't be found"))
+  running.stop()
+}
+
+private fn half_answered(zone: dns.Authority, r: dns.Request) -> dns.Message! {
+  if r.message.questions[0].kind.number() == 16 {
+    return Failed("not today")
+  }
+  zone.answer(r)
 }

@@ -12,10 +12,10 @@ import fs
 import http
 import connection.wires
 import login.logging_in
-import login.amazon.{region_of}
+import login.amazon.{header, region_of}
 import login.prepared.{prepared}
 import login.scram.{Scram}
-import login.tokens.{may_have_token}
+import login.tokens.{from_cluster, may_have_token}
 import mongodb.{Doc}
 import shared
 import tests.pretend.{Act, Pretend, fault, hello, start, start_secure}
@@ -430,14 +430,14 @@ fn test_a_person_logs_in() -> ! {
   }
   let c = mongodb.connect_with(o)
   c.ping()
-  let a = seen.receive() ?? TokenAsked(0)
+  let a = seen.receive() ?? TokenAsked(0, "")
   assert_eq("{a.user} {a.issuer} {a.client_id} {a.scopes.join(",")} {a.refresh_token}", "ana https://id.example.ca caisse shop ")
 
   // The server asks to say it again: with what the provider gave for that.
   let ring = c.place.engine.cluster.base.ring
   let wire = logging_in.open(o.hosts[0], c.place.engine.cluster.base.settings, 9, 0, shared.number(1), ring, time.now_ms() + 2_000)
   logging_in.again(wire, c.place.engine.cluster.base.settings, ring, "first", time.now_ms() + 2_000)
-  let b = seen.receive() ?? TokenAsked(0)
+  let b = seen.receive() ?? TokenAsked(0, "")
   assert_eq("{b.issuer} {b.client_id} {b.scopes.join(",")} {b.refresh_token}", "https://id.example.ca caisse shop again")
   wire.link.close()
   c.close()
@@ -556,4 +556,34 @@ fn test_inside_tls() -> ! {
   c.close()
   s.stop()
   assert_eq(base64.encode("a".to_bytes()), "YQ==")
+}
+
+// Another failure than a token that isn't good is told as it is.
+fn test_a_login_that_breaks() -> ! {
+  let s = start(fn(d) => match d.names[0] {
+    "saslStart" -> pretend.Say(fault(8000, "no", []))
+    _ -> pretend.Usual
+  })
+  var o = mongodb.settings(s.uri("authMechanism=MONGODB-OIDC&retryReads=false"))
+  o.oidc_token = fn(_a: TokenAsked) => Token("one", 60_000)
+  let c = mongodb.connect_with(o)
+  assert(failed(c.ping()).contains("no [8000"))
+  c.close()
+  s.stop()
+}
+
+// Without a word from the cloud, the token is the cluster's own.
+fn test_the_token_of_the_cluster() {
+  for name in ["AZURE_FEDERATED_TOKEN_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"] {
+    match env.get(name) {
+      some(_) -> return
+      none -> {}
+    }
+  }
+  match from_cluster() {
+    ok(t) -> assert(t.access_token != "")
+    err(e) -> assert(e.message.starts_with("mongodb: "))
+  }
+  assert_eq(header({"Date": "x"}, "date"), "x")
+  assert_eq(header({"Date": "x"}, "host"), "")
 }

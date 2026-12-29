@@ -78,10 +78,8 @@ fn token(s: Settings, purse: Purse, about: Doc?, deadline: Int) -> String! {
     }
     none -> return Unavailable("mongodb: the token for MONGODB-OIDC didn't come in time", {"timeout": "yes"})
   }
-  match reply.receive_within(0).value() {
-    some(got) -> got
-    none -> return Failed("mongodb: there's no token")
-  }
+  let nothing: String! = Failed("mongodb: there's no token")
+  reply.receive_within(0).value() ?? nothing
 }
 
 private fn fetch(s: Settings, purse: Purse, about: Doc?, deadline: Int, reply: Channel[String!]) {

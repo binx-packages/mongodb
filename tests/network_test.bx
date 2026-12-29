@@ -7,10 +7,12 @@ import bson.reading.{Limits}
 import connection.links
 import connection.messages
 import connection.options.{Settings}
+import connection.replies
 import connection.watching
 import connection.wires
 import login.tokens
 import mongodb.{Doc}
+import net
 import shared
 import tests.pretend.{Act, answer, hello, member, start}
 import time
@@ -332,4 +334,47 @@ fn test_who_asks_dns() -> ! {
 
 fn test_a_token_that_nobody_gives() {
   assert_eq(tokens.CLUSTER_FILE, "/var/run/secrets/kubernetes.io/serviceaccount/token")
+}
+
+// ================================================================ messages that are small
+
+fn test_commands_that_travel_compressed() -> ! {
+  for how in ["zstd", "snappy", "zlib"] {
+    let s = start(fn(d) => is_greeting(d) ? pretend.Say(hello().with("compression", [how])) : pretend.Say(pretend.cursor(0, "firstBatch", [Doc().with("text", "caf\u{e9} ".repeat(400))])))
+    let c = mongodb.connect(s.uri("compressors=zstd,snappy,zlib"))
+    let all = c.default_database()?.collection("cafes").find(mongodb.equals("note", "latte ".repeat(300))).all()
+    assert_eq((all[0].string("text") ?? "").len(), 2400)
+    assert_eq((s.next().doc("filter") ?? Doc()).string("note"), "latte ".repeat(300))
+    c.close()
+    s.stop()
+  }
+}
+
+// Something of the BSON inside is broken: what can be read is, and nothing
+// stops the program.
+fn test_answers_that_are_half_right() -> ! {
+  let r = messages.opened(answer(Doc().with("a", true).with("b", "x"), 1, 0, 0), "a:1", Limits())
+  assert_eq(r.int("a"), 1)
+  assert_eq(r.int("b"), none)
+  var b = answer(Doc().with("a", "xyz"), 1, 0, 0).to_list()
+  b[28] = 90
+  let lie = messages.opened(b.to_bytes(), "a:1", Limits())
+  assert_eq(lie.int("a"), none)
+  let e = match nobody() {
+    ok(_) -> Failed("")
+    err(e) -> replies.with_field(e, "a", "b")
+  }
+  assert_eq(e.fields["a"], "b")
+  assert_eq(replies.with_field(replies.made(e.kind, "x", {}), "a", "").message, "x")
+}
+
+private fn nobody() -> Int! {
+  NotFound("nobody")
+}
+
+fn test_a_proxy_that_went_away() -> ! {
+  let l = net.listen_at(0)
+  let there = net.connect("127.0.0.1", l.port)?
+  there.close()
+  assert_eq(why(links.say(there, [5], 0, "proxy:1")), "mongodb: proxy:1: the connection is closed")
 }

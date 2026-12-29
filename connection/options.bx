@@ -200,7 +200,7 @@ enum TokenSource {
 type TokenAsked {
   // The milliseconds it has.
   timeout_ms: Int
-  user: String = ""
+  user: String
 
   // For a person: the provider, this program's name there, what to ask, and a
   // token for a new one without logging in again ("" for none).

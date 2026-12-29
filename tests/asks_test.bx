@@ -130,7 +130,7 @@ fn test_how_the_server_finds() -> ! {
 fn test_each_one() -> ! {
   let kind = shared.number(0)
   let s = start(fn(d) => match d.names[0] {
-    "find", "aggregate" -> pretend.Say(cursor(9, "firstBatch", [numbered(1)]))
+    "find", "aggregate" -> pretend.Say(cursor(9, "firstBatch", d.has("comment") ? [] : [numbered(1)]))
     "getMore" -> kind.get() == 0 ? pretend.Say(cursor(0, "nextBatch", [numbered(2)])) : pretend.Say(pretend.fault(1, "broken", []))
     _ -> pretend.Usual
   })
@@ -145,7 +145,7 @@ fn test_each_one() -> ! {
   kind.set(1)
   assert(why(cafes.find(mongodb.all()).each(add)).contains("broken"))
   assert(why(cafes.aggregate(mongodb.pipeline()).each(add)).contains("broken"))
-  assert(failure_of(cafes.aggregate(mongodb.pipeline().limit(0)).first()).message == "it went well")
+  assert(failure_of(cafes.aggregate(mongodb.pipeline()).batch_size(0).skip_rules().comment("empty").first()).message.contains("broken"))
 
   // The function gives up: the cursor is closed.
   let _ = s.all()
@@ -182,6 +182,8 @@ fn test_one_document_and_its_change() -> ! {
 
 fn test_indexes_that_go() -> ! {
   let r = room([Doc().with("ok", 1)])
+  let _ = r.cafes.find_and_replace(mongodb.all(), Doc().with("a", 1))
+  assert_eq(r.asked(), '{"findAndModify":"cafes","query":{},"update":{"a":1}}')
   r.cafes.drop_index("city_1")
   assert_eq(r.asked(), '{"dropIndexes":"cafes","index":"city_1"}')
   r.cafes.drop_indexes()

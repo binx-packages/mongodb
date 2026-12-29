@@ -148,9 +148,6 @@ type Changes[T] {
       if self.source.closed and not self.lost {
         return NotFound("mongodb: the stream of changes is closed")
       }
-      if jobs.is_over(until) {
-        return jobs.out_of_time("waiting for a change")
-      }
     }
   }
 

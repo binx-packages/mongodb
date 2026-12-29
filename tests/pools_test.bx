@@ -283,3 +283,39 @@ fn test_behind_a_load_balancer() -> ! {
   c.close()
   s.stop()
 }
+
+// A cursor that is closed early, and a transaction that fails, give their
+// connection back.
+fn test_connections_that_come_back() -> ! {
+  let id = mongodb.ObjectId("507f1f77bcf86cd799439011")
+  let s = start(fn(d) => match d.names[0] {
+    "hello" -> pretend.Say(hello().with("serviceId", id))
+    "aggregate", "find" -> pretend.Say(pretend.cursor(9, "firstBatch", [Doc().with("a", 1)]))
+    "getMore" -> pretend.Say(pretend.cursor(0, "nextBatch", []))
+    "insert" -> (d.string("insert") ?? "") == "bad" ? pretend.Say(pretend.fault(112, "WriteConflict", ["TransientTransactionError"])) : pretend.Usual
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri("loadBalanced=true"))
+  let db = c.default_database()
+  var list = db.collection("cafes").aggregate(mongodb.pipeline()).cursor()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  assert_eq(pool.in_use.get(), 1)
+  list.close()
+  assert_eq(pool.in_use.get(), 0)
+
+  // The transaction's cursor uses the transaction's connection.
+  let one = c.session()
+  one.start()
+  let all = db.collection("cafes").in_session(one).find(mongodb.all()).all()
+  assert_eq(all.len(), 1)
+  assert_eq(pool.in_use.get(), 1)
+  let e = match db.collection("bad").in_session(one).insert(Doc()) {
+    ok(_) -> ""
+    err(e) -> e.fields["labels"] ?? ""
+  }
+  assert_eq(e, "TransientTransactionError")
+  assert_eq(pool.in_use.get(), 0)
+  one.close()
+  c.close()
+  s.stop()
+}

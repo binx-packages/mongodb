@@ -20,9 +20,6 @@ import connection.options.{Compressor}
 enum Act {
   Say(answer: Doc)
 
-  // The same with the flag "more to come", and then what's asked next.
-  SayMore(answer: Doc)
-
   // These bytes, whatever they are.
   Send(bytes: Bytes)
 
@@ -109,7 +106,7 @@ private fn listen(port: Int, ready: Channel[Int], heard: Channel[Doc], connectio
             let n = connections.add(1)
             spawn serve(links.Open(c), n, heard, act)
           }
-          none -> return
+          none -> {}
         }
       }
     }
@@ -176,7 +173,6 @@ private fn talk(c: Link, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) -> ! 
       heard.send(command)
     }
     var next = act(command)
-    var i = 0
     while true {
       match next {
         Usual -> next = Say(usual(command, n))
@@ -186,21 +182,12 @@ private fn talk(c: Link, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) -> ! 
           }
           break
         }
-        SayMore(d) -> {
-          // (The next answer is to this one.)
-          c.send(answer(d, i == 0 ? request : 7_000 + i, 2, how), 0, "a client")?
-          i += 1
-          next = act(command.with("again", i))
-        }
         Send(b) -> {
           c.send(b, 0, "a client")?
           break
         }
         Drop -> return
-        Hang -> {
-          time.sleep(60_000)
-          return
-        }
+        Hang -> next = Late(60_000, Doc())
         Late(ms, d) -> {
           time.sleep(ms)
           next = Say(d)

@@ -25,17 +25,6 @@ type Reply {
     int_in(fields.Spot(self.b, 3, self.at, self.end), name)
   }
 
-  fn string(self, name: String) -> String {
-    string_in(fields.Spot(self.b, 3, self.at, self.end), name)
-  }
-
-  fn has(self, name: String) -> Bool {
-    match self.spot(name) {
-      some(_) -> true
-      none -> false
-    }
-  }
-
   fn doc(self) -> Doc! {
     decode_at(self.b, self.at, self.limits)
   }
@@ -46,11 +35,6 @@ type Reply {
       some(s) -> return some_value(s, name)
       none -> return none
     }
-  }
-
-  // The bytes of the document alone.
-  fn bytes(self) -> Bytes {
-    self.b.slice(self.at, self.end)
   }
 }
 

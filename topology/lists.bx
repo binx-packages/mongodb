@@ -66,9 +66,6 @@ private fn listed(r: dns.Resolver, s: Settings) -> List[Host]! {
   let found = r.services(s.srv_service, "tcp", s.srv_name) catch e {
     return failed(s.srv_name, e.message)
   }
-  if found.len() == 0 {
-    return failed(s.srv_name, "DNS lists none")
-  }
   var out: List[Host] = []
   for t in found {
     let name = t.host.ends_with(".") ? t.host.slice(0, t.host.len() - 1) : t.host

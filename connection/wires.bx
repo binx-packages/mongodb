@@ -41,13 +41,6 @@ type Wire {
   numbers: shared.Number
   settings: Settings
 
-  // Sends a command and gives the answer, whatever it says.
-  fn ask(self, front: List[Byte], back: List[Byte], more: List[Sequence], deadline: Int) -> Reply! {
-    let request = self.next_request()
-    self.send(request, front, back, more, false, true, deadline)?
-    receive(self.link, request, deadline, self.address, self.limits)
-  }
-
   // The number of a message.
   fn next_request(self) -> Int {
     self.numbers.add(1) & 0x7FFF_FFFF
