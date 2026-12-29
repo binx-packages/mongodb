@@ -190,26 +190,25 @@ type Monitor {
     let s = self.base.settings
     var wire: Wire? = none
     while true {
+      wire = self.trip(wire) catch _ { none }
       time.sleep(s.heartbeat_ms)
-      let w = match wire {
-        some(w) -> w
-        none -> match meet(self.host, s, 0, 0, self.base.requests, Doc(), after(s.connect_ms)) {
-          ok(met) -> {
-            wire = met.wire
-            met.wire
-          }
-          err(_) -> continue
-        }
-      }
-      let begun = time.now_ns()
-      match self.answer(w, with_api(Doc().with(hello_name(s, w.server.hello_ok), 1), s), after(s.connect_ms)) {
-        ok(_) -> self.box.send(Trip(self.address, (time.now_ns() - begun) / 1000))
-        err(_) -> {
-          w.link.close()
-          wire = none
-        }
-      }
     }
+  }
+
+  // One round trip, on this connection or a new one: the connection comes back.
+  private fn trip(self, given: Wire?) -> Wire?! {
+    let s = self.base.settings
+    let w = match given {
+      some(w) -> w
+      none -> meet(self.host, s, 0, 0, self.base.requests, Doc(), after(s.connect_ms))?.wire
+    }
+    let begun = time.now_ns()
+    let _ = self.answer(w, with_api(Doc().with(hello_name(s, w.server.hello_ok), 1), s), after(s.connect_ms)) catch e {
+      w.link.close()
+      return e
+    }
+    self.box.send(Trip(self.address, (time.now_ns() - begun) / 1000))
+    w
   }
 }
 

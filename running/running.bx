@@ -10,7 +10,7 @@ import bson.ids
 import bson.reading.{decode}
 import bson.values.{Doc}
 import bson.writing.{Out}
-import connection.links.{sooner}
+import connection.links.{after}
 import connection.options.{Settings}
 import connection.replies.{
   Reply,
@@ -399,7 +399,7 @@ extend Engine {
 
   private fn exchange(self, job: Job, wire: Wire, end: List[Byte], answered: Bool, operation: Int) -> Reply! {
     let s = self.cluster.base.settings
-    let until = sooner(job.deadline, links.after(s.socket_ms))
+    let until = job.deadline > 0 ? job.deadline : after(s.socket_ms)
     let begun = time.now_ns()
     let request = wire.next_request()
     let secret = job.secret or is_secret(job.name)
@@ -689,8 +689,11 @@ private fn inside(given: Job, state: State) -> Job! {
   var job = given
   // What the collection prefers doesn't count: a transaction has one server.
   job.read = state.options.read
-  if job.reads and job.read.mode != options.Primary {
+  if (job.reads or job.yours) and job.read.mode != options.Primary {
     return Invalid("mongodb: a transaction reads from the primary")
+  }
+  if state.until > 0 and not ends(job.name) and (job.deadline == 0 or state.until < job.deadline) {
+    job.deadline = state.until
   }
   // Only a whole transaction is tried again, and its end.
   if not ends(job.name) {

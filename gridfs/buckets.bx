@@ -132,6 +132,13 @@ type Bucket {
     self.database.collection_of(self.options.name + ".chunks", Form(write_chunk, read_chunk))
   }
 
+  // One limit of time for everything that an operation asks.
+  private fn whole(self) -> Bucket {
+    var b = self
+    b.database.place = b.database.place.whole()
+    b
+  }
+
   // ================================================================ keeping
 
   // Keeps a file, and gives its id.
@@ -146,7 +153,12 @@ type Bucket {
   }
 
   // A file that arrives in parts: `write` each one, then `finish`.
+  // (A limit of time, `within`, is for all of it.)
   fn open_upload(self, name: String, o: FileOptions) -> Upload! {
+    self.whole().uploading(name, o)?
+  }
+
+  private fn uploading(self, name: String, o: FileOptions) -> Upload! {
     let size = o.chunk_bytes > 0 ? o.chunk_bytes : self.options.chunk_bytes
     if size < 1 or size > 16_000_000 {
       return Invalid("mongodb: the pieces of a file have 1 to 16,000,000 bytes, not {size}")
@@ -183,23 +195,26 @@ type Bucket {
 
   // Piece by piece, for a file that's too big for the memory.
   fn open_download(self, id: Valued) -> Download! {
-    self.reading(self.file(id)?, 0, -1)?
+    let b = self.whole()
+    b.reading(b.file(id)?, 0, -1)?
   }
 
   // Only the bytes from `from`, up to `to` (not itself; -1 for the end).
   fn open_part(self, id: Valued, from: Int, to: Int) -> Download! {
-    self.reading(self.file(id)?, from, to)?
+    let b = self.whole()
+    b.reading(b.file(id)?, from, to)?
   }
 
   fn open_named(self, name: String, revision: Int) -> Download! {
-    var q = self.files().find(equals("filename", name))
+    let b = self.whole()
+    var q = b.files().find(equals("filename", name))
     if revision < 0 {
       q = q.sort_down("uploadDate").skip(-revision - 1)
     } else {
       q = q.sort("uploadDate").skip(revision)
     }
     match q.first()? {
-      some(f) -> self.reading(f, 0, -1)?
+      some(f) -> b.reading(f, 0, -1)?
       none -> NotFound("mongodb: {self.options.name} has no revision {revision} of the file \"{name}\"")
     }
   }
@@ -259,8 +274,9 @@ type Bucket {
   }
 
   fn delete(self, id: Valued) -> ! {
-    let gone = self.files().delete(equals("_id", id))?
-    let _ = self.chunks().delete_all(equals("files_id", id))?
+    let b = self.whole()
+    let gone = b.files().delete(equals("_id", id))?
+    let _ = b.chunks().delete_all(equals("files_id", id))?
     if gone == 0 and not is_silent(self.database.place) {
       return NotFound("mongodb: {self.options.name} has no file {id.to_bson().text()}")
     }
@@ -269,20 +285,22 @@ type Bucket {
   // Every revision of a name.
   fn delete_named(self, name: String) -> ! {
     var all: List[Value] = []
-    for f in self.files().find(equals("filename", name)).only(["_id"]).all()? {
+    let b = self.whole()
+    for f in b.files().find(equals("filename", name)).only(["_id"]).all()? {
       all.push(f.id)
     }
     if all.len() == 0 {
       return NotFound("mongodb: {self.options.name} has no file \"{name}\"")
     }
-    let _ = self.files().delete_all(Filter().one_of("_id", all))?
-    let _ = self.chunks().delete_all(Filter().one_of("files_id", all))?
+    let _ = b.files().delete_all(Filter().one_of("_id", all))?
+    let _ = b.chunks().delete_all(Filter().one_of("files_id", all))?
   }
 
   // Deletes the bucket with every file.
   fn drop(self) -> ! {
-    self.files().drop()?
-    self.chunks().drop()?
+    let b = self.whole()
+    b.files().drop()?
+    b.chunks().drop()?
   }
 }
 
@@ -399,7 +417,10 @@ type Upload {
     }
     self.over = true
     self.rest = []
-    let _ = self.chunks.delete_all(equals("files_id", self.id))?
+    // (With time of its own: the limit may be over.)
+    var chunks = self.chunks
+    chunks.place.until = 0
+    let _ = chunks.delete_all(equals("files_id", self.id))?
   }
 }
 

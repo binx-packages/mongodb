@@ -1,0 +1,44 @@
+# Every push and pull request runs the package's tests with 100% coverage
+# required (test.sh): on Linux against real MongoDB servers in Docker, one job for
+# each version still supported, and on macOS against the pretend server alone.
+# Once a week too, so a new release of a server or of BinX that breaks something
+# shows up even when nothing here changed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * 2"
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "MongoDB 6.0", os: ubuntu-24.04, version: "6.0"}
+          - {name: "MongoDB 7.0", os: ubuntu-24.04, version: "7.0"}
+          - {name: "MongoDB 8.0", os: ubuntu-24.04, version: "8.0"}
+          - {name: "macOS", os: macos-15, version: ""}
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - if: matrix.version != ''
+        run: MONGO_VERSION=${{ matrix.version }} ./test.sh
+      - if: matrix.version == ''
+        run: MONGODB_SERVERS=no ./test.sh

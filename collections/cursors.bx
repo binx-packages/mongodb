@@ -124,7 +124,10 @@ type Source {
         // The connection is gone, and what it held with it.
         self.pin = none
         self.held = none
-        self.id = 0
+        // A server that's only slow still has the cursor.
+        if (e.fields["timeout"] ?? "") != "yes" or self.place.settings().load_balanced {
+          self.id = 0
+        }
       }
       match e.kind {
         // The server doesn't know the cursor any more.
@@ -226,6 +229,7 @@ type Source {
     var place = self.place
     place.comment = none
     place.extra = Doc()
+    place.until = 0
     if place.timeout_ms == 0 {
       // An answer that nobody waits for long.
       place.timeout_ms = 10_000

@@ -256,8 +256,7 @@ type Database {
 
   fn transaction_with[R](self, o: TransactionOptions, work: fn(Database) -> R!) -> R! {
     let s = session(self.place.engine, SessionOptions())?
-    let limit = self.place.timeout_ms > 0 ? self.place.timeout_ms : self.place.settings().transaction_ms
-    let got: R! = s.run(o, limit, fn(now) => work(self.in_session(now)))
+    let got: R! = s.run(o, self.place.timeout_ms, fn(now) => work(self.in_session(now)))
     s.close()
     return got
   }

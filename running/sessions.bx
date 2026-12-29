@@ -138,12 +138,15 @@ type TransactionOptions {
     - `causal`: an operation sees what this session read and wrote before, on
       any member. (Not writes that wait for no answer.)
     - `snapshot`: all reads see the data of one moment (MongoDB 5.0; no writes)
+    - `snapshot_time`: that moment, from `snapshot_time()` of another session;
+      0 for the moment of the first read
     - `transactions`: what its transactions use when they don't say
 */
 type SessionOptions {
   causal: Bool = true
   snapshot: Bool = false
   transactions: TransactionOptions = TransactionOptions()
+  snapshot_time: Int = 0
 }
 
 enum Stage {
@@ -170,6 +173,9 @@ type State {
   // another one needs to end it.
   address: String = ""
   recovery: Value? = none
+
+  // When all of the transaction must be over; 0 for no limit.
+  until: Int = 0
 
   // A commit that was sent already is sent again with more care.
   commits: Int = 0
@@ -290,7 +296,10 @@ fn session(engine: Engine, o: SessionOptions) -> Session! {
   if o.snapshot and o.transactions != TransactionOptions() {
     return Invalid("mongodb: a snapshot session has no transactions")
   }
+  if not o.snapshot and o.snapshot_time > 0 {
+    return Invalid("mongodb: only a snapshot session has a moment to read")
+  }
   let kept: shared.Table[Int, State] = shared.table()
-  kept.put(0, State(engine.borrow_session()))
+  kept.put(0, State(engine.borrow_session(), snapshot_time: o.snapshot_time))
   Session(engine, o, kept, channel())
 }

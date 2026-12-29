@@ -134,7 +134,7 @@ type Collection[T] {
     }
     b.docs = w
     let manner = o.manner()
-    var sum = send(self.place, b, manner, Sum())?
+    var sum = send(self.place.whole(), b, manner, Sum())?
     sum.written.ids = ids_of(w)
     finished(sum, n, o.report)
   }

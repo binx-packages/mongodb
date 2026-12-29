@@ -418,7 +418,10 @@ type Find[T] {
     if batches.tailable {
       batches.time = cursors.EachBatch
     }
-    let job = self.place.reading("find", a.command(self.place.collection, false)?)?
+    var job = self.place.reading("find", a.command(self.place.collection, false)?)?
+    // (The server counts its limit for the whole cursor: with one for each batch,
+    // only we count.)
+    job.tell_time = batches.time == cursors.WholeCursor or a.tail == TailableAwait
     Cursor(opened(self.place, job, batches)?, self.form)
   }
 
@@ -643,7 +646,11 @@ type Aggregate[T] {
 
   fn cursor(self) -> Cursor[T]! {
     var job = self.place.reading("aggregate", self.command()?)?
+    job.tell_time = self.asked.batches.time == cursors.WholeCursor
     if self.pipeline.writes() {
+      if self.asked.batches.time == cursors.EachBatch {
+        return Invalid("mongodb: a pipeline that writes has no batches to give a limit of time to")
+      }
       // (Before MongoDB 5.0 only the primary writes what a pipeline keeps.)
       if self.place.has_older(13) {
         job.read = ReadPreference()

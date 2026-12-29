@@ -200,8 +200,10 @@ type Changes[T] {
 
   private var fn ask(self, until: Int) -> ! {
     if self.lost {
-      self.go_on()?
-      return
+      self.go_on(until)?
+      if self.source.has() {
+        return
+      }
     }
     if self.source.closed {
       return
@@ -217,13 +219,17 @@ type Changes[T] {
         self.lost = true
         return e
       }
-      self.go_on()?
+      self.go_on(until)?
     }
   }
 
-  private var fn go_on(self) -> ! {
+  private var fn go_on(self, until: Int) -> ! {
     self.source.close()
-    self.source = begin(self.place, self.pipeline, self.resumed())?
+    // (Within the same limit as the question that failed.)
+    var place = self.place
+    place.until = until
+    self.source = begin(place, self.pipeline, self.resumed())?
+    self.source.place = self.place
     self.lost = false
   }
 

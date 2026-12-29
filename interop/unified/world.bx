@@ -5,6 +5,7 @@
 */
 
 import interop.unified.matching.{difference}
+import bson.bits.{bytes_from_hex}
 import connection.watching.{is_secret}
 import mongodb.{Doc, Value}
 import time
@@ -35,6 +36,9 @@ type World {
   streams: Map[String, mongodb.Changes[Doc]] = {}
   cursors: Map[String, mongodb.Cursor[Doc]] = {}
 
+  // Results that a test asked to keep.
+  kept: Map[String, Value] = {}
+
   // What was heard of each client.
   ears: Map[String, Channel[Doc]] = {}
   heard: Map[String, List[Doc]] = {}
@@ -63,6 +67,10 @@ type World {
           if o.has("writeConcern") {
             d = d.writes_with(concern_of(o))
           }
+          match o.int("timeoutMS") {
+            some(ms) -> d = d.within(ms)
+            none -> {}
+          }
           self.databases[id] = d
         }
         "collection" -> {
@@ -71,6 +79,10 @@ type World {
           let o = about.doc("collectionOptions") ?? Doc()
           if o.has("readConcern") {
             c = c.reads_at(level_of(o))
+          }
+          match o.int("timeoutMS") {
+            some(ms) -> c = c.within(ms)
+            none -> {}
           }
           if o.has("readPreference") {
             c = c.prefers(preference_of(o)?)
@@ -83,7 +95,15 @@ type World {
         "session" -> {
           let c = self.client(about.string("client") ?? "")?
           let o = about.doc("sessionOptions") ?? Doc()
-          let made = c.session_with(mongodb.SessionOptions(o.bool("causalConsistency") ?? true, o.bool("snapshot") ?? false, transaction_of(o.doc("defaultTransactionOptions") ?? Doc())?))?
+          if o.has("defaultTimeoutMS") {
+            return unknown("a session's own limit of time")
+          }
+          var how = mongodb.SessionOptions(o.bool("causalConsistency") ?? true, o.bool("snapshot") ?? false, transaction_of(o.doc("defaultTransactionOptions") ?? Doc())?)
+          match self.kept[o.string("snapshotTime") ?? ""] {
+            some(v) -> how.snapshot_time = moment_of(v)
+            none -> {}
+          }
+          let made = c.session_with(how)?
           self.sessions[id] = made
         }
         "bucket" -> self.buckets[id] = self.database(about.string("database") ?? "")?.files()
@@ -240,7 +260,7 @@ type World {
         }
         match op.get("expectResult") {
           some(want) -> {
-            let why = difference(want, v, name, true, self.ids())
+            let why = difference(self.filled(want), v, name, true, self.ids())
             if why != "" {
               return Failed(why)
             }
@@ -249,7 +269,7 @@ type World {
         }
         match op.string("saveResultAsEntity") {
           some(id) -> if not self.streams.has(id) and not self.cursors.has(id) {
-            return unknown("keeping a result")
+            self.kept[id] = v
           }
           none -> {}
         }
@@ -275,11 +295,37 @@ type World {
     Step(failed)
   }
 
+  // {"$$matchesEntity": "name"} is what was kept with that name.
+  fn filled(self, want: Value) -> Value {
+    match want.list() {
+      some(all) -> {
+        var out: List[Value] = []
+        for v in all {
+          out.push(self.filled(v))
+        }
+        return mongodb.Array(out)
+      }
+      none -> {}
+    }
+    let d = want.doc() ?? Doc()
+    if d.has("$$matchesEntity") {
+      return self.kept[d.string("$$matchesEntity") ?? ""] ?? mongodb.Null
+    }
+    if d.len() == 0 {
+      return want
+    }
+    var out = Doc()
+    for i in 0..d.len() {
+      out.put(d.names[i], self.filled(d.values[i]))
+    }
+    mongodb.Nested(out)
+  }
+
   private var fn act(self, op: Doc) -> Value! {
     let object = op.string("object") ?? ""
     let name = op.string("name") ?? ""
     let a = op.doc("arguments") ?? Doc()
-    for no in ["rawData", "querySettings", "timeoutMode", "timeoutMS", "cursorType"] {
+    for no in ["rawData", "querySettings"] {
       if a.has(no) {
         return unknown("the argument {no}")
       }
@@ -304,10 +350,31 @@ type World {
       none -> {}
     }
     match self.buckets[object] {
-      some(b) -> match name {
+      some(one) -> {
+        let b = in_time(one, a)
+        match name {
         "download" -> return b.download(a.get("id") ?? mongodb.Null)?.to_bson()
         "downloadByName" -> return b.download_named(a.string("filename") ?? "", a.int("revision") ?? -1)?.to_bson()
+        "delete" -> b.delete(a.get("id") ?? mongodb.Null)?
+        "deleteByName" -> b.delete_named(a.string("filename") ?? "")?
+        "rename" -> b.rename(a.get("id") ?? mongodb.Null, a.string("newFilename") ?? "")?
+        "renameByName" -> b.rename_all(a.string("filename") ?? "", a.string("newFilename") ?? "")?
+        "drop" -> b.drop()?
+        "upload" -> {
+          let data = bytes_from_hex((a.doc("source") ?? Doc()).string("$$hexBytes") ?? "") ?? "".to_bytes()
+          let o = mongodb.FileOptions(a.get("id"), a.doc("metadata"), a.int("chunkSizeBytes") ?? 0)
+          return b.upload_with(a.string("filename") ?? "", data, o)?
+        }
+        "find" -> {
+          var out: List[Doc] = []
+          for f in b.find(mongodb.raw_filter(a.doc("filter") ?? Doc())).all()? {
+            out.push(Doc().with("_id", f.id).with("filename", f.name).with("length", f.length))
+          }
+          return out.to_bson()
+        }
         _ -> return unknown("files: {name}")
+        }
+        return mongodb.Null
       }
       none -> {}
     }
@@ -467,13 +534,17 @@ type World {
   private var fn on_session(self, s: mongodb.Session, name: String, a: Doc) -> Value! {
     match name {
       "startTransaction" -> s.start_with(transaction_of(a)?)?
-      "commitTransaction" -> s.commit()?
-      "abortTransaction" -> s.abort()?
+      "commitTransaction" -> s.commit_until(until(a))?
+      "abortTransaction" -> s.abort_until(until(a))?
+      "getSnapshotTime" -> {
+        let at = s.snapshot_time()
+        return mongodb.Timestamp(at >> 32, at & 0xFFFF_FFFF)
+      }
       "endSession" -> s.close()
       "withTransaction" -> {
         let me = self
         let steps = docs(a, "callback")
-        s.run(transaction_of(a)?, 5_000, fn(_s) => me.inside(steps))?
+        s.run(transaction_of(a)?, a.int("timeoutMS") ?? s.engine.cluster.base.settings.timeout_ms, fn(_s) => me.inside(steps))?
       }
       _ -> return unknown("sessions: {name}")
     }
@@ -503,6 +574,10 @@ type World {
     }
     match a.get("comment") {
       some(v) -> c = c.comment(v)
+      none -> {}
+    }
+    match a.int("timeoutMS") {
+      some(ms) -> c = c.within(ms)
       none -> {}
     }
     match name {
@@ -557,10 +632,14 @@ type World {
     if a.has("readPreference") {
       d = d.prefers(preference_of(a)?)
     }
+    match a.int("timeoutMS") {
+      some(ms) -> d = d.within(ms)
+      none -> {}
+    }
     match name {
       "runCommand" -> mongodb.Nested(d.run(a.doc("command") ?? Doc())?)
       "runCursorCommand", "createCommandCursor" -> {
-        var c = d.run_cursor(a.doc("command") ?? Doc(), mongodb.Batches(size: a.int("batchSize") ?? 0, wait_ms: a.int("maxTimeMS") ?? 0))?
+        var c = d.run_cursor(a.doc("command") ?? Doc(), mongodb.Batches(size: a.int("batchSize") ?? 0, wait_ms: a.int("maxTimeMS") ?? 0, time: (a.string("timeoutMode") ?? "") == "iteration" ? mongodb.EachBatch : mongodb.WholeCursor))?
         if name == "createCommandCursor" {
           self.cursors[id] = c
           mongodb.Null
@@ -617,9 +696,11 @@ type World {
       some(v) -> c = c.comment(v)
       none -> {}
     }
-    match a.int("maxTimeMS") {
-      some(ms) -> c = c.within(ms)
-      none -> {}
+    for limit in ["maxTimeMS", "timeoutMS"] {
+      match a.int(limit) {
+        some(ms) -> c = c.within(ms)
+        none -> {}
+      }
     }
     let f = mongodb.raw_filter(a.doc("filter") ?? Doc())
     let manner = mongodb.BulkOptions(a.bool("ordered") ?? true, false, a.bool("bypassDocumentValidation") ?? false, a.doc("let") ?? Doc())
@@ -646,6 +727,15 @@ type World {
       "find" -> found(c.find(f), a).all()?.to_bson()
       "findOne" -> maybe(found(c.find(f), a).first()?)
       "countDocuments" -> mongodb.Int64(found(c.find(f), a).count()?)
+      "createFindCursor" -> {
+        let made = found(c.find(f), a).cursor()?
+        self.cursors[id] = made
+        mongodb.Null
+      }
+      "dropIndexes" -> {
+        c.drop_indexes()?
+        mongodb.Null
+      }
       "estimatedDocumentCount" -> mongodb.Int64(c.estimated_count()?)
       "distinct" -> mongodb.Array(found(c.find(f), a).distinct(a.string("fieldName") ?? "")?)
       "aggregate" -> asked(c.aggregate(pipeline_of(a)?), a)?.all()?.to_bson()
@@ -799,10 +889,33 @@ private fn find_and(d: Doc) -> mongodb.FindAndOptions {
 }
 
 private fn watch_of(d: Doc) -> mongodb.WatchOptions {
-  var o = mongodb.WatchOptions(expanded: d.bool("showExpandedEvents") ?? false, batch_size: d.int("batchSize") ?? 0)
+  var o = mongodb.WatchOptions(expanded: d.bool("showExpandedEvents") ?? false, batch_size: d.int("batchSize") ?? 0, wait_ms: d.int("maxAwaitTimeMS") ?? 0)
   o.full = mongodb.FullDocument.from(d.string("fullDocument") ?? "") catch _ { mongodb.OnlyChanges }
   o.before = mongodb.BeforeDocument.from(d.string("fullDocumentBeforeChange") ?? "") catch _ { mongodb.NotBefore }
   o
+}
+
+private fn until(a: Doc) -> Int {
+  match a.int("timeoutMS") {
+    some(ms) -> ms > 0 ? time.now_ms() + ms : 0
+    none -> 0
+  }
+}
+
+private fn moment_of(v: Value) -> Int {
+  match v {
+    Timestamp(seconds, count) -> seconds << 32 | count
+    _ -> 0
+  }
+}
+
+private fn in_time(b: mongodb.Bucket, a: Doc) -> mongodb.Bucket {
+  var out = b
+  match a.int("timeoutMS") {
+    some(ms) -> out.database = b.database.within(ms)
+    none -> {}
+  }
+  out
 }
 
 private fn found(given: mongodb.Find[Doc], a: Doc) -> mongodb.Find[Doc] {
@@ -820,6 +933,20 @@ private fn found(given: mongodb.Find[Doc], a: Doc) -> mongodb.Find[Doc] {
   }
   match a.bool("allowDiskUse") {
     some(on) -> f = f.allow_disk(on)
+    none -> {}
+  }
+  match a.string("cursorType") ?? "" {
+    "tailable" -> f = f.tail(mongodb.Tailable)
+    "tailableAwait" -> f = f.tail(mongodb.TailableAwait)
+    _ -> {}
+  }
+  match a.string("timeoutMode") ?? "" {
+    "iteration" -> f = f.time_for(mongodb.EachBatch)
+    "cursorLifetime" -> f = f.time_for(mongodb.WholeCursor)
+    _ -> {}
+  }
+  match a.int("maxAwaitTimeMS") {
+    some(ms) -> f = f.wait(ms)
     none -> {}
   }
   match a.get("hint") {
@@ -856,6 +983,9 @@ private fn found(given: mongodb.Find[Doc], a: Doc) -> mongodb.Find[Doc] {
 
 private fn asked(given: mongodb.Aggregate[Doc], a: Doc) -> mongodb.Aggregate[Doc]! {
   var g = given
+  if a.has("maxAwaitTimeMS") {
+    return unknown("waiting for an aggregation")
+  }
   match a.int("batchSize") {
     some(n) -> g = g.batch_size(n)
     none -> {}
@@ -863,6 +993,11 @@ private fn asked(given: mongodb.Aggregate[Doc], a: Doc) -> mongodb.Aggregate[Doc
   match a.bool("allowDiskUse") {
     some(on) -> g = g.allow_disk(on)
     none -> {}
+  }
+  match a.string("timeoutMode") ?? "" {
+    "iteration" -> g = g.time_for(mongodb.EachBatch)
+    "cursorLifetime" -> g = g.time_for(mongodb.WholeCursor)
+    _ -> {}
   }
   match a.doc("let") {
     some(l) -> g = g.variables(l)
@@ -976,6 +1111,9 @@ private fn wrong_failure(e: Error, want: Doc) -> String {
       "isClientError" -> if (v.bool() ?? false) != (code == "") {
         return "it should {v.text() == "true" ? "" : "not "}be a failure without the server"
       }
+      "isTimeoutError" -> if ((e.fields["timeout"] ?? "") == "yes") != (v.bool() ?? true) {
+        return "it should {(v.bool() ?? true) ? "" : "not "}say that the time was over"
+      }
       "errorContains" -> if not e.message.lower().contains(in_our_words((v.string() ?? "").lower())) {
         return "the words should have \"{v.string() ?? ""}\""
       }
@@ -1047,6 +1185,7 @@ private fn in_our_words(theirs: String) -> String {
     "cannot call aborttransaction after calling committransaction" -> "the transaction was committed: it can't be given up"
     "cannot call committransaction after calling aborttransaction" -> "the transaction was given up: it can't be committed"
     "transaction already in progress" -> "the session is in a transaction already"
+    "transactions are not supported in snapshot sessions" -> "a snapshot session has no transactions"
     "read preference in a transaction must be primary" -> "a transaction reads from the primary"
     "transactions do not support unacknowledged write concern" -> "a transaction can't use a write concern of \"0\""
     _ -> theirs

@@ -217,9 +217,10 @@ type Bulk[T] {
       return Invalid("mongodb: only a group over collections, `client.bulk_with(...)`, says what each write did")
     }
     let manner = self.options.manner()
+    let place = self.place.whole()
     var sum = Sum()
     for b in self.batches {
-      sum = writes.send(self.place, b, manner, sum)?
+      sum = writes.send(place, b, manner, sum)?
       match b.kind {
         Insert -> for v in writes.ids_of(b.docs) {
           sum.written.ids.push(v)
@@ -431,6 +432,7 @@ type ClientBulk {
     let m = most_of(self.place)?
     let room = m.message - 16_384 - names.bytes.len()
 
+    let place = self.place.whole()
     var sum = Sum()
     var first = 0
     var from = 0
@@ -440,7 +442,7 @@ type ClientBulk {
         last += 1
       }
       let end = self.ends[last - 1]
-      sum = self.send(first == 0 and last == n ? self.ops.bytes : self.ops.bytes.slice(from, end), names.bytes, first, sum) catch e {
+      sum = self.send(place, first == 0 and last == n ? self.ops.bytes : self.ops.bytes.slice(from, end), names.bytes, first, sum) catch e {
         return counted(e, sum.written)
       }
       if sum.written.errors.len() > 0 and self.options.ordered {
@@ -454,7 +456,7 @@ type ClientBulk {
     finished(sum, n, self.options.report)
   }
 
-  private fn send(self, ops: List[Byte], names: List[Byte], first: Int, given: Sum) -> Sum! {
+  private fn send(self, to: Place, ops: List[Byte], names: List[Byte], first: Int, given: Sum) -> Sum! {
     var sum = given
     let silent = is_silent(self.place)
     var w = command("bulkWrite", "")
@@ -468,7 +470,7 @@ type ClientBulk {
     if self.options.variables.len() > 0 {
       w.value("let", values.Nested(self.options.variables))
     }
-    var place = self.place
+    var place = to
     place.database = "admin"
     place.collection = ""
     var job = place.writing("bulkWrite", w)?

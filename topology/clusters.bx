@@ -33,6 +33,9 @@ type Cluster {
   private box: Channel[News]
   private closed: shared.Number
 
+  // The owner says here that it has ended.
+  private over: Channel[Bool]
+
   fn topology(self) -> Topology {
     self.known.peek(0) ?? Topology()
   }
@@ -176,6 +179,8 @@ type Cluster {
       for p in self.all_pools() {
         p.close()
       }
+      // (So that everything was told when this ends.)
+      let _ = self.over.receive_within(1000)
     }
   }
 
@@ -301,7 +306,8 @@ type Cluster {
             reply.send(true)
           }
           self.compare(t, unknown(t))
-    self.tell(watching.TopologyClosed, "", t.kind.text(), "", none)
+          self.tell(watching.TopologyClosed, "", t.kind.text(), "", none)
+          self.over.send(true)
           return
         }
       }
@@ -484,6 +490,7 @@ fn cluster(given: Settings) -> Cluster! {
     pools: shared.table(),
     box: channel(),
     closed: shared.number(0),
+    over: channel(1),
   )
   c.known.put(0, beginning(hosts, s.direct, s.load_balanced, s.replica_set))
   spawn c.own()

@@ -25,6 +25,9 @@ type Place {
   session: Session? = none
   comment: Value? = none
 
+  // When a larger operation, of which this is a part, must be over; 0 for none.
+  until: Int = 0
+
   // Fields that this package doesn't know, for every command.
   extra: Doc = Doc()
 
@@ -34,7 +37,14 @@ type Place {
 
   // When an operation that begins now must be over.
   fn deadline(self) -> Int {
-    after(self.timeout_ms)
+    self.until > 0 ? self.until : after(self.timeout_ms)
+  }
+
+  // For an operation of several commands: one limit of time for all of them.
+  fn whole(self) -> Place {
+    var p = self
+    p.until = self.deadline()
+    p
   }
 
   // "shop.cafes", for messages.

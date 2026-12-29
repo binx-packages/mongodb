@@ -20,6 +20,10 @@ extend Session {
   }
 
   fn start_with(self, given: TransactionOptions) -> ! {
+    self.start_until(given, 0)?
+  }
+
+  private fn start_until(self, given: TransactionOptions, until: Int) -> ! {
     let _ = self.state()?
     let o = self.completed(given)
     if self.settings.snapshot {
@@ -37,6 +41,7 @@ extend Session {
         var now = old
         now.stage = sessions.Starting
         now.options = o
+        now.until = until
         now.server.number += 1
         now.recovery = none
         now.commits = 0
@@ -71,6 +76,8 @@ extend Session {
     self.commit_until(0)?
   }
 
+  // `deadline`: in milliseconds since 1970; 0 for the limit of the transaction,
+  // or of the connection's settings.
   fn commit_until(self, deadline: Int) -> ! {
     let state = self.state()?
     match state.stage {
@@ -101,7 +108,8 @@ extend Session {
       some(t) -> w.value("recoveryToken", t)
       none -> {}
     }
-    if state.options.max_commit_ms > 0 and deadline == 0 {
+    let last = self.last_moment(state, deadline)
+    if state.options.max_commit_ms > 0 and last == 0 {
       w.int("maxTimeMS", state.options.max_commit_ms)
     }
     var write = state.options.write
@@ -111,8 +119,15 @@ extend Session {
       write.timeout_ms = write.timeout_ms == 0 ? 10_000 : write.timeout_ms
     }
     let _ = self.engine.run(
-      Job(name: "commitTransaction", database: "admin", front: w.bytes, write: write, retry: true, session: self, deadline: deadline),
+      Job(name: "commitTransaction", database: "admin", front: w.bytes, write: write, retry: true, session: self, deadline: last),
     )?
+  }
+
+  private fn last_moment(self, state: sessions.State, given: Int) -> Int {
+    if given > 0 or state.until > 0 {
+      return given > 0 ? given : state.until
+    }
+    after(self.engine.cluster.base.settings.timeout_ms)
   }
 
   // Forgets everything the transaction did.
@@ -141,7 +156,7 @@ extend Session {
     }
     // (A server that doesn't hear it gives the transaction up by itself.)
     let _ = self.engine.run(
-      Job(name: "abortTransaction", database: "admin", front: w.bytes, write: state.options.write, retry: true, session: self, deadline: deadline),
+      Job(name: "abortTransaction", database: "admin", front: w.bytes, write: state.options.write, retry: true, session: self, deadline: self.last_moment(state, deadline)),
     ) catch _ {
       self.unpin()
       return
@@ -153,20 +168,26 @@ extend Session {
     Runs `work` in a transaction and commits it. When another transaction was in
     the way, or a server went away, it all begins again: so `work` may run more
     than once, and whatever it does besides (an email, a file) may happen more
-    than once too. It gives up after `limit_ms`.
+    than once too.
+
+    `limit_ms` is for all of it, the operations of `work` too. With 0 they have no
+    limit but their own, and it begins again for `transaction_ms` of the
+    connection's settings: two minutes.
   */
   fn run[R](self, o: TransactionOptions, limit_ms: Int, work: fn(Session) -> R!) -> R! {
-    let deadline = after(limit_ms)
+    let until = after(limit_ms)
+    let deadline = limit_ms > 0 ? until : after(self.engine.cluster.base.settings.transaction_ms)
     var attempt = 0
     while true {
-      self.start_with(o)?
+      self.start_until(o, until)?
       attempt += 1
       // (Kept whole, so that `work` may also give nothing.)
       let got: R! = work(self)
       let failed = match got {
         err(e) -> {
           if self.in_transaction() {
-            self.abort() catch _ {}
+            // (With time of its own: the limit may be over.)
+            self.abort_until(after(limit_ms)) catch _ {}
           }
           e
         }
@@ -239,6 +260,13 @@ extend Session {
   fn last_time(self) -> Int {
     let state = self.state() catch _ { return 0 }
     state.last_time
+  }
+
+  // The moment that a snapshot session reads, for another session to read it too;
+  // 0 before its first read.
+  fn snapshot_time(self) -> Int {
+    let state = self.state() catch _ { return 0 }
+    state.snapshot_time
   }
 
   // The reads after this see at least what was there at that time.

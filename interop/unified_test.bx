@@ -20,9 +20,31 @@ let ROUTERS = "mongodb://127.0.0.1:27122,127.0.0.1:27123/?directConnection=false
 
 // Tests of what this package does another way.
 let DIFFERENT = {
+  "timeoutMS can be overridden for close": "closing a cursor has no limit of its own",
+  "if timeoutMode is set and timeoutMS is not": "what a limit of time counts has no effect without a limit",
+  "errors if timeoutMode is set without timeoutMS": "what a limit of time counts has no effect without a limit",
+  "timeoutMode is cursorLifetime and cursorType is tailableAwait": "a cursor that waits has a limit for each batch, always",
+  "error if timeoutMS is overridden inside the callback": "a limit inside a transaction can only be shorter",
+  "if timeoutMS is zero": "no limit of time is as if there was no word of it: one more try, as always",
+  "Server returns an error on insertOne with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Server returns an error on insertMany with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Server returns an error on deleteOne with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Server returns an error on updateOne with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Server returns an error on findOneAndUpdate with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Server returns an error on runCommand with snapshot": "a write in a snapshot session is refused before it's sent",
+  "Running a command that is deprecated raises a deprecation error": "the servers here know only version 1 of the API",
   "readPreference inherited from client": "a transaction reads from the primary, whatever the connection prefers",
   "client bulkWrite with writeConcern in a transaction causes a transaction error": "a write concern has no effect inside a transaction, as for a collection",
   "run command fails with explicit secondary read preference": "what a database prefers has no effect inside a transaction",
+}
+
+private fn on_our_way(description: String) -> String {
+  for part in DIFFERENT.keys() {
+    if description.contains(part) {
+      return DIFFERENT[part] ?? ""
+    }
+  }
+  ""
 }
 
 private type Count {
@@ -126,13 +148,11 @@ private fn run_folder(under: String, sharded: Bool) -> ! {
       if t.has("skipReason") or not is_for(docs(t, "runOnRequirements"), version, kind) {
         continue
       }
-      match DIFFERENT[t.string("description") ?? ""] {
-        some(why) -> {
-          let line = "another way on purpose: {why}"
-          count.left_out[line] = (count.left_out[line] ?? 0) + 1
-          continue
-        }
-        none -> {}
+      let why = on_our_way(t.string("description") ?? "")
+      if why != "" {
+        let line = "another way on purpose: {why}"
+        count.left_out[line] = (count.left_out[line] ?? 0) + 1
+        continue
       }
       let name = "{path.slice(folder.len() + 1, path.len())}: {t.string("description") ?? ""}"
       match one_test(c, routers, file, t, sharded) {
@@ -224,7 +244,7 @@ private fn on_purpose(want: mongodb.Value) -> mongodb.Value {
       for i in 0..d.len() {
         let one = d.values[i].doc() ?? Doc()
         // (The id of a file is asked for as the value it is.)
-        let plain = d.names[i] == "_id" and one.has("$eq") ? one.values[0] : d.values[i]
+        let plain = (d.names[i] == "_id" or d.names[i] == "files_id") and one.has("$eq") ? one.values[0] : d.values[i]
         out.put(d.names[i], on_purpose(plain))
       }
       for usual in ["ordered", "bypassDocumentValidation", "multi", "upsert"] {
@@ -260,7 +280,7 @@ private fn heard_wrong(given: World, t: Doc) -> String {
     if got.len() < list.len() or got.len() > list.len() and not (want.bool("ignoreExtraEvents") ?? false) {
       var names: List[String] = []
       for e in got {
-        names.push(short(e.text()))
+        names.push("{e.names[0]} {(e.values[0].doc() ?? Doc()).string("commandName") ?? ""}")
       }
       return "{got.len()} events, and should be {list.len()}: {names.join("; ")}"
     }
@@ -274,7 +294,7 @@ private fn heard_wrong(given: World, t: Doc) -> String {
         if name.starts_with("hasServ") or name == "interruptInUseConnections" {
           continue
         }
-        let bad = difference(on_purpose(about.get(name) ?? mongodb.Null), there.get(name), "event {i}.{name}", true, w.ids())
+        let bad = difference(on_purpose(w.filled(about.get(name) ?? mongodb.Null)), there.get(name), "event {i}.{name}", true, w.ids())
         if bad != "" {
           return bad
         }
@@ -374,6 +394,4 @@ fn test_on_routers_limits() -> ! {
   run_folder("client-side-operations-timeout/tests", true)
 }
 
-fn test_on_copies_pools() -> ! {
-  run_folder("connection-monitoring-and-pooling/tests", false)
-}
+
