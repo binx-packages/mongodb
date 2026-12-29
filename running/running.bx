@@ -1,0 +1,704 @@
+/*
+  running/running.bx: a command from its beginning to its answer: a session, a
+  server, a connection, and another try when the first one failed for a reason
+  that passes. An inner part of the mongodb package.
+*/
+
+import time
+import bson.bits.{no_bytes}
+import bson.ids
+import bson.reading.{decode}
+import bson.values.{Doc}
+import bson.writing.{Out}
+import connection.links.{sooner}
+import connection.options.{Settings}
+import connection.replies.{
+  Reply,
+  failure,
+  find_in,
+  has_label,
+  int_in,
+  of_code,
+  raised,
+  with_field,
+  with_label,
+}
+import connection.watching.{CommandDone, CommandStarted, is_secret}
+import connection.wires.{Wire}
+import documents.fields
+import login.logging_in.{again}
+import running.jobs.{Answer, Job, Terms, back, is_over, out_of_time, pause}
+import running.sessions.{Engine, Pin, ServerSession, State}
+import topology.descriptions
+import topology.pools.{Pool}
+import topology.topologies
+
+// What one operation carries from one try to the next.
+private type Trying {
+  held: ServerSession?
+  number: Int = 0
+  failed: List[String] = []
+  attempt: Int = 0
+  operation: Int
+}
+
+extend Engine {
+  // Runs a command: its answer, or why there's none. An answer with `ok: 1` can
+  // still say that some writes failed: whoever asked for them looks.
+  fn run(self, given: Job) -> Answer! {
+    var job = given
+    let s = self.cluster.base.settings
+    let answered = match job.write {
+      some(w) -> w.answered()
+      none -> true
+    }
+
+    match job.session {
+      some(session) -> {
+        let state = session.state()?
+        if not answered and not session.in_transaction() {
+          return Invalid("mongodb: a write that waits for no answer can't be in a session")
+        }
+        if session.in_transaction() {
+          job = inside(job, state)?
+        } else if session.settings.snapshot and not job.reads {
+          return Invalid("mongodb: a snapshot session only reads")
+        }
+      }
+      none -> {}
+    }
+
+    var t = Trying(held: job.held, operation: self.cluster.base.operations.add(1))
+    var allowed = job.deadline > 0 ? 1_000_000 : 1
+    var first: Error? = none
+
+    while true {
+      let e = match self.attempt(job, t, answered) {
+        ok(done) -> match done.failed {
+          none -> return done.answer
+          some(e) -> {
+            t = done.trying
+            e
+          }
+        }
+        err(e) -> e
+      }
+      let overload = has_label(e, "SystemOverloadedError")
+      if overload {
+        allowed = s.overload_retries
+      }
+      let last = match first {
+        // What the first try said is more useful than a second one that never
+        // got to write.
+        some(old) -> has_label(e, "NoWritesPerformed") or (e.fields["selection"] ?? "") == "yes" or (e.fields["cleared"] ?? "") == "yes" ? old : e
+        none -> e
+      }
+      first = last
+
+      t.attempt += 1
+      if t.attempt > allowed or not may_retry(job, e, s, t.number > 0) {
+        self.give_back(job, t.held)
+        return last
+      }
+      if overload {
+        let wait = pause(e, t.attempt)
+        if job.deadline > 0 and time.now_ms() + wait > job.deadline {
+          self.give_back(job, t.held)
+          return last
+        }
+        time.sleep(wait)
+      } else if is_over(job.deadline) {
+        self.give_back(job, t.held)
+        return with_field(last, "timeout", "yes")
+      }
+      s.hooks.said(watching.LogDebug, "{job.name} is tried again after: {e.message.replace("mongodb: ", "")}")
+      if not overload or s.overload_other_server {
+        t.failed.push(e.fields["address"] ?? "")
+      }
+      match job.session {
+        some(session) -> if job.name == "commitTransaction" or job.name == "abortTransaction" {
+          if self.cluster.topology().kind == topologies.Sharded {
+            session.unpin()
+          }
+          job = more_careful(job)
+        }
+        none -> {}
+      }
+    }
+  }
+
+  // A session that nobody holds goes back to the others.
+  private fn give_back(self, job: Job, held: ServerSession?) {
+    // (A cursor's session is the cursor's.)
+    match job.held {
+      some(_) -> return
+      none -> {}
+    }
+    match held {
+      some(h) -> self.return_session(h)
+      none -> {}
+    }
+  }
+
+  // ================================================================ one try
+
+  private fn attempt(self, job: Job, given: Trying, answered: Bool) -> Done! {
+    var t = given
+    let s = self.cluster.base.settings
+    let writes = not job.reads and not (job.yours and job.read.mode != options.Primary)
+
+    // The connection: the one that's held, or any of a good server.
+    var pin: Pin? = job.pin
+    var state: State? = none
+    match job.session {
+      some(session) -> {
+        state = session.state()?
+        if session.in_transaction() or job.name == "commitTransaction" or job.name == "abortTransaction" {
+          pin = session.pinned()
+        }
+      }
+      none -> {}
+    }
+    let place = match pin {
+      some(p) -> p
+      none -> {
+        let pool = self.pool_for(job, state, writes, t.failed) catch e {
+          return in_transaction_too(job, e)
+        }
+        let wire = pool.check_out(job.deadline) catch e {
+          self.cluster.trouble(pool, e, pool.generation_of(""), "")
+          let told = with_field(e, "address", pool.address)
+          // (Nothing was sent: a second try is safe.)
+          return Done(failed: in_transaction_too(job, told), trying: t, answer: nothing(pool))
+        }
+        Pin(pool, wire)
+      }
+    }
+    let wire = place.wire
+    let pool = place.pool
+    let server = wire.server
+    let topology = self.cluster.topology()
+
+    // The session.
+    let has_sessions = server.kind == descriptions.Balancer or (server.session_minutes ?? 0) > 0
+    let twice = job.retry and not job.reads and s.retry_writes and has_sessions and server.kind != descriptions.Standalone and answered
+    var terms = Terms(no_bytes(), 0)
+    match job.session {
+      some(session) -> {
+        let now = session.state()?
+        terms = Terms(now.server.id, 0, now, causal: session.settings.causal, snapshot: session.settings.snapshot)
+        let ending = job.name == "commitTransaction" or job.name == "abortTransaction"
+        if session.in_transaction() or ending {
+          terms.inside = true
+          terms.starts = now.stage == sessions.Starting and not ending
+          terms.number = now.server.number
+        } else if twice {
+          if t.number == 0 {
+            t.number = session.next_number()
+          }
+          terms.number = t.number
+        }
+      }
+      none -> if has_sessions and answered {
+        var held = match t.held {
+          some(h) -> h
+          none -> self.borrow_session()
+        }
+        if twice {
+          if t.number == 0 {
+            held.number += 1
+            t.number = held.number
+          }
+          terms.number = t.number
+        }
+        t.held = held
+        terms.id = held.id
+      }
+    }
+
+    // The time the server has: ours, without the way there and back.
+    var max_ms = 0
+    if job.deadline > 0 {
+      let known = topology.server(pool.address) ?? server
+      let left = job.deadline - time.now_ms() - known.least_trip_ms()
+      if left < 1 {
+        self.put_back(job, place, "", "")
+        return Done(failed: with_field(out_of_time(job.name), "address", pool.address), trying: t, answer: nothing(pool))
+      }
+      max_ms = job.tell_time ? left : 0
+    }
+
+    let end = back(self, job, server, topology.kind, terms, max_ms)
+    if terms.starts {
+      match job.session {
+        some(session) -> session.change(
+          fn(old) {
+            var now = old
+            now.stage = sessions.InProgress
+            now
+          },
+        )
+        none -> {}
+      }
+    }
+    let reply = self.exchange(job, wire, end, answered, t.operation) catch e {
+      // Half a conversation: the connection can't be used again, and nobody
+      // knows whether the server did it.
+      let told = with_field(e, "address", pool.address)
+      self.cluster.trouble(pool, told, wire.generation, server.service)
+      self.put_back(job, place, "error", "")
+      match t.held {
+        some(h) -> {
+          var spoiled = h
+          spoiled.dirty = true
+          t.held = spoiled
+        }
+        none -> {}
+      }
+      match job.session {
+        some(session) -> session.change(
+          fn(old) {
+            var now = old
+            now.server.dirty = true
+            now
+          },
+        )
+        none -> {}
+      }
+      return Done(failed: in_transaction_too(job, t.number > 0 ? with_label(told, "RetryableWriteError") : told), trying: t, answer: nothing(pool))
+    }
+
+    self.learn(job, reply)
+    let bad = self.verdict(job, reply, pool.address, t.number > 0)
+    match bad {
+      some(e) -> {
+        self.cluster.trouble(pool, e, wire.generation, server.service)
+        self.put_back(job, place, "", "")
+        return Done(failed: in_transaction_too(job, e), trying: t, answer: nothing(pool))
+      }
+      none -> {}
+    }
+
+    var answer = Answer(reply, pool.address, server)
+    if job.hold and has_cursor(reply) {
+      answer.held = t.held
+      if s.load_balanced {
+        match job.session {
+          some(session) -> if session.in_transaction() {
+            session.pin(place)
+            return Done(answer: answer, trying: t)
+          }
+          none -> {}
+        }
+        answer.pin = place
+        return Done(answer: answer, trying: t)
+      }
+    } else {
+      match t.held {
+        some(h) -> self.return_session(h)
+        none -> {}
+      }
+    }
+    self.put_back(job, place, "", pool.address)
+    Done(answer: answer, trying: t)
+  }
+
+  // The connection goes back, or stays with the transaction. `address`: where
+  // the transaction goes on, when it went well.
+  private fn put_back(self, job: Job, place: Pin, why: String, address: String) {
+    match job.session {
+      some(session) -> if session.in_transaction() and why == "" {
+        if self.cluster.base.settings.load_balanced {
+          session.pin(place)
+          return
+        }
+        if address != "" and self.cluster.topology().kind == topologies.Sharded {
+          session.change(
+            fn(old) {
+              var now = old
+              now.address = address
+              now
+            },
+          )
+        }
+      }
+      none -> {}
+    }
+    match job.pin {
+      some(_) -> if why == "" {
+        // The cursor has it still.
+        return
+      }
+      none -> {}
+    }
+    place.pool.check_in(place.wire, why)
+  }
+
+  private fn pool_for(self, job: Job, state: State?, writes: Bool, failed: List[String]) -> Pool! {
+    var address = job.at
+    match state {
+      some(s) -> if s.address != "" and s.stage != sessions.NoTransaction {
+        address = s.address
+      }
+      none -> {}
+    }
+    if address != "" {
+      match self.cluster.pool(address) {
+        some(p) -> return p
+        none -> if job.at != "" {
+          return Unavailable("mongodb: {address} isn't one of the servers any more", {"address": address})
+        }
+      }
+    }
+    self.cluster.choose(writes, job.read, failed, job.deadline)
+  }
+
+  // ================================================================ asking and hearing
+
+  private fn exchange(self, job: Job, wire: Wire, end: List[Byte], answered: Bool, operation: Int) -> Reply! {
+    let s = self.cluster.base.settings
+    let until = sooner(job.deadline, links.after(s.socket_ms))
+    let begun = time.now_ns()
+    let request = wire.next_request()
+    let secret = is_secret(job.name)
+    let told = s.hooks.commands()
+    if told {
+      self.started(job, wire, end, request, operation, secret)
+    }
+
+    wire.send(request, job.front, end, job.more, not answered, not secret, until) catch e {
+      if told {
+        self.ended(job, wire, request, operation, begun, none, e)
+      }
+      return e
+    }
+    if not answered {
+      if told {
+        self.ended(job, wire, request, operation, begun, none, none)
+      }
+      return silence()
+    }
+    let r = wire.receive(request, until) catch e {
+      if told {
+        self.ended(job, wire, request, operation, begun, none, e)
+      }
+      return e
+    }
+    if told {
+      self.ended(job, wire, request, operation, begun, r, failure(r, wire.address))
+    }
+
+    // The server wants to hear again who we are: then once more.
+    if (int_in(root(r), "code") ?? 0) == 391 and (int_in(root(r), "ok") ?? 0) != 1 {
+      again(wire, s, self.cluster.base.ring, self.cluster.base.ring.purse.token(), until)?
+      let second = wire.next_request()
+      wire.send(second, job.front, end, job.more, false, not secret, until)?
+      return wire.receive(second, until)?
+    }
+    r
+  }
+
+  private fn started(self, job: Job, wire: Wire, end: List[Byte], request: Int, operation: Int, secret: Bool) {
+    match self.cluster.base.settings.hooks.command_started {
+      some(f) -> {
+        let command = secret ? Doc() : shown(job, end)
+        f(CommandStarted(job.name, job.database, command, request, operation, wire.address, wire.id, wire.server.connection))
+      }
+      none -> {}
+    }
+  }
+
+  private fn ended(self, job: Job, wire: Wire, request: Int, operation: Int, begun: Int, r: Reply?, e: Error?) {
+    match self.cluster.base.settings.hooks.command_done {
+      some(f) -> {
+        let secret = is_secret(job.name)
+        var reply = Doc()
+        var failed = e
+        match e {
+          some(why) -> if secret {
+            let short = of_code((why.fields["code"] ?? "").to_int() ?? 0, why.fields["code_name"] ?? "", "{job.name} failed", wire.address)
+            failed = short
+          }
+          none -> match r {
+            some(answer) -> if not secret {
+              reply = answer.doc() catch _ { Doc() }
+            }
+            none -> {}
+          }
+        }
+        f(
+          CommandDone(
+            name: job.name,
+            database: job.database,
+            request: request,
+            operation: operation,
+            address: wire.address,
+            connection: wire.id,
+            server_connection: wire.server.connection,
+            microseconds: (time.now_ns() - begun) / 1000,
+            reply: reply,
+            failure: failed,
+          ),
+        )
+      }
+      none -> {}
+    }
+  }
+
+  // ================================================================ what an answer teaches
+
+  private fn learn(self, job: Job, r: Reply) {
+    let d = root(r)
+    match find_in(d, "$clusterTime") {
+      some(c) -> {
+        let value = moment_in(c, "clusterTime")
+        if value > 0 {
+          self.heard(value, c.b.slice(c.at, c.end))
+        }
+      }
+      none -> {}
+    }
+    match job.session {
+      some(session) -> {
+        let at = moment_in(d, "operationTime")
+        var seen = 0
+        if session.settings.snapshot {
+          seen = moment_in(d, "atClusterTime")
+          match find_in(d, "cursor") {
+            some(c) -> if seen == 0 {
+              seen = moment_in(c, "atClusterTime")
+            }
+            none -> {}
+          }
+        }
+        let token = r.value("recoveryToken") catch _ { none }
+        session.change(
+          fn(old) {
+            var now = old
+            if at > now.last_time {
+              now.last_time = at
+            }
+            if now.snapshot_time == 0 {
+              now.snapshot_time = seen
+            }
+            match token {
+              some(v) -> now.recovery = v
+              none -> {}
+            }
+            now
+          },
+        )
+      }
+      none -> {}
+    }
+  }
+
+  // Why an answer is a failure, with the labels that say what can be done.
+  private fn verdict(self, job: Job, r: Reply, address: String, numbered: Bool) -> Error? {
+    let d = root(r)
+    var e: Error = Failed("")
+    var bad = false
+    if (int_in(d, "ok") ?? 0) != 1 {
+      e = raised(d, address)
+      bad = true
+    } else {
+      match find_in(d, "writeConcernError") {
+        some(w) -> {
+          let wce = raised(w, address)
+          let code = int_in(w, "code") ?? 0
+          // A write that some members don't have yet was done: whoever asked
+          // for it is told with the result. A server that can't go on is
+          // another thing: the write is tried again.
+          let ending = job.name == "commitTransaction" or job.name == "abortTransaction"
+          if ending or (replies.is_transient(code) and numbered) {
+            e = wce
+            bad = true
+            for label in labels_of(d) {
+              e = with_label(e, label)
+            }
+          }
+        }
+        none -> {}
+      }
+    }
+    if not bad {
+      return none
+    }
+    match find_in(d, "topologyVersion") {
+      some(v) -> {
+        let id = (fields.id(find_in(v, "processId") ?? v, "") catch _ { ids.ObjectId() }).hex
+        e = with_field(with_field(e, "life", id), "changes", "{int_in(v, "counter") ?? -1}")
+      }
+      none -> {}
+    }
+    let code = (e.fields["code"] ?? "").to_int() ?? 0
+    if numbered and code != 134 and (replies.is_transient(code) or (e.fields["state"] ?? "") != "") {
+      e = with_label(e, "RetryableWriteError")
+    }
+    e
+  }
+}
+
+private type Done {
+  answer: Answer
+  trying: Trying
+  failed: Error? = none
+}
+
+private fn root(r: Reply) -> fields.Spot {
+  fields.Spot(r.b, 3, r.at, r.end)
+}
+
+private fn labels_of(d: fields.Spot) -> List[String] {
+  match find_in(d, "errorLabels") {
+    some(s) -> fields.strings(s, "errorLabels") catch []
+    none -> []
+  }
+}
+
+// A time of the cluster: seconds and a counter, as one number.
+private fn moment_in(d: fields.Spot, name: String) -> Int {
+  match find_in(d, name) {
+    some(s) -> s.kind == reading.TIMESTAMP ? s.b.int64_le(s.at) : 0
+    none -> 0
+  }
+}
+
+private fn has_cursor(r: Reply) -> Bool {
+  match r.spot("cursor") {
+    some(c) -> (int_in(c, "id") ?? 0) != 0
+    none -> false
+  }
+}
+
+// What stands for the answer of a write that waits for none.
+fn silence() -> Reply {
+  var w = Out()
+  let at = w.open()
+  w.int("ok", 1)
+  w.close(at)
+  let b = w.bytes.to_bytes()
+  Reply(b, 0, b.len())
+}
+
+private fn nothing(pool: Pool) -> Answer {
+  Answer(silence(), pool.address, descriptions.Server(pool.address))
+}
+
+// A command as a document, for who is told of it.
+private fn shown(job: Job, end: List[Byte]) -> Doc {
+  var w = Out()
+  let at = w.open()
+  w.bytes.append(job.front)
+  w.bytes.append(end)
+  w.close(at)
+  var d = decode(w.bytes.to_bytes()) catch _ { Doc() }
+  for s in job.more {
+    var list = Out()
+    let start = list.open()
+    let b = s.docs.to_bytes()
+    var from = 0
+    var i = 0
+    while from + 4 <= b.len() {
+      let size = b.int32_le(from)
+      list.item(3, i)
+      list.bytes.append(b.slice(from, from + size))
+      from += size
+      i += 1
+    }
+    list.close(start)
+    var whole = Out()
+    let top = whole.open()
+    whole.known(4, s.name)
+    whole.bytes.append(list.bytes)
+    whole.close(top)
+    d = d.merged(decode(whole.bytes.to_bytes()) catch _ { Doc() })
+  }
+  d
+}
+
+// ================================================================ inside a transaction
+
+private fn inside(given: Job, state: State) -> Job! {
+  var job = given
+  let theirs = state.options.read
+  if job.reads and job.read.mode != options.Primary and job.read != theirs {
+    return Invalid("mongodb: a transaction reads from the primary")
+  }
+  if theirs.mode != options.Primary {
+    return Invalid("mongodb: a transaction reads from the primary")
+  }
+  job.read = theirs
+  // Only a whole transaction is tried again, and its end.
+  if job.name != "commitTransaction" and job.name != "abortTransaction" {
+    job.retry = false
+  }
+  job
+}
+
+// A commit or an abort that's sent again: the first one may have been done, and
+// this one waits until most members know it.
+private fn more_careful(given: Job) -> Job {
+  var job = given
+  if job.name == "commitTransaction" {
+    var c = job.write ?? options.WriteConcern()
+    c.w = "majority"
+    if c.timeout_ms == 0 {
+      c.timeout_ms = 10_000
+    }
+    job.write = c
+  }
+  job
+}
+
+// The labels that a failure has in a transaction: whoever runs it knows by them
+// whether to begin again.
+private fn in_transaction_too(job: Job, given: Error) -> Error {
+  match job.session {
+    none -> given
+    some(session) -> {
+      let network = (given.fields["network"] ?? "") == "yes" or (given.fields["selection"] ?? "") == "yes"
+      if job.name == "commitTransaction" {
+        let code = (given.fields["code"] ?? "").to_int() ?? 0
+        let unknown = network or has_label(given, "RetryableWriteError") or code == 50 or code == 64 or replies.is_transient(code)
+        return unknown ? with_label(replies.without_label(given, "TransientTransactionError"), "UnknownTransactionCommitResult") : given
+      }
+      if not session.in_transaction() {
+        return given
+      }
+      let e = network ? with_label(given, "TransientTransactionError") : given
+      if has_label(e, "TransientTransactionError") {
+        session.unpin()
+      }
+      e
+    }
+  }
+}
+
+// ================================================================ once more?
+
+private fn may_retry(job: Job, e: Error, s: Settings, numbered: Bool) -> Bool {
+  if has_label(e, "SystemOverloadedError") and has_label(e, "RetryableError") {
+    return if job.yours {
+      s.retry_reads and s.retry_writes
+    } else {
+      job.reads ? s.retry_reads : s.retry_writes
+    }
+  }
+  if not job.retry or (e.fields["login"] ?? "") == "yes" or (e.fields["selection"] ?? "") == "yes" {
+    return false
+  }
+  let code = (e.fields["code"] ?? "").to_int() ?? 0
+  let passing = (e.fields["network"] ?? "") == "yes" or (e.fields["state"] ?? "") != "" or replies.is_transient(code)
+  if job.reads {
+    return s.retry_reads and passing
+  }
+  if not s.retry_writes {
+    return job.name == "commitTransaction" or job.name == "abortTransaction" ? passing : false
+  }
+  // A connection that couldn't be had: nothing was sent.
+  if (e.fields["cleared"] ?? "") == "yes" or (e.fields["opening"] ?? "") == "yes" {
+    return passing
+  }
+  has_label(e, "RetryableWriteError") and (numbered or job.name == "commitTransaction" or job.name == "abortTransaction") or (job.name == "commitTransaction" or job.name == "abortTransaction") and passing
+}

@@ -1,0 +1,235 @@
+/*
+  running/jobs.bx: one command, and all that goes with it to a server: the
+  session, the concerns, the time that's left. An inner part of the mongodb
+  package.
+*/
+
+import math
+import time
+import bson.reading.{TIMESTAMP}
+import bson.values.{Doc}
+import bson.writing.{Out}
+import connection.links.{after}
+import connection.messages.{Sequence}
+import connection.options.{ReadPreference, ServerApi, WriteConcern}
+import connection.replies.{Reply}
+import running.sessions.{Engine, Pin, ServerSession, Session, State}
+import topology.descriptions.{Server}
+import topology.topologies.{TopologyKind}
+
+type Job {
+  // The command's name, and where it runs.
+  name: String
+  database: String
+  collection: String = ""
+
+  // Its fields in BSON, and the documents beside it.
+  front: List[Byte] = []
+  more: List[Sequence] = []
+
+  // A read goes to the server that `read` says, with this level; a write goes to
+  // one that takes writes.
+  reads: Bool = false
+  read: ReadPreference = ReadPreference()
+  level: String = ""
+
+  // none: the command takes no write concern.
+  write: WriteConcern? = none
+
+  // Whether it may be tried a second time.
+  retry: Bool = false
+
+  // A command of yours: nobody knows what it does.
+  yours: Bool = false
+  session: Session? = none
+
+  // When the whole operation must be over; 0 for no limit.
+  deadline: Int = 0
+
+  // Whether the server is told how long it has.
+  tell_time: Bool = true
+
+  // For what a cursor asks: its server, its connection behind a balancer, and
+  // its session.
+  at: String = ""
+  pin: Pin? = none
+  held: ServerSession? = none
+
+  // The session (and the connection) come back with the answer, for a cursor.
+  hold: Bool = false
+}
+
+type Answer {
+  reply: Reply
+  address: String
+  server: Server
+  held: ServerSession? = none
+  pin: Pin? = none
+}
+
+// What a try is sent with, besides the command.
+type Terms {
+  id: Bytes
+  number: Int
+  state: State? = none
+  starts: Bool = false
+  inside: Bool = false
+  causal: Bool = false
+  snapshot: Bool = false
+}
+
+// ================================================================ the fields that every command has
+
+// The end of a command's document, for one server.
+fn back(engine: Engine, job: Job, server: Server, kind: TopologyKind, terms: Terms, max_ms: Int) -> List[Byte] {
+  var w = Out()
+  if max_ms > 0 {
+    w.int("maxTimeMS", max_ms)
+  }
+  if terms.id.len() > 0 {
+    w.raw("lsid", terms.id)
+  }
+  if terms.number > 0 {
+    w.long("txnNumber", terms.number)
+  }
+  if terms.inside {
+    if terms.starts {
+      w.bool("startTransaction", true)
+    }
+    w.bool("autocommit", false)
+  }
+  w = with_level(w, job, server, terms)
+  match job.write {
+    some(c) -> if not c.is_default() and (not terms.inside or ends(job.name)) {
+      // (With a limit for the whole operation, that's the limit.)
+      var concern = c
+      if job.deadline > 0 {
+        concern.timeout_ms = 0
+      }
+      if not concern.is_default() {
+        w.value("writeConcern", values.Nested(concern.as_doc()))
+      }
+    }
+    none -> {}
+  }
+  if server.kind != descriptions.Standalone {
+    match engine.time_now() {
+      some(c) -> w.raw("$clusterTime", c.raw)
+      none -> {}
+    }
+  }
+  w.string("$db", job.database)
+  w = with_preference(w, job, server, kind)
+  match engine.cluster.base.settings.api {
+    some(api) -> w = with_api(w, api)
+    none -> {}
+  }
+  w.bytes
+}
+
+private fn ends(name: String) -> Bool {
+  name == "commitTransaction" or name == "abortTransaction"
+}
+
+private fn with_api(given: Out, api: ServerApi) -> Out {
+  var w = given
+  w.string("apiVersion", api.version)
+  if api.strict {
+    w.bool("apiStrict", true)
+  }
+  if api.deprecation_errors {
+    w.bool("apiDeprecationErrors", true)
+  }
+  w
+}
+
+private fn with_level(given: Out, job: Job, server: Server, terms: Terms) -> Out {
+  var w = given
+  // In a transaction only its first command says it.
+  if terms.inside and not terms.starts or not terms.inside and not job.reads {
+    return w
+  }
+  var level = job.level
+  var since = 0
+  var moment = 0
+  match terms.state {
+    some(s) -> {
+      if terms.inside {
+        level = s.options.level == options.ServerDefault ? job.level : s.options.level.text()
+      }
+      if terms.snapshot {
+        level = "snapshot"
+        moment = s.snapshot_time
+      } else if terms.causal and server.kind != descriptions.Standalone {
+        since = s.last_time
+      }
+    }
+    none -> {}
+  }
+  if level == "" and since == 0 {
+    return w
+  }
+  w.known(0x03, "readConcern")
+  let at = w.open()
+  if level != "" {
+    w.string("level", level)
+  }
+  if since > 0 {
+    w.known(TIMESTAMP, "afterClusterTime")
+    w.int64(since)
+  }
+  if moment > 0 {
+    w.known(TIMESTAMP, "atClusterTime")
+    w.int64(moment)
+  }
+  w.close(at)
+  w
+}
+
+// A member that isn't the primary answers only when it's asked for: that's
+// what this says. A router reads it to choose a member.
+private fn with_preference(given: Out, job: Job, server: Server, kind: TopologyKind) -> Out {
+  var w = given
+  match server.kind {
+    Mongos, Balancer -> if job.reads and job.read != ReadPreference() {
+      w.value("$readPreference", values.Nested(job.read.as_doc()))
+    }
+    Standalone -> {}
+    _ -> {
+      if kind == topologies.Single and (not job.reads or job.read.mode == options.Primary) {
+        w.value("$readPreference", values.Nested(Doc().with("mode", "primaryPreferred")))
+      } else if job.reads and job.read.mode != options.Primary {
+        w.value("$readPreference", values.Nested(job.read.as_doc()))
+      }
+    }
+  }
+  w
+}
+
+// ================================================================ time
+
+fn is_over(deadline: Int) -> Bool {
+  deadline > 0 and time.now_ms() >= deadline
+}
+
+fn out_of_time(what: String) -> Error {
+  Unavailable("mongodb: {what} took longer than its limit", {"timeout": "yes"})
+}
+
+// A pause before the next try of an overloaded server: random, and longer each
+// time.
+fn pause(e: Error, attempt: Int) -> Int {
+  let base = (e.fields["backoff_ms"] ?? "").to_int() ?? 100
+  var most = base
+  for _ in 0..attempt {
+    if most < 10_000 {
+      most = most * 2
+    }
+  }
+  math.random_int(0, (most > 10_000 ? 10_000 : most) + 1)
+}
+
+// The earlier of a handle's limit and the operation's own.
+fn deadline_of(ms: Int) -> Int {
+  after(ms)
+}

@@ -1,0 +1,254 @@
+/*
+  running/sessions.bx: sessions: what the servers remember of a chain of
+  operations, for writes that can be tried twice, for reading one's own writes,
+  and for transactions. An inner part of the mongodb package.
+*/
+
+import crypto
+import shared
+import time
+import bson.bits.{no_bytes}
+import bson.values.{Doc, Value}
+import connection.options.{ReadLevel, ReadPreference, WriteConcern}
+import connection.wires.{Wire}
+import topology.clusters.{Cluster}
+import topology.pools.{Pool}
+
+// What everything a client does goes through.
+type Engine {
+  cluster: Cluster
+
+  // Sessions of the servers that nobody uses now.
+  free: Channel[ServerSession]
+
+  // The newest time that any server told, under the key 0: servers of a cluster
+  // learn it from us.
+  clock: shared.Table[Int, Clock]
+
+  // The newest time as BSON; none when no server told any.
+  fn time_now(self) -> Clock? {
+    self.clock.peek(0)
+  }
+
+  fn heard(self, value: Int, raw: Bytes) {
+    let old = match self.clock.peek(0) {
+      some(c) -> c.value
+      none -> -1
+    }
+    if value > old {
+      self.clock.put(0, Clock(value, raw))
+    }
+  }
+
+  // ---------------------------------------------------------------- the servers' sessions
+
+  fn borrow_session(self) -> ServerSession {
+    let minutes = self.cluster.topology().session_minutes() ?? 30
+    while true {
+      match self.free.receive_within(0).value() {
+        some(s) -> if time.now_ms() - s.used_ms < (minutes - 1) * 60_000 {
+          return s
+        }
+        none -> return new_session()
+      }
+    }
+  }
+
+  // (One that a lost connection may have left busy isn't used again.)
+  fn return_session(self, s: ServerSession) {
+    if not s.dirty {
+      var back = s
+      back.used_ms = time.now_ms()
+      self.free.send(back)
+    }
+  }
+}
+
+type Clock {
+  value: Int
+  raw: Bytes
+}
+
+type ServerSession {
+  // {"id": UUID}, in BSON.
+  id: Bytes
+
+  // The last number given to a write or a transaction.
+  number: Int = 0
+  used_ms: Int = 0
+  dirty: Bool = false
+}
+
+private fn new_session() -> ServerSession {
+  var b = crypto.random_bytes(16).to_list()
+  b[6] = b[6] & 0x0F | 0x40
+  b[8] = b[8] & 0x3F | 0x80
+  let id = Doc().with("id", values.Binary(b.to_bytes(), 4)).to_bytes() catch _ { no_bytes() }
+  ServerSession(id)
+}
+
+// ================================================================ sessions of yours
+
+/*
+  What a transaction reads and how it's written.
+
+    - `level`: "snapshot" sees everything as it was at one moment
+    - `write`: when the commit counts as done
+    - `read`: a transaction reads from the primary
+    - `max_commit_ms`: how long the commit may take on the server; 0 for the
+      server's limit
+*/
+type TransactionOptions {
+  level: ReadLevel = "default"
+  write: WriteConcern = WriteConcern()
+  read: ReadPreference = ReadPreference()
+  max_commit_ms: Int = 0
+}
+
+/*
+  A session's settings.
+
+    - `causal`: a read sees the writes that this session did before, on any
+      member
+    - `snapshot`: all reads see the data of one moment (MongoDB 5.0; no writes)
+    - `transactions`: what its transactions use when they don't say
+*/
+type SessionOptions {
+  causal: Bool = true
+  snapshot: Bool = false
+  transactions: TransactionOptions = TransactionOptions()
+}
+
+enum Stage {
+  NoTransaction
+  Starting
+  InProgress
+  Committed
+  Aborted
+}
+
+// What changes in a session. All the handles of it share one.
+type State {
+  server: ServerSession
+
+  // The time of its last operation, for the reads after it; 0 for none.
+  last_time: Int = 0
+
+  // The moment that a snapshot session reads; 0 before its first read.
+  snapshot_time: Int = 0
+  stage: Stage = NoTransaction
+  options: TransactionOptions = TransactionOptions()
+
+  // The router that a transaction of a sharded cluster goes through, and what
+  // another one needs to end it.
+  address: String = ""
+  recovery: Value? = none
+
+  // A commit that was sent already is sent again with more care.
+  commits: Int = 0
+  ended: Bool = false
+}
+
+// A connection that stays with a transaction or a cursor, behind a load
+// balancer.
+type Pin {
+  pool: Pool
+  wire: Wire
+
+  fn release(self) {
+    self.pool.check_in(self.wire, "")
+  }
+}
+
+type Session {
+  engine: Engine
+  settings: SessionOptions
+  kept: shared.Table[Int, State]
+  pins: Channel[Pin]
+
+  fn state(self) -> State! {
+    match self.kept.get(0) {
+      some(s) -> {
+        if s.ended {
+          return Invalid("mongodb: the session is closed")
+        }
+        s
+      }
+      none -> return Invalid("mongodb: the session is closed")
+    }
+  }
+
+  fn change(self, how: fn(State) -> State) {
+    let _ = self.kept.update(
+      0,
+      fn(now) => match now {
+        some(s) -> how(s)
+        none -> none
+      },
+    )
+  }
+
+  // The number of the next write that can be tried twice.
+  fn next_number(self) -> Int {
+    let now = self.kept.update(
+      0,
+      fn(old) => match old {
+        some(s) -> numbered(s)
+        none -> none
+      },
+    )
+    match now {
+      some(s) -> s.server.number
+      none -> 1
+    }
+  }
+
+  fn in_transaction(self) -> Bool {
+    match self.kept.peek(0) {
+      some(s) -> match s.stage {
+        Starting, InProgress -> true
+        _ -> false
+      }
+      none -> false
+    }
+  }
+
+  // The connection it holds, if it does. (Whoever takes it gives it back with
+  // `pin`.)
+  fn pinned(self) -> Pin? {
+    self.pins.receive_within(0).value()
+  }
+
+  fn pin(self, p: Pin) {
+    self.pins.send(p)
+  }
+
+  fn unpin(self) {
+    match self.pinned() {
+      some(p) -> p.release()
+      none -> {}
+    }
+    self.change(
+      fn(s) {
+        var now = s
+        now.address = ""
+        now
+      },
+    )
+  }
+}
+
+private fn numbered(s: State) -> State {
+  var now = s
+  now.server.number += 1
+  now
+}
+
+fn session(engine: Engine, o: SessionOptions) -> Session! {
+  if o.snapshot and o.transactions != TransactionOptions() {
+    return Invalid("mongodb: a snapshot session has no transactions")
+  }
+  let kept: shared.Table[Int, State] = shared.table()
+  kept.put(0, State(engine.borrow_session()))
+  Session(engine, o, kept, channel())
+}
