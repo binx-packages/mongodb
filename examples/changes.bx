@@ -1,0 +1,42 @@
+/*
+  examples/changes.bx: following what changes in a collection, and going on where
+  it stopped. It needs a replica set.
+
+    MONGO_URI="mongodb://localhost:27017/?replicaSet=rs0" binx run changes.bx
+*/
+
+import env
+import mongodb.{Doc}
+import time
+
+fn write(cafes: mongodb.Collection[Doc]) {
+  time.sleep(200)
+  let _ = cafes.insert(Doc().with("_id", 1).with("name", "Le Matin").with("seats", 40)) catch _ { mongodb.Null }
+  let _ = cafes.update(mongodb.equals("_id", 1), mongodb.set("seats", 44)) catch _ { mongodb.Updated() }
+  let _ = cafes.delete(mongodb.equals("_id", 1)) catch _ { 0 }
+}
+
+fn main() -> ! {
+  let client = mongodb.connect(env.get("MONGO_URI") ?? "mongodb://localhost:27017")
+  let cafes = client.database("shop")?.collection("example_changes")
+
+  // The whole document with every update, not only what changed.
+  var stream = cafes.watch_with(mongodb.pipeline(), mongodb.WatchOptions(full: "updateLookup"))
+  spawn write(cafes)
+
+  for _ in 0..2 {
+    let change = stream.next()
+    print("{change.kind}: {(change.document ?? Doc()).text()}")
+  }
+
+  // Keep the token, and a program that starts later misses nothing.
+  let token = stream.resume_token()
+  stream.close()
+  var later = cafes.watch_with(mongodb.pipeline(), mongodb.WatchOptions(after: token))
+  let change = later.next()
+  print("{change.kind}: {change.key.text()}")
+  later.close()
+
+  cafes.drop()?
+  client.close()
+}

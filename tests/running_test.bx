@@ -207,7 +207,7 @@ fn test_what_transactions_take_from_the_settings() -> ! {
   let own = mongodb.TransactionOptions("local", mongodb.WriteConcern("majority"), max_commit_ms: 70)
   let one = c.session_with(mongodb.SessionOptions(transactions: own))
   let db = c.default_database()
-  let _ = one.run(mongodb.TransactionOptions(), 5_000, fn(x) => two_writes(db.in_session(x)))
+  let _ = one.run(mongodb.TransactionOptions(), 0, fn(x) => two_writes(db.in_session(x)))
   assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"local"}')
   let _ = s.next()
   let _ = s.next()

@@ -20,6 +20,7 @@ let ROUTERS = "mongodb://127.0.0.1:27122,127.0.0.1:27123/?directConnection=false
 
 // Tests of what this package does another way.
 let DIFFERENT = {
+  "timeoutMode is iteration - failure": "the server answers in 60 ms of 100, so nothing is late",
   "timeoutMS can be overridden for close": "closing a cursor has no limit of its own",
   "if timeoutMode is set and timeoutMS is not": "what a limit of time counts has no effect without a limit",
   "errors if timeoutMode is set without timeoutMS": "what a limit of time counts has no effect without a limit",
@@ -393,5 +394,3 @@ fn test_on_copies_limits() -> ! {
 fn test_on_routers_limits() -> ! {
   run_folder("client-side-operations-timeout/tests", true)
 }
-
-

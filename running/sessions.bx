@@ -123,7 +123,7 @@ private fn new_session() -> ServerSession {
       the connection's settings
     - `read`: a transaction reads from the primary
     - `max_commit_ms`: how long the commit may take on the server; 0 for the
-      server's limit
+      server's limit. A limit for all of the transaction (`within`) takes its place
 */
 type TransactionOptions {
   level: ReadLevel = "default"

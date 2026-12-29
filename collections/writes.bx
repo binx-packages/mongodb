@@ -398,7 +398,6 @@ fn an_error(d: fields.Spot, index: Int) -> WriteError {
   )
 }
 
-
 // The ids of the documents that were written to insert.
 fn ids_of(w: Out) -> List[Value] {
   let b = w.bytes.to_bytes()

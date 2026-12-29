@@ -139,7 +139,7 @@ fn test_indexes() -> ! {
   c.drop_indexes()
   assert_eq(c.indexes()?.len(), 1)
   assert_eq(clean("no_such")?.indexes()?.len(), 0)
-  c.drop_index("nothing") catch NotFound { }
+  c.drop_index("nothing") catch NotFound {}
   let _ = c.create_index(mongodb.Index()) catch Invalid { "" }
 }
 
@@ -190,7 +190,7 @@ fn test_files() -> ! {
     assert_eq(e.message, "mongodb: menus has no file \"mine\"")
     data
   }
-  files.delete("mine") catch NotFound { }
+  files.delete("mine") catch NotFound {}
 }
 
 fn test_databases() -> ! {

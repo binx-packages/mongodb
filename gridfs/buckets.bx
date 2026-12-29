@@ -148,8 +148,14 @@ type Bucket {
 
   fn upload_with(self, name: String, data: Bytes, o: FileOptions) -> Value! {
     var up = self.open_upload(name, o)?
-    up.write(data)?
-    up.finish()?
+    up.write(data) catch e {
+      up.abort() catch _ {}
+      return e
+    }
+    up.finish() catch e {
+      up.abort() catch _ {}
+      return e
+    }
   }
 
   // A file that arrives in parts: `write` each one, then `finish`.
@@ -164,7 +170,11 @@ type Bucket {
       return Invalid("mongodb: the pieces of a file have 1 to 16,000,000 bytes, not {size}")
     }
     self.ready()?
-    Upload(self.files(), self.chunks(), o.id ?? ids.new_id().to_bson(), name, size, o.metadata)
+    let is_new = match o.id {
+      some(_) -> false
+      none -> true
+    }
+    Upload(self.files(), self.chunks(), o.id ?? ids.new_id().to_bson(), name, size, o.metadata, ours: is_new)
   }
 
   // The two indexes that make reading fast, before the very first file.
@@ -343,11 +353,20 @@ type Upload {
   private length: Int = 0
   private over: Bool = false
 
+  // A part of it wasn't kept: it can only be given up.
+  private broken: Bool = false
+
+  // Whether every piece with this id is ours. An id of the program's may be
+  // another file's: it's ours once a piece was kept, since two files can't have
+  // the same one.
+  private ours: Bool = false
+
+  // When it was finished, or tried to be.
+  private ended: time.Time? = none
+
   // The next bytes, as many as there are.
   var fn write(self, data: Bytes) -> ! {
-    if self.over {
-      return Invalid("mongodb: the file \"{self.name}\" is finished")
-    }
+    self.usable()?
     self.length += data.len()
     var ready: List[Chunk] = []
     var from = 0
@@ -385,32 +404,50 @@ type Upload {
 
   private var fn send(self, ready: List[Chunk]) -> ! {
     let _ = self.chunks.insert_all(ready) catch e {
-      self.over = true
+      self.broken = true
+      match e.kind {
+        Conflict -> self.ours = false
+        _ -> {}
+      }
       return e
+    }
+    self.ours = true
+  }
+
+  private fn usable(self) -> ! {
+    if self.over {
+      return Invalid("mongodb: the file \"{self.name}\" is finished")
+    }
+    if self.broken {
+      return Invalid("mongodb: a part of the file \"{self.name}\" wasn't kept: `abort` takes the others away")
     }
   }
 
   // Keeps the last bytes and what the file is. Gives its id.
   var fn finish(self) -> Value! {
-    if self.over {
-      return Invalid("mongodb: the file \"{self.name}\" is finished")
-    }
+    self.usable()?
     if self.rest.len() > 0 {
       let last = [Chunk(self.id, self.number, self.rest.to_bytes())]
       self.send(last)?
     }
-    self.over = true
     var d = Doc().with("_id", self.id).with("length", values.Int64(self.length)).with("chunkSize", self.chunk_bytes)
-    d = d.with("uploadDate", time.now()).with("filename", self.name)
+    let now = time.now()
+    self.ended = now
+    d = d.with("uploadDate", now).with("filename", self.name)
     match self.metadata {
       some(m) -> d.put("metadata", m)
       none -> {}
     }
-    let _ = self.files.insert(StoredFile(all: d))?
+    let _ = self.files.insert(StoredFile(all: d)) catch e {
+      self.broken = true
+      return e
+    }
+    self.over = true
     self.id
   }
 
-  // Gives up: what was kept of it goes away.
+  // Gives up: what was kept of it goes away, also after a part that failed.
+  // Another file with the same id keeps everything.
   var fn abort(self) -> ! {
     if self.over {
       return Invalid("mongodb: the file \"{self.name}\" is finished")
@@ -420,7 +457,18 @@ type Upload {
     // (With time of its own: the limit may be over.)
     var chunks = self.chunks
     chunks.place.until = 0
-    let _ = chunks.delete_all(equals("files_id", self.id))?
+    match self.ended {
+      some(at) -> {
+        // (Its answer may be lost, and the file there.)
+        var files = self.files
+        files.place.until = 0
+        let _ = files.delete(equals("_id", self.id).equals("uploadDate", at))?
+      }
+      none -> {}
+    }
+    if self.ours {
+      let _ = chunks.delete_all(equals("files_id", self.id))?
+    }
   }
 }
 

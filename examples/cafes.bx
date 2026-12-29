@@ -1,0 +1,77 @@
+/*
+  examples/cafes.bx: cafés of Montreal and Quebec: types of yours, questions,
+  changes and totals.
+
+    MONGO_URI=mongodb://localhost:27017 binx run cafes.bx
+*/
+
+import env
+import mongodb.{Document, Field, Id, One}
+import time
+
+#[Document]
+type Address {
+  street: String = ""
+  city: String = ""
+}
+
+#[Document(collection: "example_cafes")]
+type Cafe {
+  #[Id]
+  id: String = ""
+  name: String = ""
+  seats: Int = 0
+  tags: List[String] = []
+  opened: time.Time? = none
+
+  #[One]
+  address: Address = Address()
+}
+
+// What a pipeline gives.
+#[Document]
+type City {
+  #[Field(name: "_id")]
+  name: String = ""
+  cafes: Int = 0
+  seats: Int = 0
+}
+
+fn main() -> ! {
+  let client = mongodb.connect(env.get("MONGO_URI") ?? "mongodb://localhost:27017")
+  let shop = client.database("shop")
+  let cafes = Cafe.on(shop)
+  cafes.drop()?
+
+  let _ = cafes.insert_all([
+    Cafe(name: "Le Matin", seats: 40, tags: ["wifi", "terrace"], opened: time.parse_date(2019, 5, 4), address: Address("4200 rue Saint-Denis", "Montreal")),
+    Cafe(name: "Chez Rosalie", seats: 18, tags: ["terrace"], address: Address("75 rue Saint-Jean", "Quebec")),
+    Cafe(name: "Brise", seats: 65, tags: ["wifi"], address: Address("12 rue Rachel", "Montreal")),
+  ])?
+  let _ = cafes.create_index(mongodb.index("address.city").and("seats", "-1"))?
+
+  // Questions.
+  for c in cafes.find(mongodb.equals("address.city", "Montreal").at_least("seats", 30)).sort_down("seats").all()? {
+    print("{c.name}: {c.seats} seats, {c.address.street}")
+  }
+  let quiet = cafes.find(mongodb.equals("tags", "terrace").less_than("seats", 20)).one()
+  print("quiet: {quiet.name}")
+
+  // Changes.
+  let done = cafes.update(mongodb.equals("name", "Brise"), mongodb.set("seats", 70).push_new("tags", "music"))
+  print("changed: {done.modified}")
+  match cafes.find_and_update_with(mongodb.equals("name", "Chez Rosalie"), mongodb.change().add("seats", 4), mongodb.FindAndOptions(new: true)) {
+    ok(some(c)) -> print("{c.name} has {c.seats} seats now")
+    ok(none) -> print("nobody has that name")
+    err(e) -> return e
+  }
+
+  // Totals, worked out by the server.
+  let by_city = mongodb.pipeline().group("address.city", [mongodb.how_many("cafes"), mongodb.sum("seats", mongodb.field("seats"))]).sort_down("seats")
+  for c in cafes.aggregate(by_city).reading(City.form()).all()? {
+    print("{c.name}: {c.cafes} cafés with {c.seats} seats")
+  }
+
+  cafes.drop()?
+  client.close()
+}

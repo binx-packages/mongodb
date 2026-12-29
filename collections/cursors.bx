@@ -8,6 +8,7 @@ import bson.reading.{after_zero}
 import bson.values.{Doc, Value}
 import bson.writing.{Out}
 import collections.places.{Form, Place}
+import connection.links.{after, left}
 import connection.replies.{Reply, find_in, int_in, string_in}
 import documents.fields
 import running.jobs.{Answer, Job, is_over, out_of_time}
@@ -18,7 +19,7 @@ enum TimeFor {
   // Everything, from the question to the last document.
   WholeCursor
 
-  // Each batch by itself: for a cursor that stays open.
+  // Each call of `next` by itself: for a cursor that stays open.
   EachBatch
 }
 
@@ -84,6 +85,13 @@ type Source {
     start
   }
 
+  // The limit begins again, when it's for each call of `next`.
+  var fn begin(self) {
+    if self.batches.time == EachBatch {
+      self.deadline = after(self.place.timeout_ms)
+    }
+  }
+
   // One more batch, if there can be one: it may be empty.
   var fn more(self) -> ! {
     if self.closed or self.id == 0 {
@@ -102,7 +110,9 @@ type Source {
       w.int("batchSize", size)
     }
     if self.batches.wait_ms > 0 {
-      w.int("maxTimeMS", self.batches.wait_ms)
+      // The server never waits longer than we do.
+      let rest = self.deadline > 0 ? left(self.deadline) : self.batches.wait_ms
+      w.int("maxTimeMS", rest < self.batches.wait_ms ? rest : self.batches.wait_ms)
     }
     var place = self.place
     place.extra = Doc()
@@ -115,7 +125,7 @@ type Source {
     job.pin = self.pin
     job.hold = true
     job.tell_time = false
-    if self.batches.time == WholeCursor {
+    if self.deadline > 0 {
       job.deadline = self.deadline
     }
 
@@ -144,9 +154,9 @@ type Source {
   private fn next_size(self) -> Int {
     let size = self.batches.size
     if self.batches.limit > 0 {
-      let left = self.batches.limit - self.taken
-      if size == 0 or left < size {
-        return left
+      let still = self.batches.limit - self.taken
+      if size == 0 or still < size {
+        return still
       }
     }
     size
@@ -281,6 +291,7 @@ type Cursor[T] {
   // The next document; none after the last one. One of a tailable cursor waits
   // for a new document.
   var fn next(self) -> T?! {
+    var asked = false
     while true {
       if self.source.has() {
         if self.source.batches.limit > 0 and self.source.taken >= self.source.batches.limit {
@@ -293,6 +304,10 @@ type Cursor[T] {
       if self.source.id == 0 or self.source.closed {
         return none
       }
+      if not asked {
+        asked = true
+        self.source.begin()
+      }
       self.source.more()?
     }
   }
@@ -301,6 +316,7 @@ type Cursor[T] {
   // for a cursor that stays open.
   var fn next_now(self) -> T?! {
     if not self.source.has() {
+      self.source.begin()
       self.source.more()?
     }
     if not self.source.has() {

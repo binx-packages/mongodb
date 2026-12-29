@@ -1,0 +1,241 @@
+/*
+  tests/limits_test.bx: one limit of time for operations that send several
+  commands: groups of writes, files, cursors, transactions, streams of changes.
+*/
+
+import mongodb.{Doc}
+import time
+import tests.pretend.{Act, Pretend, cursor, start}
+
+type Place {
+  server: Pretend
+  client: mongodb.Client
+  shop: mongodb.Database
+
+  // The commands so far, by name.
+  fn names(self) -> String {
+    var out: List[String] = []
+    for d in self.server.all() {
+      out.push(d.names[0])
+    }
+    out.join(" ")
+  }
+
+  fn end(self) {
+    self.client.close()
+    self.server.stop()
+  }
+}
+
+// A server that answers with `act`, but for what isn't about the test.
+private fn place(options: String, act: fn(Doc) -> Act) -> Place! {
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster", "endSessions" -> pretend.Usual
+    _ -> act(d)
+  })?
+  let c = mongodb.connect(s.uri(options))?
+  Place(s, c, c.default_database()?)
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn is_invalid(e: Error) -> Bool {
+  match e.kind {
+    Invalid -> true
+    _ -> false
+  }
+}
+
+private fn went(n: Int) -> Doc {
+  Doc().with("ok", 1).with("n", n)
+}
+
+// Each answer takes 60 ms.
+private fn slow(d: Doc) -> Act {
+  let asks = d.names[0] == "find" or d.names[0] == "listIndexes"
+  pretend.Late(60, asks ? cursor(0, "firstBatch", []) : went(1))
+}
+
+// The two kinds of write go in two commands, and one limit is for both.
+fn test_a_group_has_one_limit() -> ! {
+  let p = place("", slow)
+  let cafes = p.shop.collection("cafes")
+  var b = cafes.within(100).bulk()
+  b.insert(Doc().with("_id", 1))
+  b.delete(mongodb.equals("_id", 2))
+  let e = failure_of(b.run())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert_eq(p.names(), "insert delete")
+
+  // With time for both.
+  b = cafes.within(5_000).bulk()
+  b.insert(Doc().with("_id", 1))
+  b.delete(mongodb.equals("_id", 2))
+  assert_eq(b.run()?.deleted, 1)
+  p.end()
+}
+
+fn test_a_file_has_one_limit() -> ! {
+  let p = place("", slow)
+  let e = failure_of(p.shop.within(100).files().upload("menu.txt", "latte".to_bytes()))
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+
+  // A file in parts too; and giving it up has time of its own.
+  var up = p.shop.within(400).files().open_upload("menu.txt", mongodb.FileOptions(chunk_bytes: 2))
+  time.sleep(420)
+  let late = match up.write("latte".to_bytes()) {
+    ok -> "nothing"
+    err(e) -> e.fields["timeout"] ?? ""
+  }
+  assert_eq(late, "yes")
+  let _ = p.server.all()
+  up.abort()
+  assert_eq(p.names(), "delete")
+  p.end()
+}
+
+// With a limit for the whole operation, the one for each answer has no effect.
+fn test_one_limit_in_place_of_the_other() -> ! {
+  let p = place("socketTimeoutMS=30&retryReads=false", slow)
+  let cafes = p.shop.collection("cafes")
+  assert_eq(failure_of(cafes.find(mongodb.all()).all()).message.contains("no answer in time"), true)
+  assert_eq(cafes.within(5_000).find(mongodb.all()).all()?.len(), 0)
+  p.end()
+}
+
+// A limit for each batch isn't told to the server, that would count it for the
+// whole cursor.
+fn test_a_limit_for_each_batch() -> ! {
+  let p = place("", fn(d) => match d.names[0] {
+    "find", "aggregate" -> pretend.Late(60, cursor(9, "firstBatch", [Doc().with("_id", 1)]))
+    "getMore" -> pretend.Late(60, cursor(0, "nextBatch", [Doc().with("_id", 2)]))
+    _ -> pretend.Usual
+  })
+  let cafes = p.shop.collection("cafes").within(100)
+  assert_eq(cafes.find(mongodb.all()).time_for(mongodb.EachBatch).all()?.len(), 2)
+  let first = p.server.next()
+  assert_eq(first.names[0], "find")
+  assert_eq(first.has("maxTimeMS"), false)
+
+  // One that keeps its results on the server has a single batch.
+  let kept = cafes.aggregate(mongodb.pipeline().out("other")).time_for(mongodb.EachBatch)
+  let e = failure_of(kept.all())
+  assert(is_invalid(e))
+  p.end()
+}
+
+// One call of `next` has one limit, however many empty batches come, and the
+// server isn't asked to wait for longer than what's left.
+fn test_a_cursor_that_waits_shares_its_limit() -> ! {
+  let p = place("", fn(d) => match d.names[0] {
+    "find" -> pretend.Say(cursor(9, "firstBatch", [Doc().with("_id", 1)]))
+    "getMore" -> pretend.Late(100, cursor(9, "nextBatch", []))
+    _ -> pretend.Usual
+  })
+  var c = p.shop.collection("log").within(350).find(mongodb.all()).tail(mongodb.TailableAwait).wait(300).time_for(mongodb.EachBatch).cursor()
+  let _ = c.next()
+  let late = match c.next() {
+    ok(_) -> "nothing"
+    err(e) -> e.fields["timeout"] ?? ""
+  }
+  assert_eq(late, "yes")
+
+  var waits: List[Int] = []
+  for d in p.server.all() {
+    if d.names[0] == "getMore" {
+      waits.push(d.int("maxTimeMS") ?? 0)
+    }
+  }
+  assert(waits.len() >= 2)
+  assert(waits[0] <= 300)
+  assert(waits[1] <= 250)
+  p.end()
+}
+
+// A server that is only slow still has the cursor: it's told to forget it.
+fn test_a_slow_cursor_is_forgotten() -> ! {
+  let p = place("", fn(d) => match d.names[0] {
+    "find" -> pretend.Say(cursor(9, "firstBatch", [Doc().with("_id", 1)]))
+    "getMore" -> pretend.Hang
+    _ -> pretend.Usual
+  })
+  let e = failure_of(p.shop.collection("cafes").within(100).find(mongodb.all()).all())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert_eq(p.names(), "find getMore killCursors")
+  p.end()
+}
+
+// ================================================================ transactions
+
+private fn one_write(tx: mongodb.Database) -> Int! {
+  let _ = tx.collection("cafes").insert(Doc().with("_id", 1))?
+  5
+}
+
+private fn two_writes(tx: mongodb.Database) -> Int! {
+  let _ = tx.collection("cafes").insert(Doc().with("_id", 1))?
+  let _ = tx.collection("cafes").insert(Doc().with("_id", 2))?
+  5
+}
+
+fn test_a_transaction_has_one_limit() -> ! {
+  // Its writes share it, and giving up has time of its own.
+  let p = place("", slow)
+  let e = failure_of(p.shop.within(100).transaction(two_writes))
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert_eq(p.names(), "insert insert abortTransaction")
+
+  // A limit inside can be shorter, not longer.
+  let short = failure_of(p.shop.within(400).transaction(fn(tx) => one_write(tx.within(30))))
+  assert_eq(short.fields["timeout"] ?? "", "yes")
+  let long = failure_of(p.shop.within(100).transaction(fn(tx) => two_writes(tx.within(5_000))))
+  assert_eq(long.fields["timeout"] ?? "", "yes")
+  p.end()
+}
+
+// A commit by hand has the limit of the connection's settings.
+fn test_a_commit_has_the_limit_of_the_settings() -> ! {
+  let p = place("timeoutMS=150", fn(d) => d.names[0] == "commitTransaction" ? pretend.Hang : pretend.Say(went(1)))
+  let s = p.client.session()
+  s.start()
+  let _ = one_write(p.shop.in_session(s))
+  let begun = time.now_ms()
+  let late = match s.commit() {
+    ok -> "nothing"
+    err(e) -> e.fields["timeout"] ?? ""
+  }
+  assert_eq(late, "yes")
+  assert(time.now_ms() - begun < 2_000)
+  s.close()
+  p.end()
+}
+
+fn test_the_moment_of_another_session() -> ! {
+  // Only a snapshot has a moment.
+  let p = place("", slow)
+  let e = failure_of(p.client.session_with(mongodb.SessionOptions(snapshot_time: 5)))
+  assert(is_invalid(e))
+
+  // (100 seconds and 1: as the servers write a time in 64 bits.)
+  let at = (100 << 32) | 1
+  let s = p.client.session_with(mongodb.SessionOptions(snapshot: true, snapshot_time: at))
+  assert_eq(s.snapshot_time(), at)
+  let _ = p.shop.collection("cafes").in_session(s).find(mongodb.all()).all()
+  assert_eq((p.server.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"snapshot","atClusterTime":{"$timestamp":{"t":100,"i":1}}}')
+  s.close()
+  p.end()
+}
+
+// A command of yours in a transaction that asked for copies is refused too.
+fn test_a_command_in_a_transaction_that_reads_from_copies() -> ! {
+  let p = place("", slow)
+  let o = mongodb.TransactionOptions(read: mongodb.ReadPreference("secondary"))
+  let e = failure_of(p.shop.transaction_with(o, fn(tx) => tx.run(Doc().with("ping", 1))))
+  assert(e.message.contains("primary"))
+  p.end()
+}

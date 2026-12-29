@@ -233,6 +233,55 @@ fn test_files_again() -> ! {
   whole.end()
 }
 
+// What a broken upload leaves behind, by the names of its commands.
+private fn left_by(id: mongodb.Value?, answers: List[Doc]) -> String! {
+  let r = room(answers)
+  let e = failure_of(r.shop.files().upload_with("menu", "latte".to_bytes(), mongodb.FileOptions(id: id, chunk_bytes: 3)))
+  assert(e.message != "it went well")
+  var out: List[String] = []
+  for d in r.server.all() {
+    out.push("{d.names[0]} {d.string(d.names[0]) ?? ""}")
+  }
+  r.end()
+  out.join(", ")
+}
+
+fn test_files_that_break() -> ! {
+  let there = batch([stored(1, 3)])
+  let done = Doc().with("ok", 1).with("n", 1)
+  let broken = pretend.fault(1, "broken", [])
+  let taken = Doc().with("ok", 1).with("n", 0).with("writeErrors", [Doc().with("index", 0).with("code", 11000).with("errmsg", "E11000 duplicate key error")])
+  let mine = 7.to_bson()
+
+  // A new id: every piece with it goes.
+  assert_eq(left_by(none, [there, broken, done])?, "find fs.files, insert fs.chunks, delete fs.chunks")
+
+  // An id of the program's that another file has: its pieces stay.
+  assert_eq(left_by(mine, [there, taken, done])?, "find fs.files, insert fs.chunks")
+  assert_eq(left_by(mine, [there, broken, done])?, "find fs.files, insert fs.chunks")
+
+  // Once a piece was kept, they're ours. The file is looked for as well.
+  assert_eq(left_by(mine, [there, done, broken, done])?, "find fs.files, insert fs.chunks, insert fs.chunks, delete fs.chunks")
+  assert_eq(left_by(mine, [there, done, done, broken, done])?, "find fs.files, insert fs.chunks, insert fs.chunks, insert fs.files, delete fs.files, delete fs.chunks")
+
+  // In parts: nothing more can be written, and it can be given up once.
+  let r = room([there, broken, done])
+  var up = r.shop.files().open_upload("menu", mongodb.FileOptions(chunk_bytes: 3))
+  up.write("latte".to_bytes()) catch _ {}
+  let more = match up.write("latte".to_bytes()) {
+    ok -> "it went well"
+    err(e) -> e.message
+  }
+  assert(more.contains("wasn't kept"))
+  up.abort()
+  let twice = match up.abort() {
+    ok -> "it went well"
+    err(e) -> e.message
+  }
+  assert(twice.contains("is finished"))
+  r.end()
+}
+
 fn test_files_that_are_read() -> ! {
   // The middle of a file: only the pieces that have it.
   let r = room([batch([stored(1, 9)]), batch([Doc().with("n", 1).with("data", "def".to_bytes()), Doc().with("n", 2).with("data", "ghi".to_bytes())])])

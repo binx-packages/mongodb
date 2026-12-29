@@ -111,7 +111,7 @@ fn is_transient(code: Int) -> Bool {
 
 private fn labels_in(d: fields.Spot) -> String {
   match find_in(d, "errorLabels") {
-    some(s) -> (fields.strings(s, "errorLabels") catch []).join(",")
+    some(s) -> (fields.strings(s, "errorLabels") catch[]).join(",")
     none -> ""
   }
 }

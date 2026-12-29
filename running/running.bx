@@ -617,7 +617,7 @@ private fn root(r: Reply) -> fields.Spot {
 
 private fn labels_of(d: fields.Spot) -> List[String] {
   match find_in(d, "errorLabels") {
-    some(s) -> fields.strings(s, "errorLabels") catch []
+    some(s) -> fields.strings(s, "errorLabels") catch[]
     none -> []
   }
 }

@@ -1,0 +1,62 @@
+/*
+  examples/orders.bx: a transaction: an order takes from the stock, or nothing
+  happens. It needs a replica set (one member is enough).
+
+    MONGO_URI="mongodb://localhost:27017/?replicaSet=rs0" binx run orders.bx
+*/
+
+import env
+import mongodb.{Database, Document, Field, Id}
+
+#[Document(collection: "example_stock")]
+type Stock {
+  #[Field(name: "_id")]
+  item: String = ""
+  left: Int = 0
+}
+
+#[Document(collection: "example_orders")]
+type Order {
+  #[Id]
+  id: String = ""
+  item: String = ""
+  quantity: Int = 0
+}
+
+// Everything in here is done, or none of it. It may run a second time when
+// another order was in the way: so it does nothing but ask the database.
+fn place(db: Database, item: String, quantity: Int) -> String! {
+  let taken = Stock.on(db).update(
+    mongodb.equals("_id", item).at_least("left", quantity),
+    mongodb.change().add("left", -quantity),
+  )
+  if taken.matched == 0 {
+    return Conflict("there aren't {quantity} of {item} left")
+  }
+  let id = Order.on(db).insert(Order(item: item, quantity: quantity))
+  (id.id() ?? mongodb.ObjectId()).hex
+}
+
+fn main() -> ! {
+  let client = mongodb.connect(env.get("MONGO_URI") ?? "mongodb://localhost:27017")
+  let shop = client.database("shop")
+  Stock.on(shop).drop()?
+  Order.on(shop).drop()?
+  let _ = Stock.on(shop).insert(Stock("latte", 10))
+  let _ = shop.create_collection("example_orders", mongodb.CollectionOptions()) catch Conflict {
+    shop.collection("example_orders")
+  }
+
+  for quantity in [4, 5, 3] {
+    match shop.transaction(fn(db) => place(db, "latte", quantity)) {
+      ok(id) -> print("an order of {quantity}: its id has {id.len()} letters")
+      err(Conflict) -> print("no order of {quantity}")
+      err(e) -> return e
+    }
+  }
+  print("left: {Stock.on(shop).get("latte")?.left}, orders: {Order.on(shop).count(mongodb.all())?}")
+
+  Stock.on(shop).drop()?
+  Order.on(shop).drop()?
+  client.close()
+}

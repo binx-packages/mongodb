@@ -1,0 +1,36 @@
+/*
+  examples/files.bx: files of any size in the database (GridFS).
+
+    MONGO_URI=mongodb://localhost:27017 binx run files.bx
+*/
+
+import env
+import mongodb.{Doc}
+
+fn main() -> ! {
+  let client = mongodb.connect(env.get("MONGO_URI") ?? "mongodb://localhost:27017")
+  let files = client.database("shop")?.files_with(mongodb.BucketOptions(name: "example_files"))
+  files.drop()?
+
+  let first = files.upload("menu.txt", "latte 5.25\ncroissant 3.75\n".to_bytes())
+  let _ = files.upload_with("menu.txt", "latte 5.50\ncroissant 3.75\n".to_bytes(), mongodb.FileOptions(metadata: Doc().with("city", "Montreal")))
+
+  print("the first one: {files.download(first)?.to_string_lossy().split("\n")[0]}")
+  print("the newest: {files.download_named("menu.txt", -1)?.to_string_lossy().split("\n")[0]}")
+  for f in files.find(mongodb.equals("filename", "menu.txt")).all()? {
+    print("{f.name}: {f.length} bytes, {f.metadata.string("city") ?? "no city"}")
+  }
+
+  // Piece by piece: writing one that's too big for the memory, and reading a part.
+  var up = files.open_upload("log.txt", mongodb.FileOptions(chunk_bytes: 1024))
+  for i in 0..500 {
+    up.write("line {i}\n".to_bytes())?
+  }
+  let id = up.finish()
+  var part = files.open_part(id, 0, 14)
+  let bytes = part.all()
+  print("a part: {bytes.to_string_lossy().trim()}")
+
+  files.drop()?
+  client.close()
+}

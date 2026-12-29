@@ -353,26 +353,26 @@ type World {
       some(one) -> {
         let b = in_time(one, a)
         match name {
-        "download" -> return b.download(a.get("id") ?? mongodb.Null)?.to_bson()
-        "downloadByName" -> return b.download_named(a.string("filename") ?? "", a.int("revision") ?? -1)?.to_bson()
-        "delete" -> b.delete(a.get("id") ?? mongodb.Null)?
-        "deleteByName" -> b.delete_named(a.string("filename") ?? "")?
-        "rename" -> b.rename(a.get("id") ?? mongodb.Null, a.string("newFilename") ?? "")?
-        "renameByName" -> b.rename_all(a.string("filename") ?? "", a.string("newFilename") ?? "")?
-        "drop" -> b.drop()?
-        "upload" -> {
-          let data = bytes_from_hex((a.doc("source") ?? Doc()).string("$$hexBytes") ?? "") ?? "".to_bytes()
-          let o = mongodb.FileOptions(a.get("id"), a.doc("metadata"), a.int("chunkSizeBytes") ?? 0)
-          return b.upload_with(a.string("filename") ?? "", data, o)?
-        }
-        "find" -> {
-          var out: List[Doc] = []
-          for f in b.find(mongodb.raw_filter(a.doc("filter") ?? Doc())).all()? {
-            out.push(Doc().with("_id", f.id).with("filename", f.name).with("length", f.length))
+          "download" -> return b.download(a.get("id") ?? mongodb.Null)?.to_bson()
+          "downloadByName" -> return b.download_named(a.string("filename") ?? "", a.int("revision") ?? -1)?.to_bson()
+          "delete" -> b.delete(a.get("id") ?? mongodb.Null)?
+          "deleteByName" -> b.delete_named(a.string("filename") ?? "")?
+          "rename" -> b.rename(a.get("id") ?? mongodb.Null, a.string("newFilename") ?? "")?
+          "renameByName" -> b.rename_all(a.string("filename") ?? "", a.string("newFilename") ?? "")?
+          "drop" -> b.drop()?
+          "upload" -> {
+            let data = bytes_from_hex((a.doc("source") ?? Doc()).string("$$hexBytes") ?? "") ?? "".to_bytes()
+            let o = mongodb.FileOptions(a.get("id"), a.doc("metadata"), a.int("chunkSizeBytes") ?? 0)
+            return b.upload_with(a.string("filename") ?? "", data, o)?
           }
-          return out.to_bson()
-        }
-        _ -> return unknown("files: {name}")
+          "find" -> {
+            var out: List[Doc] = []
+            for f in b.find(mongodb.raw_filter(a.doc("filter") ?? Doc())).all()? {
+              out.push(Doc().with("_id", f.id).with("filename", f.name).with("length", f.length))
+            }
+            return out.to_bson()
+          }
+          _ -> return unknown("files: {name}")
         }
         return mongodb.Null
       }

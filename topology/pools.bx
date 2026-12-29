@@ -127,7 +127,7 @@ type Pool {
               if until > 0 and time.now_ms() >= until {
                 return Unavailable(
                   "mongodb: {self.address}: all {self.total.get()} connections were busy for too long (max_pool_size is {self.base.settings.max_pool_size})",
-                  {"timeout": "yes"},
+                  { "timeout": "yes" },
                 )
               }
             }

@@ -269,7 +269,7 @@ extend #[Document] {
             f.value = fields.bytes(v, name)?
           } else if f.has(Many) {
             let spots = fields.items(v, name)?
-            f.value = fields.Blanks(spots.len()).list() catch []
+            f.value = fields.Blanks(spots.len()).list() catch[]
             for k in 0..spots.len() {
               var inner = f.value[k]
               inner.bson_fill(spots[k]) catch e { return fields.under(e, "{name}.{k}") }
