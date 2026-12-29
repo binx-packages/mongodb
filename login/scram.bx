@@ -1,0 +1,138 @@
+/*
+  login/scram.bx: SCRAM (RFC 5802 and 7677): both sides prove that they know the
+  password, and it never travels. An inner part of the mongodb package.
+*/
+
+import base64
+import crypto
+import shared
+import login.prepared.{prepared}
+
+// Fewer rounds than this make a password easy to guess: a server that asks for
+// less is refused.
+let FEWEST_ROUNDS = 4096
+
+// More than this would keep this computer busy for a server's pleasure.
+let MOST_ROUNDS = 10_000_000
+
+type Scram {
+  // SCRAM-SHA-256, or SCRAM-SHA-1.
+  strong: Bool
+  user: String
+  #[Sensitive]
+  password: String
+  nonce: String
+
+  fn name(self) -> String {
+    self.strong ? "SCRAM-SHA-256" : "SCRAM-SHA-1"
+  }
+
+  // The first words, without the part that says "no channel binding".
+  private fn bare(self) -> String {
+    "n={self.user.replace("=", "=3D").replace(",", "=2C")},r={self.nonce}"
+  }
+
+  fn first(self) -> String {
+    "n,,{self.bare()}"
+  }
+
+  // The answer to the server's first words, and what its last ones must be.
+  fn proof(self, theirs: String, keys: shared.Table[String, Bytes]) -> Proof! {
+    let nonce = part(theirs, "r")
+    let salt = base64.decode(part(theirs, "s"))
+    let rounds = part(theirs, "i").to_int() ?? 0
+    let salted = match salt {
+      some(s) -> s
+      none -> return refused("its first answer has no salt")
+    }
+    if not nonce.starts_with(self.nonce) or nonce.len() <= self.nonce.len() {
+      return refused("it answered another login")
+    }
+    if rounds < FEWEST_ROUNDS or rounds > MOST_ROUNDS {
+      return refused("it asks for {rounds} rounds, and that must be from {FEWEST_ROUNDS} to {MOST_ROUNDS}")
+    }
+
+    let key = self.salted_password(salted, rounds, keys)?
+    let client_key = self.mac(key, "Client Key")
+    let stored = self.strong ? crypto.sha256(client_key) : crypto.sha1(client_key)
+    let without = "c=biws,r={nonce}"
+    let said = "{self.bare()},{theirs},{without}"
+    let signature = self.mac(stored, said)
+    var proof: List[Byte] = []
+    for i in 0..client_key.len() {
+      proof.push(client_key.byte(i) ^ signature.byte(i))
+    }
+    let server = self.mac(self.mac(key, "Server Key"), said)
+    Proof("{without},p={base64.encode(proof.to_bytes())}", base64.encode(server))
+  }
+
+  private fn mac(self, key: Bytes, text: String) -> Bytes {
+    self.strong ? crypto.hmac_sha256(key, text.to_bytes()) : crypto.hmac_sha1(key, text.to_bytes())
+  }
+
+  // The slow part, done once for all the connections of a client. What's kept
+  // is found by a hash of the password, not by the password.
+  private fn salted_password(self, salt: Bytes, rounds: Int, keys: shared.Table[String, Bytes]) -> Bytes! {
+    let password = self.strong ? prepared(self.password)? : old_password(self.user, self.password)
+    let kept = crypto.sha256("{self.name()} {salt.hex()} {rounds} {password}".to_bytes()).hex()
+    match keys.get(kept) {
+      some(k) -> return k
+      none -> {}
+    }
+    let key = self.strong ? crypto.pbkdf2_sha256(password.to_bytes(), salt, rounds, 32) : pbkdf2_sha1(password.to_bytes(), salt, rounds)
+    keys.put(kept, key)
+    key
+  }
+}
+
+type Proof {
+  message: String
+  // What the server says at the end, if it knows the password too.
+  server: String
+
+  fn checked(self, last: String) -> ! {
+    let e = part(last, "e")
+    if e != "" {
+      return refused("it says no")
+    }
+    if not crypto.equal(part(last, "v").to_bytes(), self.server.to_bytes()) {
+      return refused("it doesn't prove that it knows the password: it may not be the server it says")
+    }
+  }
+}
+
+fn start(strong: Bool, user: String, password: String) -> Scram {
+  Scram(strong, user, password, base64.encode(crypto.random_bytes(24)))
+}
+
+private fn refused(why: String) -> Error {
+  Unauthorized("mongodb: the login with the server failed: {why}")
+}
+
+// The value of one letter: "r=...,s=...".
+private fn part(text: String, letter: String) -> String {
+  for one in text.split(",") {
+    if one.starts_with("{letter}=") {
+      return one.slice(2, one.len())
+    }
+  }
+  ""
+}
+
+// SCRAM-SHA-1 hashes what older versions kept.
+private fn old_password(user: String, password: String) -> String {
+  crypto.md5("{user}:mongo:{password}".to_bytes()).hex()
+}
+
+// PBKDF2 with HMAC-SHA-1, one block of it.
+private fn pbkdf2_sha1(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+  var last = crypto.hmac_sha1(password, salt + "\0\0\0\u{1}".to_bytes())
+  var sum = last.to_list()
+  for _ in 1..rounds {
+    last = crypto.hmac_sha1(password, last)
+    for i in 0..20 {
+      sum[i] = sum[i] ^ last.byte(i)
+    }
+  }
+  sum.to_bytes()
+}

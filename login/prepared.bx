@@ -1,0 +1,111 @@
+/*
+  login/prepared.bx: a password as SCRAM-SHA-256 wants it: SASLprep (RFC
+  4013). An inner part of the mongodb package.
+
+  "é" typed as one character and as "e" with an accent are the same password.
+*/
+
+import text
+
+// The password, or Invalid when it holds something that no password may.
+fn prepared(password: String) -> String! {
+  if is_ascii(password) {
+    return password
+  }
+  var kept: List[Int] = []
+  for c in text.code_points(password) {
+    if is_space(c) {
+      kept.push(32)
+    } else if not is_nothing(c) {
+      kept.push(c)
+    }
+  }
+  let out = text.nfkc(text.from_code_points(kept))
+  let points = text.code_points(out)
+  var right = false
+  var left = false
+  for c in points {
+    if is_forbidden(c) {
+      return Invalid("mongodb: the password has a character that passwords can't have")
+    }
+    if is_right_to_left(c) {
+      right = true
+    } else if is_letter(c) {
+      left = true
+    }
+  }
+  if right and (left or not is_right_to_left(points[0]) or not is_right_to_left(points[points.len() - 1])) {
+    return Invalid("mongodb: the password mixes letters that go from right to left with others")
+  }
+  out
+}
+
+// Plain letters and signs are the same after all of it.
+private fn is_ascii(s: String) -> Bool {
+  for i in 0..s.len() {
+    if s.byte(i) < 32 or s.byte(i) > 126 {
+      return false
+    }
+  }
+  true
+}
+
+private fn within(c: Int, pairs: List[Int]) -> Bool {
+  var i = 0
+  while i < pairs.len() {
+    if c >= pairs[i] and c <= pairs[i + 1] {
+      return true
+    }
+    i += 2
+  }
+  false
+}
+
+// Table C.1.2 of RFC 3454: spaces that aren't the usual one.
+private fn is_space(c: Int) -> Bool {
+  within(c, [0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200B, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000])
+}
+
+// Table B.1: signs that nobody sees.
+private fn is_nothing(c: Int) -> Bool {
+  within(c, [0xAD, 0xAD, 0x34F, 0x34F, 0x1806, 0x1806, 0x180B, 0x180D, 0x200C, 0x200D, 0x2060, 0x2060, 0xFE00, 0xFE0F, 0xFEFF, 0xFEFF])
+}
+
+// Tables C.1.2 and C.2.1 to C.9.
+private fn is_forbidden(c: Int) -> Bool {
+  if c & 0xFFFE == 0xFFFE or is_space(c) {
+    return true
+  }
+  within(
+    c,
+    [
+      0, 0x1F, 0x7F, 0x9F, 0x340, 0x341, 0x6DD, 0x6DD, 0x70F, 0x70F, 0x180E, 0x180E, 0x200C, 0x200F, 0x2028, 0x202E,
+      0x2060, 0x2063, 0x206A, 0x206F, 0x2FF0, 0x2FFB, 0xD800, 0xF8FF, 0xFDD0, 0xFDEF, 0xFEFF, 0xFEFF, 0xFFF9, 0xFFFF,
+      0x1D173, 0x1D17A, 0xE0001, 0xE0001, 0xE0020, 0xE007F, 0xF0000, 0x10FFFF,
+    ],
+  )
+}
+
+// Table D.1: letters that go from right to left.
+private fn is_right_to_left(c: Int) -> Bool {
+  if c < 0x5BE {
+    return false
+  }
+  within(
+    c,
+    [
+      0x5BE, 0x5BE, 0x5C0, 0x5C0, 0x5C3, 0x5C3, 0x5D0, 0x5EA, 0x5F0, 0x5F4, 0x61B, 0x61B, 0x61F, 0x61F, 0x621, 0x63A,
+      0x640, 0x64A, 0x66D, 0x66F, 0x671, 0x6D5, 0x6DD, 0x6DD, 0x6E5, 0x6E6, 0x6FA, 0x6FE, 0x700, 0x70D, 0x710, 0x710,
+      0x712, 0x72C, 0x780, 0x7A5, 0x7B1, 0x7B1, 0x200F, 0x200F, 0xFB1D, 0xFB1D, 0xFB1F, 0xFB28, 0xFB2A, 0xFB36, 0xFB38, 0xFB3C,
+      0xFB3E, 0xFB3E, 0xFB40, 0xFB41, 0xFB43, 0xFB44, 0xFB46, 0xFBB1, 0xFBD3, 0xFD3D, 0xFD50, 0xFD8F, 0xFD92, 0xFDC7, 0xFDF0, 0xFDFC,
+      0xFE70, 0xFE74, 0xFE76, 0xFEFC,
+    ],
+  )
+}
+
+private fn is_letter(c: Int) -> Bool {
+  match text.category(c) {
+    "Lu", "Ll", "Lt", "Lm", "Lo" -> true
+    _ -> false
+  }
+}

@@ -1,0 +1,133 @@
+/*
+  topology/choosing.bx: which server an operation goes to. An inner part of the
+  mongodb package.
+*/
+
+import connection.options.{ReadPreference}
+import topology.descriptions.{Server}
+import topology.topologies.{Topology}
+
+// The servers that may take an operation, before looking at how fast they are.
+fn suitable(t: Topology, write: Bool, how: ReadPreference, heartbeat_ms: Int) -> List[Server]! {
+  let known = of_kind(t.servers, fn(s) => s.has_data())
+  match t.kind {
+    NotKnown -> return []
+    Single, Sharded, Balanced -> return known
+    NoPrimary, WithPrimary -> {}
+  }
+
+  let primaries = of_kind(known, fn(s) => s.kind == descriptions.RsPrimary)
+  if write or how.mode == options.Primary {
+    return primaries
+  }
+  if how.max_staleness_seconds > 0 {
+    let least = smallest_staleness(heartbeat_ms)
+    if how.max_staleness_seconds < least {
+      return Invalid("mongodb: max_staleness_seconds must be {least} or more with a heartbeat of {heartbeat_ms} ms, not {how.max_staleness_seconds}")
+    }
+  }
+  let fresh = not_stale(known, how.max_staleness_seconds, heartbeat_ms)
+  let copies = tagged(of_kind(fresh, fn(s) => s.kind == descriptions.RsSecondary), how.tags)
+  match how.mode {
+    Secondary -> copies
+    SecondaryPreferred -> copies.len() > 0 ? copies : primaries
+    PrimaryPreferred -> primaries.len() > 0 ? primaries : copies
+    _ -> tagged(fresh, how.tags)
+  }
+}
+
+// A copy's age can't be known better than this: the time between two looks at
+// it, and the ten seconds between two writes of an idle primary.
+private fn smallest_staleness(heartbeat_ms: Int) -> Int {
+  let least = (heartbeat_ms + 10_000 + 999) / 1000
+  least < 90 ? 90 : least
+}
+
+private fn of_kind(all: List[Server], test: fn(Server) -> Bool) -> List[Server] {
+  var out: List[Server] = []
+  for s in all {
+    if test(s) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- tags
+
+private fn tagged(all: List[Server], sets: List[Map[String, String]]) -> List[Server] {
+  if sets.len() == 0 {
+    return all
+  }
+  for set in sets {
+    let found = of_kind(all, fn(s) => has_tags(s, set))
+    if found.len() > 0 {
+      return found
+    }
+  }
+  []
+}
+
+private fn has_tags(s: Server, set: Map[String, String]) -> Bool {
+  for name in set.keys() {
+    let theirs = s.tags[name] ?? ""
+    if not s.tags.has(name) or theirs != (set[name] ?? "") {
+      return false
+    }
+  }
+  true
+}
+
+// ---------------------------------------------------------------- how old a copy is
+
+private fn not_stale(all: List[Server], max_seconds: Int, heartbeat_ms: Int) -> List[Server] {
+  if max_seconds <= 0 {
+    return all
+  }
+  var primary: Server? = none
+  var newest = 0
+  for s in all {
+    if s.kind == descriptions.RsPrimary {
+      primary = s
+    } else if s.last_write_ms > newest {
+      newest = s.last_write_ms
+    }
+  }
+  of_kind(
+    all,
+    fn(s) => if s.kind == descriptions.RsPrimary {
+      true
+    } else {
+      let age = match primary {
+        // How far it was behind the primary, each by its own look.
+        some(p) -> (s.updated_ms - s.last_write_ms) - (p.updated_ms - p.last_write_ms) + heartbeat_ms
+        none -> newest - s.last_write_ms + heartbeat_ms
+      }
+      age <= max_seconds * 1000
+    },
+  )
+}
+
+// ================================================================ among those, the near ones
+
+fn near(all: List[Server], threshold_ms: Int) -> List[Server] {
+  var least = -1
+  for s in all {
+    if s.rtt_us >= 0 and (least < 0 or s.rtt_us < least) {
+      least = s.rtt_us
+    }
+  }
+  if least < 0 {
+    return all
+  }
+  of_kind(all, fn(s) => s.rtt_us <= least + threshold_ms * 1000)
+}
+
+// Without the servers that failed this operation already, if any other is left.
+fn without(all: List[Server], failed: List[String]) -> List[Server] {
+  if failed.len() == 0 {
+    return all
+  }
+  let rest = of_kind(all, fn(s) => not failed.contains(s.address))
+  rest.len() > 0 ? rest : all
+}

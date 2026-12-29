@@ -1,0 +1,240 @@
+/*
+  login/tokens.bx: MONGODB-OIDC: a token of an identity provider, from the
+  cloud this program runs in, a file, or a function of yours. An inner part of
+  the mongodb package.
+
+  One token serves all the connections of a client, and only one process at a
+  time asks for a new one.
+*/
+
+import env
+import fs
+import http
+import json
+import process
+import shared
+import time
+import url
+import bson.values.{Doc}
+import connection.options.{Settings, Token, TokenAsked}
+
+// Where Azure and Google Cloud answer programs that run in them.
+let AZURE = "http://169.254.169.254/metadata/identity/oauth2/token"
+let GOOGLE = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+let CLUSTER_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+// Fewer milliseconds than this between two calls of a function are too few.
+let APART = 100
+
+// What a client keeps of its tokens. (In a shared table: every connection's
+// process uses it.)
+type Purse {
+  kept: shared.Table[String, String]
+
+  // One turn, for whoever asks for a new token.
+  turn: Channel[Int]
+
+  fn token(self) -> String {
+    self.kept.get("token") ?? ""
+  }
+
+  // Forgets `token`, unless there's a newer one already.
+  fn forget(self, token: String) {
+    let _ = self.kept.update(
+      "token",
+      fn(now) => match now {
+        some(t) -> t == token ? none : now
+        none -> none
+      },
+    )
+  }
+}
+
+fn purse() -> Purse {
+  let turn: Channel[Int] = channel()
+  turn.send(1)
+  Purse(shared.table(), turn)
+}
+
+/*
+  A token that isn't `spent`: the one that's kept, or a new one. `about` is what
+  the server says of the provider, for a person who logs in.
+*/
+fn token(s: Settings, purse: Purse, about: Doc?, deadline: Int) -> String! {
+  let left = deadline == 0 ? 300_000 : deadline - time.now_ms()
+  match purse.turn.receive_within(left > 0 ? left : 1).value() {
+    some(_) -> {}
+    none -> return Unavailable("mongodb: another login is still waiting for its token")
+  }
+  // In a process of its own, so that a function that crashes, or takes too
+  // long, doesn't keep the turn.
+  let reply: Channel[String!] = channel()
+  let worker = spawn fetch(s, purse, about, deadline, reply)
+  match process.wait_within(worker, left > 0 ? left : 1) {
+    some(Finished) -> {}
+    some(_) -> {
+      purse.turn.send(1)
+      return Failed("mongodb: the function that gives the token crashed")
+    }
+    none -> return Unavailable("mongodb: the token for MONGODB-OIDC didn't come in time", {"timeout": "yes"})
+  }
+  match reply.receive_within(0).value() {
+    some(got) -> got
+    none -> return Failed("mongodb: there's no token")
+  }
+}
+
+private fn fetch(s: Settings, purse: Purse, about: Doc?, deadline: Int, reply: Channel[String!]) {
+  let got: String! = new_token(s, purse, about, deadline)
+  purse.turn.send(1)
+  reply.send(got)
+}
+
+private fn new_token(s: Settings, purse: Purse, about: Doc?, deadline: Int) -> String! {
+  // Somebody else may have got one while we waited.
+  let now = purse.token()
+  if now != "" {
+    return now
+  }
+  let last = (purse.kept.get("called") ?? "").to_int() ?? 0
+  let wait = last + APART - time.now_ms()
+  if wait > 0 {
+    time.sleep(wait)
+  }
+  let left = deadline == 0 ? 60_000 : deadline - time.now_ms()
+  let given = asked(s, purse, about, left > 1 ? left : 1) catch e {
+    purse.kept.put("called", "{time.now_ms()}")
+    return e
+  }
+  purse.kept.put("called", "{time.now_ms()}")
+  if given.access_token == "" {
+    return Unauthorized("mongodb: the token for MONGODB-OIDC is empty")
+  }
+  if given.expires_in_ms > 0 {
+    purse.kept.put_for("token", given.access_token, given.expires_in_ms)
+  } else {
+    purse.kept.put("token", given.access_token)
+  }
+  if given.refresh_token != "" {
+    purse.kept.put("refresh", given.refresh_token)
+  }
+  given.access_token
+}
+
+private fn asked(s: Settings, purse: Purse, about: Doc?, ms: Int) -> Token! {
+  match s.oidc_person {
+    some(f) -> {
+      var ask = TokenAsked(ms, s.user)
+      match about {
+        some(d) -> {
+          ask.issuer = d.string("issuer") ?? ""
+          ask.client_id = d.string("clientId") ?? ""
+          ask.scopes = d.strings("requestScopes") ?? []
+          purse.kept.put("about", d.json())
+          let _ = purse.kept.forget("refresh")
+        }
+        none -> ask = remembered(ask, purse)
+      }
+      return f(ask)?
+    }
+    none -> {}
+  }
+  match s.oidc_token {
+    some(f) -> return f(TokenAsked(ms, s.user))?
+    none -> {}
+  }
+  match s.oidc_source {
+    Azure -> from_azure(s, ms)?
+    Gcp -> from_google(s, ms)?
+    Kubernetes -> from_cluster()?
+    TokenFile -> from_file(env.get("OIDC_TOKEN_FILE") ?? "", "OIDC_TOKEN_FILE")?
+    FromFunction -> return Invalid("mongodb: MONGODB-OIDC needs an ENVIRONMENT in authMechanismProperties, or a function in oidc_token")
+  }
+}
+
+// What is known of the provider from the last time.
+private fn remembered(given: TokenAsked, purse: Purse) -> TokenAsked {
+  var ask = given
+  ask.refresh_token = purse.kept.get("refresh") ?? ""
+  let about: Provider = json.decode(purse.kept.get("about") ?? "\{}") catch _ { Provider() }
+  ask.issuer = about.issuer
+  ask.client_id = about.clientId
+  ask.scopes = about.requestScopes
+  ask
+}
+
+private type Provider {
+  issuer: String = ""
+  clientId: String = ""
+  requestScopes: List[String] = []
+}
+
+// ================================================================ the clouds
+
+private type AzureAnswer {
+  access_token: String = ""
+  expires_in: String = ""
+}
+
+private fn from_azure(s: Settings, ms: Int) -> Token! {
+  var address = "{AZURE}?api-version=2018-02-01&resource={url.encode(s.oidc_resource)}"
+  if s.user != "" {
+    address = "{address}&client_id={url.encode(s.user)}"
+  }
+  let r = http.request().with_headers({"Metadata": "true", "Accept": "application/json"}).timeout(ms).get(address) catch e {
+    return Unavailable("mongodb: Azure gives no token: {e.message}")
+  }
+  if r.code != 200 {
+    return Unauthorized("mongodb: Azure gives no token: it answered {r.code}")
+  }
+  let a: AzureAnswer = json.decode(r.body) catch _ {
+    return Unauthorized("mongodb: Azure's token can't be read")
+  }
+  Token(a.access_token, (a.expires_in.to_int() ?? 0) * 1000)
+}
+
+private fn from_google(s: Settings, ms: Int) -> Token! {
+  let address = "{GOOGLE}?audience={url.encode(s.oidc_resource)}"
+  let r = http.request().with_headers({"Metadata-Flavor": "Google"}).timeout(ms).get(address) catch e {
+    return Unavailable("mongodb: Google Cloud gives no token: {e.message}")
+  }
+  if r.code != 200 {
+    return Unauthorized("mongodb: Google Cloud gives no token: it answered {r.code}")
+  }
+  Token(r.body.trim())
+}
+
+private fn from_cluster() -> Token! {
+  for name in ["AZURE_FEDERATED_TOKEN_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"] {
+    match env.get(name) {
+      some(path) -> return from_file(path, name)?
+      none -> {}
+    }
+  }
+  from_file(CLUSTER_FILE, "the cluster")
+}
+
+private fn from_file(path: String, what: String) -> Token! {
+  if path == "" {
+    return Invalid("mongodb: {what} names no file with a token")
+  }
+  let text = fs.read(path) catch e {
+    return Unavailable("mongodb: the token's file can't be read: {e.message}")
+  }
+  Token(text.trim())
+}
+
+// ================================================================ who may get a person's token
+
+fn may_have_token(host: String, allowed: List[String]) -> Bool {
+  for one in allowed {
+    if one.starts_with("*.") {
+      if host.ends_with(one.slice(1, one.len()).lower()) {
+        return true
+      }
+    } else if host == one.lower() {
+      return true
+    }
+  }
+  false
+}

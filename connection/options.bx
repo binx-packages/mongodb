@@ -195,6 +195,31 @@ enum TokenSource {
   TokenFile = "test"
 }
 
+// What a function that gives a token is told.
+type TokenAsked {
+  // The milliseconds it has.
+  timeout_ms: Int
+  user: String = ""
+
+  // For a person: the provider, this program's name there, what to ask, and a
+  // token for a new one without logging in again ("" for none).
+  issuer: String = ""
+  client_id: String = ""
+  scopes: List[String] = []
+  #[Sensitive]
+  refresh_token: String = ""
+}
+
+type Token {
+  #[Sensitive]
+  access_token: String
+
+  // How long it's good; 0 when that isn't known.
+  expires_in_ms: Int = 0
+  #[Sensitive]
+  refresh_token: String = ""
+}
+
 // How the servers are watched.
 enum Watching {
   // Streaming, except in functions as a service, where the program sleeps.
@@ -252,6 +277,16 @@ type Settings {
   // `srv_name`.
   srv_allowed_suffix: String = ""
 
+  // Which names of servers are good, instead of that rule. Only for a list
+  // whose servers are elsewhere on purpose.
+  srv_check: (fn(String) -> Bool)? = none
+
+  // Addresses of the DNS servers to ask; [] for the system's.
+  dns_servers: List[String] = []
+
+  // The options that the connection string had: DNS doesn't change those.
+  from_address: List[String] = []
+
   // The database of the address, that `client.default_database()` gives.
   database: String = ""
 
@@ -278,13 +313,19 @@ type Settings {
   aws_token: String = ""
   aws_region: String = "us-east-1"
 
+  // PLAIN sends the password as it is: without TLS, only to this computer,
+  // unless this is true.
+  plain_without_tls: Bool = false
+
   // MONGODB-OIDC: where the token comes from, whom it's for, and the function
-  // that gives one, when it's yours: it gets the milliseconds it has.
+  // that gives one, when it's yours. `oidc_person` is for programs with
+  // somebody in front: it gets where to log in, too.
   oidc_source: TokenSource = FromFunction
   oidc_resource: String = ""
-  oidc_token: (fn(Int) -> String!)? = none
+  oidc_token: (fn(TokenAsked) -> Token!)? = none
+  oidc_person: (fn(TokenAsked) -> Token!)? = none
 
-  // The servers a token may be sent to: names, or "*.example.ca".
+  // The servers a person's token may be sent to: names, or "*.example.ca".
   oidc_hosts: List[String] = [
     "*.mongodb.net",
     "*.mongodb-qa.net",
@@ -357,6 +398,9 @@ type Settings {
 
   // Documents inside each other, at most, in what a server sends.
   max_depth: Int = 200
+
+  // Values in one answer that is read as documents, at most.
+  max_values: Int = 4_000_000
   api: ServerApi? = none
 
   // ---------------------------------------------------------------- what operations do by themselves

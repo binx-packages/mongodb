@@ -1,0 +1,249 @@
+/*
+  connection/wires.bx: one open connection to a server: the greeting, and
+  commands one after the other. An inner part of the mongodb package.
+*/
+
+import env
+import os
+import shared
+import time
+import bson.reading.{Limits}
+import bson.values.{Doc}
+import bson.writing.{Out}
+import connection.links.{Link, connect}
+import connection.messages.{Sequence, receive, squeezed, written}
+import connection.options.{Compressor, Host, Settings}
+import connection.replies.{Reply, failure}
+import topology.descriptions.{Server, described}
+
+// The version of this package, as servers see it in their logs.
+let VERSION = "0.1.0"
+
+// The oldest and the newest servers it speaks with: MongoDB 4.2, and any
+// newer one that still answers as 4.2 to 8.x do.
+let OLDEST_WIRE = 8
+let NEWEST_WIRE = 29
+
+type Wire {
+  link: Link
+  host: Host
+  address: String
+
+  // Our number for it, and the generation of its pool that it's from.
+  id: Int
+  generation: Int
+  born_ms: Int
+
+  // What the server said when we met.
+  server: Server
+  how: Compressor? = none
+  limits: Limits
+  numbers: shared.Number
+  settings: Settings
+
+  // Sends a command and gives the answer, whatever it says.
+  fn ask(self, front: List[Byte], back: List[Byte], more: List[Sequence], deadline: Int) -> Reply! {
+    let request = self.next_request()
+    self.send(request, front, back, more, false, true, deadline)?
+    receive(self.link, request, deadline, self.address, self.limits)
+  }
+
+  // The number of a message.
+  fn next_request(self) -> Int {
+    self.numbers.add(1) & 0x7FFF_FFFF
+  }
+
+  // `open`: the command has nothing secret, so it may be compressed.
+  fn send(self, request: Int, front: List[Byte], back: List[Byte], more: List[Sequence], silent: Bool, open: Bool, deadline: Int) -> ! {
+    var message = written(request, front, back, more, silent)
+    if open {
+      match self.how {
+        some(c) -> message = squeezed(message, c, self.settings.zlib_level, self.settings.zstd_level)
+        none -> {}
+      }
+    }
+    self.link.send(message, deadline, self.address)?
+  }
+
+  fn receive(self, request: Int, deadline: Int) -> Reply! {
+    receive(self.link, request, deadline, self.address, self.limits)
+  }
+
+  // A command of the package itself (greeting, logging in), and its answer
+  // when it's a good one. Never compressed: it can hold secrets.
+  fn run(self, database: String, command: Doc, deadline: Int) -> Doc! {
+    let r = self.run_raw(database, command, deadline)
+    match failure(r, self.address) {
+      some(e) -> return e
+      none -> {}
+    }
+    r.doc()
+  }
+
+  fn run_raw(self, database: String, command: Doc, deadline: Int) -> Reply! {
+    var w = Out()
+    w.fields(command)
+    w.string("$db", database)
+    if w.wrong != "" {
+      return Invalid("mongodb: this can't be sent: {w.wrong}")
+    }
+    let request = self.next_request()
+    let nothing: List[Byte] = []
+    self.send(request, w.bytes, nothing, [], false, false, deadline)?
+    self.receive(request, deadline)
+  }
+}
+
+// ================================================================ the greeting
+
+// The name of the first command that every server knows. (With the versioned
+// API, all of them know `hello`.)
+fn hello_name(s: Settings, known: Bool) -> String {
+  match s.api {
+    some(_) -> "hello"
+    none -> known or s.load_balanced ? "hello" : "isMaster"
+  }
+}
+
+fn with_api(given: Doc, s: Settings) -> Doc {
+  match s.api {
+    some(api) -> {
+      var d = given.with("apiVersion", api.version)
+      if api.strict {
+        d.put("apiStrict", true)
+      }
+      if api.deprecation_errors {
+        d.put("apiDeprecationErrors", true)
+      }
+      d
+    }
+    none -> given
+  }
+}
+
+// What the server is told of us when we meet.
+fn greeting(s: Settings) -> Doc {
+  var d = Doc().with(hello_name(s, false), 1).with("helloOk", true).with("backpressure", "2")
+  if s.load_balanced {
+    d.put("loadBalanced", true)
+  }
+  d.put("client", about_us(s))
+  var ways: List[String] = []
+  for one in s.compressors {
+    ways.push(one.text())
+  }
+  d.put("compression", ways)
+  with_api(d, s)
+}
+
+private fn about_us(s: Settings) -> Doc {
+  var d = Doc()
+  if s.app_name != "" {
+    d.put("application", Doc().with("name", s.app_name))
+  }
+  d.put("driver", Doc().with("name", "binx-mongodb").with("version", VERSION))
+  let system = os.system()
+  let kind = match system {
+    "macos" -> "Darwin"
+    "linux" -> "Linux"
+    _ -> "Unknown"
+  }
+  d.put("os", Doc().with("type", kind).with("name", system).with("architecture", os.arch()))
+  d.put("platform", "BinX {os.binx_version()}")
+
+  let place = cloud()
+  if place != "" {
+    d.put("env", Doc().with("name", place))
+  }
+  d
+}
+
+// The function service this program runs in; "" for none.
+fn cloud() -> String {
+  if (env.get("AWS_EXECUTION_ENV") ?? "").starts_with("AWS_Lambda_") or (env.get("AWS_LAMBDA_RUNTIME_API") ?? "") != "" {
+    return "aws.lambda"
+  }
+  if (env.get("FUNCTIONS_WORKER_RUNTIME") ?? "") != "" {
+    return "azure.func"
+  }
+  if (env.get("K_SERVICE") ?? "") != "" or (env.get("FUNCTION_NAME") ?? "") != "" {
+    return "gcp.func"
+  }
+  (env.get("VERCEL") ?? "") != "" ? "vercel" : ""
+}
+
+// The first of our compressors that the server has too.
+fn agreed(s: Settings, theirs: List[String]) -> Compressor? {
+  for one in s.compressors {
+    if theirs.contains(one.text()) {
+      return one
+    }
+  }
+  none
+}
+
+// Whether we and the server speak a common language: why not, or "".
+fn stranger(server: Server) -> String {
+  if server.min_wire > NEWEST_WIRE {
+    return "the server at {server.address} is too new for this package: it needs wire version {server.min_wire}, and the newest known here is {NEWEST_WIRE}"
+  }
+  if server.max_wire < OLDEST_WIRE {
+    return "the server at {server.address} is too old for this package: it has wire version {server.max_wire}, and the oldest known here is {OLDEST_WIRE} (MongoDB 4.2)"
+  }
+  ""
+}
+
+// A connection that nobody has logged in on, with its greeting said and
+// answered. `extra` goes with the greeting.
+fn meet(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number, extra: Doc, deadline: Int) -> Met! {
+  let link = connect(to, s, deadline)?
+  let limits = Limits(s.max_depth, s.max_message, s.max_values)
+  let address = to.text()
+  var wire = Wire(
+    link: link,
+    host: to,
+    address: address,
+    id: id,
+    generation: generation,
+    born_ms: time.now_ms(),
+    server: Server(address),
+    limits: limits,
+    numbers: numbers,
+    settings: s,
+  )
+  let r = wire.run_raw("admin", greeting(s).merged(extra), deadline) catch e {
+    link.close()
+    return e
+  }
+  match failure(r, address) {
+    some(e) -> {
+      link.close()
+      return e
+    }
+    none -> {}
+  }
+  wire.server = described(address, r) catch e {
+    link.close()
+    return e
+  }
+  let why = stranger(wire.server)
+  if why != "" {
+    link.close()
+    return Failed("mongodb: {why}", {"stranger": "yes"})
+  }
+  if s.load_balanced and wire.server.service == "" {
+    link.close()
+    return Failed("mongodb: loadBalanced is set, and the server at {address} isn't behind a load balancer that knows it")
+  }
+  wire.how = agreed(s, wire.server.compressors)
+  let answer = r.doc() catch e {
+    link.close()
+    return e
+  }
+  Met(wire, answer)
+}
+
+type Met {
+  wire: Wire
+  answer: Doc
+}

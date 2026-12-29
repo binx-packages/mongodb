@@ -1,0 +1,222 @@
+/*
+  topology/monitors.bx: a process per server that asks how it is, and one that
+  measures the way there. An inner part of the mongodb package.
+
+  With "stream" the server keeps our question until something changes, or until
+  `heartbeat_ms`, so news comes at once. With "poll" it answers each time.
+*/
+
+import time
+import bson.ids
+import bson.values.{Doc}
+import connection.links.{Link, after}
+import connection.options.{Host}
+import connection.replies.{failure}
+import connection.watching.{ServerChange, ServerEvent}
+import connection.wires.{Wire, cloud, hello_name, meet, with_api}
+import topology.descriptions.{Server, described}
+import topology.pools.{Base}
+
+// What the process that owns the topology is told.
+enum News {
+  // What a server said, and the microseconds it took: -1 when it kept the
+  // question, so that says nothing.
+  Said(server: Server, us: Int)
+
+  // Nothing, or nonsense. `late`: no answer in time.
+  Silent(address: String, why: String, late: Bool)
+
+  // The connection of a monitor, so that the owner can cut a question short.
+  Asking(address: String, link: Link)
+  Trip(address: String, us: Int)
+
+  // An operation had an error with a connection of this generation.
+  // `clear`: the pool can't be used; `look`: ask the server again at once.
+  Trouble(address: String, why: String, generation: Int, life: String, changes: Int, clear: Bool, look: Bool)
+
+  // The servers that DNS lists now.
+  Listed(hosts: List[String])
+
+  // Somebody needs a server, and what's known up to `seen` has none.
+  Waiting(reply: Channel[Bool], seen: Int)
+  Close
+}
+
+// Two questions to one server are at least this far apart.
+let APART = 500
+
+type Monitor {
+  base: Base
+  host: Host
+  address: String
+  box: Channel[News]
+
+  // Something here: ask now.
+  wake: Channel[Int]
+
+  private fn tell(self, change: ServerChange, us: Int, failed: Error?) {
+    match self.base.settings.hooks.servers {
+      some(f) -> f(ServerEvent(change, self.address, "", "", us, failed))
+      none -> {}
+    }
+  }
+
+  // ---------------------------------------------------------------- one question
+
+  // The first question, on a new connection.
+  private fn first(self) -> Wire! {
+    let s = self.base.settings
+    self.tell(watching.HeartbeatStarted, 0, none)
+    let begun = time.now_ns()
+    let met = meet(self.host, s, 0, 0, self.base.requests, Doc(), after(s.connect_ms)) catch e {
+      self.failed(e, begun)
+      return e
+    }
+    let us = (time.now_ns() - begun) / 1000
+    self.box.send(Asking(self.address, met.wire.link))
+    self.box.send(Said(met.wire.server, us))
+    self.tell(watching.HeartbeatSucceeded, us, none)
+    met.wire
+  }
+
+  private fn failed(self, e: Error, begun: Int) {
+    self.tell(watching.HeartbeatFailed, (time.now_ns() - begun) / 1000, e)
+    self.box.send(Silent(self.address, e.message, (e.fields["timeout"] ?? "") == "yes"))
+  }
+
+  // One more. `known`: the last answer, when the server should wait for news.
+  private fn next(self, wire: Wire, known: Server?) -> Server! {
+    let s = self.base.settings
+    self.tell(watching.HeartbeatStarted, 0, none)
+    let begun = time.now_ns()
+    var ask = Doc().with(hello_name(s, wire.server.hello_ok), 1).with("helloOk", true)
+    var patience = s.connect_ms
+    match known {
+      some(k) -> {
+        ask.put("topologyVersion", Doc().with("processId", ids.ObjectId(k.life)).with("counter", values.Int64(k.changes)))
+        ask.put("maxAwaitTimeMS", s.heartbeat_ms)
+        patience = s.connect_ms == 0 ? 0 : s.connect_ms + s.heartbeat_ms
+      }
+      none -> {}
+    }
+    let got = self.answer(wire, with_api(ask, s), after(patience)) catch e {
+      self.failed(e, begun)
+      return e
+    }
+    let us = (time.now_ns() - begun) / 1000
+    let streamed = match known {
+      some(_) -> true
+      none -> false
+    }
+    self.box.send(Said(got, streamed ? -1 : us))
+    self.tell(watching.HeartbeatSucceeded, us, none)
+    got
+  }
+
+  private fn answer(self, wire: Wire, ask: Doc, deadline: Int) -> Server! {
+    let r = wire.run_raw("admin", ask, deadline)
+    match failure(r, self.address) {
+      some(e) -> return e
+      none -> {}
+    }
+    described(self.address, r)
+  }
+
+  // ================================================================ without end
+
+  fn watch(self) {
+    let s = self.base.settings
+    let stream = match s.watching {
+      Stream -> true
+      Poll -> false
+      AutoWatch -> cloud() == ""
+    }
+    var wire: Wire? = none
+    var last: Server? = none
+
+    while true {
+      let asked = time.now_ms()
+      // Whether the server was fine until now: then a failure is worth a second
+      // question at once, as it may be only the connection.
+      let was_fine = match last {
+        some(_) -> true
+        none -> false
+      }
+      var streaming = false
+
+      let now: Server? = match wire {
+        none -> match self.first() {
+          ok(w) -> {
+            wire = w
+            w.server
+          }
+          err(_) -> none
+        }
+        some(w) -> match self.next(w, stream ? followed(last) : none) {
+          ok(server) -> server
+          err(_) -> {
+            w.link.close()
+            wire = none
+            none
+          }
+        }
+      }
+      last = now
+
+      match now {
+        some(server) -> {
+          streaming = stream and server.life != ""
+        }
+        none -> if was_fine {
+          continue
+        }
+      }
+
+      if not streaming {
+        let _ = self.wake.receive_within(s.heartbeat_ms)
+        // However many ask, not without a pause.
+        let pause = asked + APART - time.now_ms()
+        if pause > 0 {
+          time.sleep(pause)
+        }
+        while (self.wake.receive_within(0).value() ?? 0) > 0 {
+        }
+      }
+    }
+  }
+
+  // The round trip, while the other connection waits for news.
+  fn measure(self) {
+    let s = self.base.settings
+    var wire: Wire? = none
+    while true {
+      time.sleep(s.heartbeat_ms)
+      let w = match wire {
+        some(w) -> w
+        none -> match meet(self.host, s, 0, 0, self.base.requests, Doc(), after(s.connect_ms)) {
+          ok(met) -> {
+            wire = met.wire
+            met.wire
+          }
+          err(_) -> continue
+        }
+      }
+      let begun = time.now_ns()
+      match self.answer(w, with_api(Doc().with(hello_name(s, w.server.hello_ok), 1), s), after(s.connect_ms)) {
+        ok(_) -> self.box.send(Trip(self.address, (time.now_ns() - begun) / 1000))
+        err(_) -> {
+          w.link.close()
+          wire = none
+        }
+      }
+    }
+  }
+}
+
+// The server can keep a question only if it says which version it's at.
+private fn followed(last: Server?) -> Server? {
+  match last {
+    some(s) -> s.life == "" ? none : last
+    none -> none
+  }
+}

@@ -1,0 +1,93 @@
+/*
+  login/amazon.bx: MONGODB-AWS: a signed request that the server shows to
+  Amazon, which says who made it. An inner part of the mongodb package.
+*/
+
+import aws
+import base64
+import crypto
+import time
+import bson.bits.{no_bytes}
+import bson.reading.{decode}
+import bson.values.{Doc}
+import connection.options.{Settings}
+
+let BODY = "Action=GetCallerIdentity&Version=2011-06-15"
+
+type Signer {
+  nonce: Bytes
+  keys: aws.Credentials
+
+  fn first(self) -> Bytes! {
+    Doc().with("r", self.nonce).with("p", 110).to_bytes()
+  }
+
+  // The answer to what the server said first.
+  fn second(self, theirs: Bytes, now: time.Time) -> Bytes! {
+    let d = decode(theirs) catch _ { return refused("its answer isn't a document") }
+    let nonce = d.bytes("s") ?? no_bytes()
+    let host = d.string("h") ?? ""
+    if nonce.len() != 64 or not crypto.equal(nonce.slice(0, 32), self.nonce) {
+      return refused("it answered another login")
+    }
+    let region = region_of(host)?
+    let sent = aws.sign(
+      "POST",
+      "https://{host}/",
+      {
+        "Content-Length": "{BODY.len()}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-MongoDB-GS2-CB-Flag": "n",
+        "X-MongoDB-Server-Nonce": base64.encode(nonce),
+      },
+      BODY.to_bytes(),
+      "sts",
+      region,
+      self.keys,
+      now,
+    )
+    var answer = Doc().with("a", header(sent, "authorization")).with("d", header(sent, "x-amz-date"))
+    if self.keys.session_token != "" {
+      answer.put("t", self.keys.session_token)
+    }
+    answer.to_bytes()
+  }
+}
+
+private fn header(all: Map[String, String], name: String) -> String {
+  for one in all.keys() {
+    if one.lower() == name {
+      return all[one] ?? ""
+    }
+  }
+  ""
+}
+
+fn signer(s: Settings) -> Signer! {
+  let keys = s.user == "" ? aws.find_credentials(s.aws_region)? : aws.credentials(s.user, s.password, s.aws_token)
+  Signer(crypto.random_bytes(32), keys)
+}
+
+// The region is in the name of the host that the server chose: the signature
+// is good for nothing else.
+fn region_of(host: String) -> String! {
+  if host == "" or host.len() > 255 {
+    return refused("it names no host of Amazon")
+  }
+  for i in 0..host.len() {
+    let b = host.byte(i)
+    let plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46
+    if not plain {
+      return refused("the host it names isn't one")
+    }
+  }
+  let parts = host.split(".")
+  if parts.contains("") {
+    return refused("the host it names isn't one")
+  }
+  host == "sts.amazonaws.com" or parts.len() == 1 ? "us-east-1" : parts[1]
+}
+
+private fn refused(why: String) -> Error {
+  Unauthorized("mongodb: the login with MONGODB-AWS failed: {why}")
+}

@@ -1,0 +1,251 @@
+/*
+  connection/replies.bx: what a server answers, and its errors as failures of
+  BinX. An inner part of the mongodb package.
+*/
+
+import bson.reading.{Limits, decode_at}
+import bson.values.{Doc, Value}
+import documents.fields
+
+// A document inside a message: from byte `at` to `end`.
+type Reply {
+  b: Bytes
+  at: Int
+  end: Int
+
+  // The server goes on: another message follows without asking.
+  more: Bool = false
+  limits: Limits = Limits()
+
+  fn spot(self, name: String) -> fields.Spot? {
+    find_in(fields.Spot(self.b, 3, self.at, self.end), name)
+  }
+
+  fn int(self, name: String) -> Int? {
+    int_in(fields.Spot(self.b, 3, self.at, self.end), name)
+  }
+
+  fn string(self, name: String) -> String {
+    string_in(fields.Spot(self.b, 3, self.at, self.end), name)
+  }
+
+  fn has(self, name: String) -> Bool {
+    match self.spot(name) {
+      some(_) -> true
+      none -> false
+    }
+  }
+
+  fn doc(self) -> Doc! {
+    decode_at(self.b, self.at, self.limits)
+  }
+
+  // One of its values, whole.
+  fn value(self, name: String) -> Value?! {
+    match self.spot(name) {
+      some(s) -> return some_value(s, name)
+      none -> return none
+    }
+  }
+
+  // The bytes of the document alone.
+  fn bytes(self) -> Bytes {
+    self.b.slice(self.at, self.end)
+  }
+}
+
+private fn some_value(s: fields.Spot, name: String) -> Value?! {
+  let v = fields.value(s, name)?
+  return v
+}
+
+// ---------------------------------------------------------------- values inside a document that isn't decoded
+
+fn find_in(d: fields.Spot, name: String) -> fields.Spot? {
+  let at = fields.find(d.b, d.at + 4, d.end - 1, name)
+  if at < 0 {
+    return none
+  }
+  match fields.spot(d.b, at, name.len(), d.end - 1) {
+    ok(s) -> s
+    err(_) -> none
+  }
+}
+
+fn int_in(d: fields.Spot, name: String) -> Int? {
+  match find_in(d, name) {
+    some(s) -> match fields.int(s, name) {
+      ok(n) -> n
+      err(_) -> match fields.bool(s, name) {
+        ok(on) -> on ? 1 : 0
+        err(_) -> none
+      }
+    }
+    none -> none
+  }
+}
+
+fn string_in(d: fields.Spot, name: String) -> String {
+  match find_in(d, name) {
+    some(s) -> fields.string(s, name) catch _ { "" }
+    none -> ""
+  }
+}
+
+// ================================================================ errors
+
+// The codes that say that this server isn't the primary any more, or is
+// stopping. Older ones come without a code.
+fn state_of(code: Int, text: String) -> String {
+  match code {
+    10107, 13435, 10058 -> "not primary"
+    11600, 91 -> "shutdown"
+    11602, 13436, 189 -> "recovering"
+    0 -> {
+      let low = text.lower()
+      if low.contains("node is recovering") or low.contains("not master or secondary") {
+        "recovering"
+      } else if low.contains("not master") {
+        "not primary"
+      } else {
+        ""
+      }
+    }
+    _ -> ""
+  }
+}
+
+// Whether another try may go well: the network and the changes of a replica
+// set aren't in here.
+fn is_transient(code: Int) -> Bool {
+  match code {
+    6, 7, 89, 134, 262, 9001 -> true
+    11600, 91, 11602, 13436, 189, 10107, 13435, 10058 -> true
+    _ -> false
+  }
+}
+
+private fn labels_in(d: fields.Spot) -> String {
+  match find_in(d, "errorLabels") {
+    some(s) -> (fields.strings(s, "errorLabels") catch []).join(",")
+    none -> ""
+  }
+}
+
+fn has_label(e: Error, label: String) -> Bool {
+  (e.fields["labels"] ?? "").split(",").contains(label)
+}
+
+fn with_label(e: Error, label: String) -> Error {
+  if has_label(e, label) {
+    return e
+  }
+  let old = e.fields["labels"] ?? ""
+  with_field(e, "labels", old == "" ? label : "{old},{label}")
+}
+
+fn without_label(e: Error, label: String) -> Error {
+  var left: List[String] = []
+  for one in (e.fields["labels"] ?? "").split(",") {
+    if one != label and one != "" {
+      left.push(one)
+    }
+  }
+  with_field(e, "labels", left.join(","))
+}
+
+// The same failure, with one more thing said about it.
+fn with_field(e: Error, name: String, value: String) -> Error {
+  var all = e.fields
+  if value == "" {
+    all.remove(name)
+  } else {
+    all[name] = value
+  }
+  made(e.kind, e.message, all)
+}
+
+fn made(kind: Failure, message: String, all: Map[String, String]) -> Error {
+  match kind {
+    NotFound -> NotFound(message, all)
+    Invalid -> Invalid(message, all)
+    Unauthorized -> Unauthorized(message, all)
+    Forbidden -> Forbidden(message, all)
+    Conflict -> Conflict(message, all)
+    Unavailable -> Unavailable(message, all)
+    Failed -> Failed(message, all)
+  }
+}
+
+/*
+  A server's error as a failure of the right kind, so that a web server answers
+  with the right status by itself. `fields` has "code" and "code_name", the
+  server's words alone in "message", its "address", and its "labels" with
+  commas between them.
+*/
+fn raised(d: fields.Spot, address: String) -> Error {
+  let code = int_in(d, "code") ?? 0
+  let text = string_in(d, "errmsg")
+  let name = string_in(d, "codeName")
+  let e = of_code(code, name, text == "" ? "the server gave no reason" : text, address)
+  var out = e
+  let labels = labels_in(d)
+  if labels != "" {
+    out = with_field(out, "labels", labels)
+  }
+  match int_in(d, "baseBackoffMS") {
+    some(ms) -> if ms > 0 {
+      out = with_field(out, "backoff_ms", "{ms}")
+    }
+    none -> {}
+  }
+  out
+}
+
+fn of_code(code: Int, name: String, text: String, address: String) -> Error {
+  var all: Map[String, String] = {"message": text, "address": address}
+  if code != 0 {
+    all["code"] = "{code}"
+  }
+  if name != "" {
+    all["code_name"] = name
+  }
+  let state = state_of(code, text)
+  if state != "" {
+    all["state"] = state
+  }
+  if code == 50 {
+    all["timeout"] = "yes"
+  }
+  let what = code == 0 ? "" : (name == "" ? " [{code}]" : " [{name} {code}]")
+  let message = "mongodb: {text}{what}"
+  if state != "" or is_transient(code) {
+    return Unavailable(message, all)
+  }
+  match code {
+    // A duplicate key; a name or an index that's there already; two
+    // transactions that write to one document.
+    11000, 11001, 12582, 48, 68, 85, 86, 112, 225, 244, 251 -> Conflict(message, all)
+    // No such collection, index, cursor, user or role.
+    26, 27, 43, 11, 31 -> NotFound(message, all)
+    18 -> Unauthorized(message, all)
+    13, 8000 -> Forbidden(message, all)
+    // Out of time, too much work, nobody to answer.
+    50, 64, 70, 100, 133, 136, 202, 290, 292, 303, 317, 462 -> Unavailable(message, all)
+    // What was asked isn't right.
+    2, 4, 9, 14, 15, 17, 22, 28, 40, 52, 53, 54, 55, 56, 57, 59, 61, 66, 67, 72, 73, 115, 121, 197, 238, 263, 323 -> Invalid(message, all)
+    10334, 17280, 17419, 17420, 20 -> Invalid(message, all)
+    _ -> code >= 10_000 ? Invalid(message, all) : Failed(message, all)
+  }
+}
+
+// ---------------------------------------------------------------- an answer that says no
+
+// Why a command failed; none when it didn't.
+fn failure(r: Reply, address: String) -> Error? {
+  let d = fields.Spot(r.b, 3, r.at, r.end)
+  if (int_in(d, "ok") ?? 0) == 1 {
+    return none
+  }
+  raised(d, address)
+}

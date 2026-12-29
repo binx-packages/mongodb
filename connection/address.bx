@@ -145,7 +145,8 @@ fn parse(address: String) -> Settings! {
   }
 
   s = with_options(s, asked)?
-  checked(settled(s))
+  // (With a list in DNS, the list may say more.)
+  srv ? checked(s)? : checked(settled(s))?
 }
 
 // Text with %40 and the like in it. (A + stays a +: this isn't a form.)
@@ -324,6 +325,7 @@ fn with_options(given: Settings, text: String) -> Settings! {
       return wrong("{name} has no value")
     }
     s = with_option(s, name, value, raw)?
+    s.from_address.push(name)
   }
 
   // What doesn't go together.
@@ -633,10 +635,7 @@ private fn login_checked(s: Settings) -> ! {
   if s.password.contains("\0") or s.user.contains("\0") {
     return wrong("a user or a password can't have a zero byte")
   }
-  if s.auth_source == "" and s.user != "" {
-    return wrong("the login needs an authSource")
-  }
-  let external = s.auth_source == "$external"
+  let external = s.auth_source == "$external" or s.auth_source == ""
   match s.mechanism {
     Agreed -> {}
     ScramSha1, ScramSha256, Plain -> {

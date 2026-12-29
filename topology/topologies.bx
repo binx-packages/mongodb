@@ -1,0 +1,283 @@
+/*
+  topology/topologies.bx: what is known of all the servers together, and how one
+  server's news changes it. No network and no clock in here: only the rules. An
+  inner part of the mongodb package.
+*/
+
+import connection.wires.{stranger}
+import topology.descriptions.{Server, ServerKind}
+
+enum TopologyKind {
+  // Nobody has answered yet.
+  NotKnown = "Unknown"
+  Single = "Single"
+  Sharded = "Sharded"
+  NoPrimary = "ReplicaSetNoPrimary"
+  WithPrimary = "ReplicaSetWithPrimary"
+  Balanced = "LoadBalanced"
+}
+
+type Topology {
+  kind: TopologyKind = NotKnown
+  servers: List[Server] = []
+  set_name: String = ""
+
+  // The highest election seen: a primary from before it isn't one any more.
+  election: String = ""
+  set_version: Int? = none
+
+  // How many addresses the client was given.
+  seeds: Int = 1
+
+  // Why the servers can't be used by this package; "" when they can.
+  stranger: String = ""
+
+  fn find(self, address: String) -> Int? {
+    for i in 0..self.servers.len() {
+      if self.servers[i].address == address {
+        return i
+      }
+    }
+    none
+  }
+
+  fn server(self, address: String) -> Server? {
+    match self.find(address) {
+      some(i) -> self.servers[i]
+      none -> none
+    }
+  }
+
+  fn primary(self) -> Server? {
+    for s in self.servers {
+      if s.kind == descriptions.RsPrimary {
+        return s
+      }
+    }
+    none
+  }
+
+  // How long a session lives: as long as on the server that forgets first;
+  // none when some server has no sessions.
+  fn session_minutes(self) -> Int? {
+    var least: Int? = none
+    for s in self.servers {
+      if s.has_data() and s.kind != descriptions.Balancer {
+        match s.session_minutes {
+          some(n) -> if n < (least ?? n + 1) {
+            least = n
+          }
+          none -> return none
+        }
+      }
+    }
+    least
+  }
+
+  private var fn remove(self, address: String) {
+    match self.find(address) {
+      some(i) -> self.servers.remove_at(i)
+      none -> {}
+    }
+  }
+
+  private var fn replace(self, s: Server) {
+    match self.find(s.address) {
+      some(i) -> self.servers[i] = s
+      none -> {}
+    }
+  }
+
+  // Adds the members we didn't know.
+  private var fn meet(self, hosts: List[String]) {
+    for h in hosts {
+      match self.find(h) {
+        some(_) -> {}
+        none -> self.servers.push(Server(h))
+      }
+    }
+  }
+
+  private var fn look_for_primary(self) {
+    self.kind = match self.primary() {
+      some(_) -> WithPrimary
+      none -> NoPrimary
+    }
+  }
+
+  // ================================================================ one server's news
+
+  // The topology after a server said `news` (or nothing: then it's Unknown).
+  fn after(self, news: Server) -> Topology {
+    var t = self
+    match t.find(news.address) {
+      some(i) -> {
+        // The round trip is a moving average, kept while the server answers.
+        t.servers[i] = news
+      }
+      none -> return self
+    }
+
+    match t.kind {
+      Single -> {
+        if t.set_name != "" and news.has_data() and news.set_name != t.set_name {
+          t.replace(news.unknown("it's in the replica set \"{news.set_name}\", and not in \"{t.set_name}\""))
+        }
+      }
+      Balanced -> {}
+      NotKnown -> match news.kind {
+        Standalone -> {
+          // One of several addresses: it can't be in the same cluster.
+          if t.seeds == 1 {
+            t.kind = Single
+          } else {
+            t.remove(news.address)
+          }
+        }
+        Mongos -> t.kind = Sharded
+        RsPrimary -> t.from_primary(news)
+        RsSecondary, RsArbiter, RsOther -> {
+          t.kind = NoPrimary
+          t.from_member(news)
+        }
+        _ -> {}
+      }
+      Sharded -> match news.kind {
+        Unknown, Mongos -> {}
+        _ -> t.remove(news.address)
+      }
+      NoPrimary, WithPrimary -> match news.kind {
+        Standalone, Mongos -> {
+          t.remove(news.address)
+          t.look_for_primary()
+        }
+        RsPrimary -> t.from_primary(news)
+        RsSecondary, RsArbiter, RsOther -> t.from_member(news)
+        _ -> t.look_for_primary()
+      }
+    }
+
+    t.stranger = ""
+    for s in t.servers {
+      if s.kind != descriptions.Unknown and s.kind != descriptions.Balancer and t.stranger == "" {
+        t.stranger = stranger(s)
+      }
+    }
+    t
+  }
+
+  // A member that isn't the primary.
+  private var fn from_member(self, news: Server) {
+    if self.set_name == "" {
+      self.set_name = news.set_name
+    }
+    if self.set_name != news.set_name {
+      self.remove(news.address)
+      self.look_for_primary()
+      return
+    }
+    // With a primary, its list of members is the one that counts.
+    if self.kind == NoPrimary {
+      self.meet(news.hosts)
+    }
+    if news.me != "" and news.me != news.address {
+      // It's known under another name, which is in the list.
+      self.remove(news.address)
+    }
+    self.look_for_primary()
+  }
+
+  private var fn from_primary(self, news: Server) {
+    if self.set_name == "" {
+      self.set_name = news.set_name
+    }
+    if self.set_name != news.set_name {
+      self.remove(news.address)
+      self.look_for_primary()
+      return
+    }
+    if self.is_stale(news) {
+      self.replace(news.unknown("primary marked stale due to electionId/setVersion mismatch"))
+      self.look_for_primary()
+      return
+    }
+
+    // There's one primary: whoever said so before was replaced.
+    for s in self.servers {
+      if s.address != news.address and s.kind == descriptions.RsPrimary {
+        self.replace(s.unknown("primary marked stale due to discovery of newer primary"))
+      }
+    }
+    self.meet(news.hosts)
+    for s in self.servers {
+      if not news.hosts.contains(s.address) {
+        self.remove(s.address)
+      }
+    }
+    self.look_for_primary()
+  }
+
+  // Whether a primary was elected before one we know already. If not, its
+  // election is the one to compare with from now on.
+  private var fn is_stale(self, news: Server) -> Bool {
+    let ours = self.set_version ?? -1
+    let theirs = news.set_version ?? -1
+
+    // From MongoDB 6.0 on the election decides, before it the version of the
+    // set's configuration. (Ids are compared as text: it's the same order.)
+    if news.max_wire >= 17 {
+      if news.election > self.election or (news.election == self.election and theirs >= ours) {
+        self.election = news.election
+        self.set_version = news.set_version
+        return false
+      }
+      return true
+    }
+    if theirs >= 0 and news.election != "" {
+      if ours >= 0 and self.election != "" and (ours > theirs or (ours == theirs and self.election > news.election)) {
+        return true
+      }
+      self.election = news.election
+    }
+    if theirs > ours {
+      self.set_version = news.set_version
+    }
+    false
+  }
+
+  // ================================================================ the list of DNS changed
+
+  // For mongodb+srv://: the servers that DNS lists now.
+  fn relisted(self, hosts: List[String]) -> Topology {
+    var t = self
+    for s in self.servers {
+      if not hosts.contains(s.address) {
+        t.remove(s.address)
+      }
+    }
+    t.meet(hosts)
+    t
+  }
+}
+
+// What is known before anybody answers.
+fn beginning(hosts: List[String], direct: Bool, balanced: Bool, set_name: String) -> Topology {
+  var servers: List[Server] = []
+  for h in hosts {
+    if balanced {
+      servers.push(Server(h, descriptions.Balancer))
+    } else {
+      servers.push(Server(h))
+    }
+  }
+  let kind = if balanced {
+    Balanced
+  } else if direct {
+    Single
+  } else if set_name != "" {
+    NoPrimary
+  } else {
+    NotKnown
+  }
+  Topology(kind: kind, servers: servers, set_name: set_name, seeds: hosts.len())
+}

@@ -1,0 +1,451 @@
+/*
+  topology/pools.bx: the connections to one server, shared by every process of
+  the program. An inner part of the mongodb package.
+
+  Whoever needs a connection takes a free one from a channel, or opens one while
+  there's room. A keeper owns them all: a connection stays open when the process
+  that opened it ends, and one that was in the hands of a process that crashed is
+  closed.
+*/
+
+import process
+import shared
+import time
+import connection.links.{Link, after, left, sooner}
+import connection.options.{Host, Settings}
+import connection.replies.{with_field}
+import connection.watching.{PoolChange, PoolEvent}
+import connection.wires.{Wire}
+import login.logging_in.{Keyring, open}
+
+// What all the connections of a client have in common.
+type Base {
+  settings: Settings
+
+  // The numbers of messages, of operations and of connections.
+  requests: shared.Number
+  operations: shared.Number
+  connections: shared.Number
+  ring: Keyring
+}
+
+fn base(s: Settings) -> Base {
+  Base(s, shared.number(1), shared.number(1), shared.number(1), logging_in.keyring())
+}
+
+// Twice a second: who crashed, what's too old, and whether there are enough.
+let LOOK_EVERY = 500
+
+private enum Slot {
+  Free(wire: Wire, since_ms: Int)
+
+  // Look again: there may be room now, or bad news.
+  Nudge
+}
+
+private enum Care {
+  Adopt(id: Int, link: Link, reply: Channel[Bool])
+  Gone(id: Int)
+  Sweep
+
+  // Close what's in use too.
+  Interrupt
+  Fill
+  Shut
+}
+
+type Pool {
+  base: Base
+  host: Host
+  address: String
+  private free: Channel[Slot]
+  private care: Channel[Care]
+
+  // Connections there are, in use, and being opened; processes that wait.
+  total: shared.Number
+  in_use: shared.Number
+  private opening: shared.Number
+  private waiting: shared.Number
+
+  // Connections from before the last `clear` aren't used again.
+  private generation: shared.Number
+  private services: shared.Table[String, Int]
+
+  // 0 ready, 1 paused, 2 closed.
+  private state: shared.Number
+  private lent: shared.Table[Int, Process]
+
+  // ================================================================ taking one
+
+  fn check_out(self, deadline: Int) -> Wire! {
+    let begun = time.now_ns()
+    self.tell(watching.CheckOutStarted, 0, "", 0)
+    let until = sooner(deadline, after(self.base.settings.wait_queue_ms))
+
+    self.waiting.add(1)
+    let got = self.next(until, deadline) catch e {
+      self.waiting.add(-1)
+      let why = (e.fields["timeout"] ?? "") == "yes" ? "timeout" : "error"
+      self.tell(watching.CheckOutFailed, 0, why, since(begun))
+      return e
+    }
+    let others = self.waiting.add(-1)
+    self.in_use.add(1)
+    self.lent.put(got.id, process.current())
+    if others > 0 and self.has_room() {
+      // We may have taken the word that was for somebody else.
+      self.free.send(Nudge)
+    }
+    self.tell(watching.CheckedOut, got.id, "", since(begun))
+    got
+  }
+
+  private fn next(self, until: Int, deadline: Int) -> Wire! {
+    while true {
+      let state = self.state.get()
+      if state == 2 {
+        return Failed("mongodb: the client is closed")
+      }
+      if state == 1 {
+        return Unavailable("mongodb: {self.address}: the connections were closed after an error", {"network": "yes", "cleared": "yes"})
+      }
+
+      var slot = self.free.receive_within(0).value()
+      match slot {
+        none -> {
+          if self.take_room() {
+            return self.opened(deadline)?
+          }
+          if until == 0 {
+            slot = self.free.receive()
+          } else {
+            slot = self.free.receive_within(left(until)).value()
+          }
+          match slot {
+            some(_) -> {}
+            none -> {
+              if until > 0 and time.now_ms() >= until {
+                return Unavailable(
+                  "mongodb: {self.address}: all {self.total.get()} connections were busy for too long (max_pool_size is {self.base.settings.max_pool_size})",
+                  {"timeout": "yes"},
+                )
+              }
+            }
+          }
+        }
+        some(_) -> {}
+      }
+      match slot {
+        some(Free(wire, since_ms)) -> {
+          let why = self.unfit(wire, since_ms)
+          if why == "" {
+            return wire
+          }
+          self.drop(wire, why)
+        }
+        _ -> {}
+      }
+    }
+  }
+
+  // Why a connection that rested can't be used; "" when it can.
+  private fn unfit(self, wire: Wire, since_ms: Int) -> String {
+    let rested = time.now_ms() - since_ms
+    let s = self.base.settings
+    if wire.generation < self.generation_of(wire.server.service) {
+      return "stale"
+    }
+    if s.max_idle_ms > 0 and rested > s.max_idle_ms {
+      return "idle"
+    }
+    rested >= s.check_idle_ms and not wire.link.quiet() ? "error" : ""
+  }
+
+  // ---------------------------------------------------------------- opening one
+
+  private fn has_room(self) -> Bool {
+    let s = self.base.settings
+    (s.max_pool_size == 0 or self.total.get() < s.max_pool_size) and self.opening.get() < s.max_connecting
+  }
+
+  // Takes a place among the connections, and one among those being opened.
+  private fn take_room(self) -> Bool {
+    let s = self.base.settings
+    if self.opening.add(1) > s.max_connecting {
+      self.opening.add(-1)
+      return false
+    }
+    if s.max_pool_size > 0 and self.total.add(1) > s.max_pool_size {
+      self.total.add(-1)
+      self.opening.add(-1)
+      return false
+    }
+    if s.max_pool_size == 0 {
+      self.total.add(1)
+    }
+    true
+  }
+
+  private fn opened(self, deadline: Int) -> Wire! {
+    let begun = time.now_ns()
+    let id = self.base.connections.add(1) - 1
+    self.tell(watching.ConnectionCreated, id, "", 0)
+    let until = sooner(deadline, after(self.base.settings.connect_ms))
+    let made = self.made(id, until) catch e {
+      self.opening.add(-1)
+      self.total.add(-1)
+      self.tell(watching.ConnectionClosed, id, "error", 0)
+      self.nudge()
+      return with_field(e, "opening", "yes")
+    }
+    self.opening.add(-1)
+    self.nudge()
+    self.tell(watching.ConnectionReady, id, "", since(begun))
+    made
+  }
+
+  private fn made(self, id: Int, until: Int) -> Wire! {
+    var wire = open(self.host, self.base.settings, id, self.generation.get(), self.base.requests, self.base.ring, until)?
+    if wire.server.service != "" {
+      wire.generation = self.generation_of(wire.server.service)
+    }
+    let reply: Channel[Bool] = channel()
+    self.care.send(Adopt(id, wire.link, reply))
+    match reply.receive_within(5000).value() {
+      some(true) -> return wire
+      _ -> {}
+    }
+    wire.link.close()
+    return links.lost(self.address, "the connection was closed at once")
+  }
+
+  // ================================================================ giving it back
+
+  // `why`: "" when the connection can be used again.
+  fn check_in(self, wire: Wire, why: String) {
+    let _ = self.lent.forget(wire.id)
+    self.in_use.add(-1)
+    self.tell(watching.CheckedIn, wire.id, "", 0)
+    if why != "" {
+      self.drop(wire, why)
+    } else if self.state.get() == 2 {
+      self.drop(wire, "pool closed")
+    } else if wire.generation < self.generation_of(wire.server.service) {
+      self.drop(wire, "stale")
+    } else {
+      self.free.send(Free(wire, time.now_ms()))
+    }
+  }
+
+  private fn drop(self, wire: Wire, why: String) {
+    wire.link.close()
+    self.care.send(Gone(wire.id))
+    self.total.add(-1)
+    self.tell(watching.ConnectionClosed, wire.id, why, 0)
+    self.nudge()
+  }
+
+  private fn nudge(self) {
+    if self.waiting.get() > 0 {
+      self.free.send(Nudge)
+    }
+  }
+
+  // ================================================================ the server's news
+
+  fn generation_of(self, service: String) -> Int {
+    service == "" ? self.generation.get() : self.services.get(service) ?? 0
+  }
+
+  // No connection from before now is used again, and nobody gets one until
+  // `ready`. `service`: behind a load balancer, only those to one server.
+  // `interrupt`: the ones in use are closed too.
+  fn clear(self, service: String, interrupt: Bool) {
+    if service != "" {
+      let _ = self.services.update(service, fn(n) => (n ?? 0) + 1)
+    } else {
+      self.generation.add(1)
+      if not self.base.settings.load_balanced {
+        let _ = self.state.swap(0, 1)
+      }
+    }
+    self.tell(watching.PoolCleared, 0, "", 0)
+    for _ in 0..self.waiting.get() {
+      self.free.send(Nudge)
+    }
+    if interrupt {
+      self.care.send(Interrupt)
+    }
+    self.care.send(Sweep)
+  }
+
+  // The server answers: connections can be opened.
+  fn ready(self) {
+    if self.state.swap(1, 0) {
+      self.tell(watching.PoolReady, 0, "", 0)
+      self.nudge()
+      if self.base.settings.min_pool_size > 0 {
+        self.care.send(Fill)
+      }
+    }
+  }
+
+  fn close(self) {
+    if self.state.set(2) != 2 {
+      for _ in 0..self.waiting.get() {
+        self.free.send(Nudge)
+      }
+      self.care.send(Shut)
+      self.tell(watching.PoolClosed, 0, "", 0)
+    }
+  }
+
+  fn tell(self, change: PoolChange, connection: Int, reason: String, microseconds: Int) {
+    match self.base.settings.hooks.pool {
+      some(f) -> f(PoolEvent(change, self.address, connection, reason, microseconds))
+      none -> {}
+    }
+  }
+
+  // ================================================================ the keeper
+
+  // Free connections that are too old, or from before an error.
+  private fn sweep(self) {
+    let count = self.total.get()
+    for _ in 0..count {
+      match self.free.receive_within(0).value() {
+        some(Free(wire, since_ms)) -> {
+          let why = self.state.get() == 2 ? "pool closed" : self.unfit(wire, since_ms)
+          if why == "" {
+            self.free.send(Free(wire, since_ms))
+          } else {
+            self.drop(wire, why)
+          }
+        }
+        some(Nudge) -> self.nudge()
+        none -> return
+      }
+    }
+  }
+
+  // Opens connections up to `min_pool_size`, in a process of its own.
+  private fn fill(self) {
+    let least = self.base.settings.min_pool_size
+    while self.state.get() == 0 and self.total.get() < least and self.take_room() {
+      let wire = self.opened(0) catch _ {
+        return
+      }
+      self.free.send(Free(wire, time.now_ms()))
+    }
+  }
+
+  // Connections whose process ended while it had them: nobody knows what was
+  // being said, so they're closed.
+  private fn reap(self, links: Map[Int, Link]) -> List[Int] {
+    var gone: List[Int] = []
+    for id in self.lent.keys() {
+      match self.lent.get(id) {
+        some(who) -> if who.ended() and self.lent.forget(id) {
+          match links[id] {
+            some(l) -> l.close()
+            none -> {}
+          }
+          self.in_use.add(-1)
+          self.total.add(-1)
+          self.tell(watching.ConnectionClosed, id, "error", 0)
+          self.nudge()
+          gone.push(id)
+        }
+        none -> {}
+      }
+    }
+    gone
+  }
+
+  // The keeper's work, until the pool is closed.
+  fn keep(self) {
+    var links: Map[Int, Link] = {}
+    var filler: Process? = none
+    var next = time.now_ms() + LOOK_EVERY
+
+    while true {
+      match self.care.receive_within(left(next)).value() {
+        some(Adopt(id, link, reply)) -> {
+          let kept = link.keep()
+          if kept {
+            links[id] = link
+          }
+          reply.send(kept)
+        }
+        some(Gone(id)) -> links.remove(id)
+        some(Sweep) -> self.sweep()
+        some(Interrupt) -> {
+          for id in self.lent.keys() {
+            match links[id] {
+              some(l) -> l.close()
+              none -> {}
+            }
+          }
+        }
+        some(Fill) -> next = 0
+        some(Shut) -> {
+          self.sweep()
+          if links.len() == 0 {
+            return
+          }
+        }
+        none -> {}
+      }
+
+      if time.now_ms() >= next {
+        next = time.now_ms() + LOOK_EVERY
+        for id in self.reap(links) {
+          links.remove(id)
+        }
+        if self.base.settings.max_idle_ms > 0 or self.state.get() == 2 {
+          self.sweep()
+        }
+        if self.state.get() == 2 {
+          if links.len() == 0 {
+            return
+          }
+        } else if self.total.get() < self.base.settings.min_pool_size {
+          let busy = match filler {
+            some(f) -> not f.ended()
+            none -> false
+          }
+          if not busy {
+            filler = spawn self.fill()
+          }
+        }
+      }
+    }
+  }
+}
+
+private fn since(ns: Int) -> Int {
+  (time.now_ns() - ns) / 1000
+}
+
+// The connections to one server. It's paused until the server has answered.
+fn pool(b: Base, host: Host) -> Pool {
+  let care: Channel[Care] = channel()
+  let p = Pool(
+    base: b,
+    host: host,
+    address: host.text(),
+    free: channel(),
+    care: care,
+    total: shared.number(0),
+    in_use: shared.number(0),
+    opening: shared.number(0),
+    waiting: shared.number(0),
+    generation: shared.number(0),
+    services: shared.table(),
+    state: shared.number(b.settings.load_balanced ? 0 : 1),
+    lent: shared.table(),
+  )
+  spawn p.keep()
+  p.tell(watching.PoolCreated, 0, "", 0)
+  p
+}

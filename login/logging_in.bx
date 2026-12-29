@@ -1,0 +1,224 @@
+/*
+  login/logging_in.bx: saying who we are on a new connection, with any of the
+  mechanisms. An inner part of the mongodb package.
+*/
+
+import net
+import shared
+import time
+import bson.bits.{no_bytes}
+import bson.reading.{decode}
+import bson.values.{Doc}
+import connection.options.{Host, Settings}
+import connection.replies.{with_field}
+import connection.wires.{Met, Wire, meet}
+import login.amazon.{Signer, signer}
+import login.scram.{Scram, start}
+import topology.descriptions
+import login.tokens.{Purse, may_have_token, token}
+
+// What the connections of a client keep of their logins.
+type Keyring {
+  keys: shared.Table[String, Bytes]
+  purse: Purse
+}
+
+fn keyring() -> Keyring {
+  Keyring(shared.table(), tokens.purse())
+}
+
+fn needs_login(s: Settings) -> Bool {
+  s.user != "" or s.mechanism != options.Agreed
+}
+
+// A connection that's ready for commands: opened, greeted and logged in.
+fn open(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number, ring: Keyring, deadline: Int) -> Wire! {
+  if not needs_login(s) {
+    return meet(to, s, id, generation, numbers, Doc(), deadline)?.wire
+  }
+
+  // The first step of the login goes with the greeting: a round trip less.
+  var extra = Doc()
+  let strong = s.mechanism != options.ScramSha1
+  let scram = start(strong, s.user, s.password)
+  match s.mechanism {
+    Agreed -> {
+      extra.put("saslSupportedMechs", "{s.auth_source}.{s.user}")
+      extra.put("speculativeAuthenticate", scram_start(scram).with("db", s.auth_source))
+    }
+    ScramSha1, ScramSha256 -> extra.put("speculativeAuthenticate", scram_start(scram).with("db", s.auth_source))
+    X509 -> extra.put("speculativeAuthenticate", certificate(s).with("db", "$external"))
+    Oidc -> {
+      let known = ring.purse.token()
+      if known != "" {
+        extra.put("speculativeAuthenticate", token_start(known)?.with("db", "$external"))
+      }
+    }
+    Plain, Aws -> {}
+  }
+  let met = meet(to, s, id, generation, numbers, extra, deadline)?
+  let wire = met.wire
+  login(wire, met, scram, s, ring, deadline) catch e {
+    wire.link.close()
+    return told(e)
+  }
+  wire
+}
+
+// A login that failed is marked: the connections to the server are fine, and
+// nobody should try again by himself.
+private fn told(e: Error) -> Error {
+  with_field(e, "login", "yes")
+}
+
+private fn login(wire: Wire, met: Met, scram: Scram, s: Settings, ring: Keyring, deadline: Int) -> ! {
+  if wire.server.kind == descriptions.RsArbiter {
+    return
+  }
+  let ahead = met.answer.doc("speculativeAuthenticate")
+  match s.mechanism {
+    Agreed -> {
+      let theirs = met.answer.strings("saslSupportedMechs") ?? []
+      if theirs.contains("SCRAM-SHA-256") {
+        with_scram(wire, scram, ahead, s, ring, deadline)?
+      } else {
+        with_scram(wire, start(false, s.user, s.password), none, s, ring, deadline)?
+      }
+    }
+    ScramSha1, ScramSha256 -> with_scram(wire, scram, ahead, s, ring, deadline)?
+    X509 -> match ahead {
+      some(_) -> {}
+      none -> {
+        let _ = wire.run("$external", certificate(s), deadline)?
+      }
+    }
+    Plain -> with_password(wire, s, deadline)?
+    Aws -> with_amazon(wire, signer(s)?, deadline)?
+    Oidc -> match ahead {
+      some(_) -> {}
+      none -> with_token(wire, s, ring, deadline)?
+    }
+  }
+}
+
+// Says it again on an open connection, when the server asks for it.
+fn again(wire: Wire, s: Settings, ring: Keyring, spent: String, deadline: Int) -> ! {
+  ring.purse.forget(spent)
+  if s.mechanism == options.Oidc {
+    with_token(wire, s, ring, deadline) catch e { return told(e) }
+    return
+  }
+  let met = Met(wire, Doc().with("saslSupportedMechs", ["SCRAM-SHA-256"]))
+  let scram = start(s.mechanism != options.ScramSha1, s.user, s.password)
+  login(wire, met, scram, s, ring, deadline) catch e { return told(e) }
+}
+
+// ================================================================ one conversation
+
+private fn say(mechanism: String, payload: Bytes) -> Doc {
+  Doc().with("saslStart", 1).with("mechanism", mechanism).with("payload", payload)
+}
+
+private fn go_on(answer: Doc, payload: Bytes) -> Doc {
+  Doc().with("saslContinue", 1).with("conversationId", answer.get("conversationId") ?? values.Int32(1)).with("payload", payload)
+}
+
+private fn done(answer: Doc) -> Bool {
+  answer.bool("done") ?? false
+}
+
+private fn words(answer: Doc) -> String {
+  (answer.bytes("payload") ?? no_bytes()).to_string() ?? ""
+}
+
+// ---------------------------------------------------------------- SCRAM
+
+private fn scram_start(scram: Scram) -> Doc {
+  say(scram.name(), scram.first().to_bytes()).with("options", Doc().with("skipEmptyExchange", true))
+}
+
+private fn with_scram(wire: Wire, scram: Scram, ahead: Doc?, s: Settings, ring: Keyring, deadline: Int) -> ! {
+  let source = s.auth_source
+  let first = match ahead {
+    some(d) -> d
+    none -> wire.run(source, scram_start(scram), deadline)?
+  }
+  let proof = scram.proof(words(first), ring.keys)?
+  var last = wire.run(source, go_on(first, proof.message.to_bytes()), deadline)?
+  proof.checked(words(last))?
+  // An older server wants one more step, with nothing in it.
+  var steps = 0
+  while not done(last) {
+    steps += 1
+    if steps > 2 {
+      return Unauthorized("mongodb: the login with the server failed: it never ends")
+    }
+    last = wire.run(source, go_on(last, no_bytes()), deadline)?
+  }
+}
+
+// ---------------------------------------------------------------- the others
+
+private fn certificate(s: Settings) -> Doc {
+  let d = Doc().with("authenticate", 1).with("mechanism", "MONGODB-X509")
+  s.user == "" ? d : d.with("user", s.user)
+}
+
+private fn with_password(wire: Wire, s: Settings, deadline: Int) -> ! {
+  if not wire.link.is_secure() and not s.plain_without_tls and not is_here(wire.host.name) {
+    return Invalid("mongodb: PLAIN sends the password as it is, so it needs TLS (or plain_without_tls, if the network is yours alone)")
+  }
+  let _ = wire.run(s.auth_source, say("PLAIN", "\0{s.user}\0{s.password}".to_bytes()), deadline)?
+}
+
+private fn is_here(host: String) -> Bool {
+  host == "localhost" or host == "::1" or (host.starts_with("127.") and not net.is_public(host))
+}
+
+private fn with_amazon(wire: Wire, by: Signer, deadline: Int) -> ! {
+  let first = wire.run("$external", say("MONGODB-AWS", by.first()?), deadline)?
+  let answer = by.second(first.bytes("payload") ?? no_bytes(), time.now())?
+  let _ = wire.run("$external", go_on(first, answer), deadline)?
+}
+
+private fn token_start(jwt: String) -> Doc! {
+  say("MONGODB-OIDC", Doc().with("jwt", jwt).to_bytes()?)
+}
+
+private fn with_token(wire: Wire, s: Settings, ring: Keyring, deadline: Int) -> ! {
+  match s.oidc_person {
+    some(_) -> {
+      if not may_have_token(wire.host.name, s.oidc_hosts) {
+        return Forbidden("mongodb: a person's token isn't sent to {wire.host.name}: it isn't in oidc_hosts")
+      }
+      if ring.purse.token() == "" and not ring.purse.kept.has("refresh") {
+        two_steps(wire, s, ring, deadline)?
+        return
+      }
+    }
+    none -> {}
+  }
+  let first = token(s, ring.purse, none, deadline)?
+  let _ = wire.run("$external", token_start(first)?, deadline) catch e {
+    if (e.fields["code"] ?? "") != "18" {
+      return e
+    }
+    // The server doesn't take it any more: once more with a new one.
+    ring.purse.forget(first)
+    let _ = ring.purse.kept.forget("refresh")
+    let second = token(s, ring.purse, none, deadline)?
+    let _ = wire.run("$external", token_start(second)?, deadline)?
+    return
+  }
+}
+
+// For a person: the server says first where to log in.
+private fn two_steps(wire: Wire, s: Settings, ring: Keyring, deadline: Int) -> ! {
+  let who = s.user == "" ? Doc() : Doc().with("n", s.user)
+  let first = wire.run("$external", say("MONGODB-OIDC", who.to_bytes()?), deadline)?
+  let about = decode(first.bytes("payload") ?? no_bytes()) catch _ {
+    return Unauthorized("mongodb: the login with MONGODB-OIDC failed: the server doesn't say where to log in")
+  }
+  let got = token(s, ring.purse, about, deadline)?
+  let _ = wire.run("$external", go_on(first, Doc().with("jwt", got).to_bytes()?), deadline)?
+}

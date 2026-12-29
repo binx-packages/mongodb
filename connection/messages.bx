@@ -1,0 +1,209 @@
+/*
+  connection/messages.bx: the messages of MongoDB's protocol: OP_MSG, and
+  OP_COMPRESSED around it. An inner part of the mongodb package.
+*/
+
+import gzip
+import snappy
+import zstd
+import bson.reading.{Limits, size_of}
+import bson.writing.{Out}
+import connection.links.{Link, lost}
+import connection.options.{Compressor}
+import connection.replies.{Reply}
+
+let MSG = 2013
+let COMPRESSED = 2012
+
+// Many documents beside a command: the ones to insert, say.
+type Sequence {
+  name: String
+
+  // BSON documents, one after the other.
+  docs: List[Byte]
+}
+
+/*
+  A command as a message. `front` and `back` are the fields of its document, in
+  BSON without the length before and the zero after: `front` is what the
+  operation asks, `back` what every try adds (the session, the database).
+*/
+fn written(request: Int, front: List[Byte], back: List[Byte], more: List[Sequence], silent: Bool) -> Bytes {
+  let body = front.len() + back.len() + 5
+  var size = 21 + body
+  for s in more {
+    size += 1 + 4 + s.name.len() + 1 + s.docs.len()
+  }
+  var out = Out()
+  out.int32(size)
+  out.int32(request)
+  out.int32(0)
+  out.int32(MSG)
+  // (2: the server gives no answer.)
+  out.int32(silent ? 2 : 0)
+  out.bytes.push(0)
+  out.int32(body)
+  out.bytes.append(front)
+  out.bytes.append(back)
+  out.bytes.push(0)
+  for s in more {
+    out.bytes.push(1)
+    out.int32(4 + s.name.len() + 1 + s.docs.len())
+    out.bytes.append(s.name.to_bytes())
+    out.bytes.push(0)
+    out.bytes.append(s.docs)
+  }
+  out.bytes.to_bytes()
+}
+
+// The same message, made smaller.
+fn squeezed(message: Bytes, how: Compressor, zlib_level: Int, zstd_level: Int) -> Bytes {
+  let body = message.slice(16, message.len())
+  let small = match how {
+    Snappy -> snappy.compress(body)
+    Zlib -> zlib(body, zlib_level)
+    Zstd -> zstd.compress_level(body, zstd_level)
+  }
+  var out = Out()
+  out.int32(25 + small.len())
+  out.int32(message.int32_le(4))
+  out.int32(0)
+  out.int32(COMPRESSED)
+  out.int32(MSG)
+  out.int32(body.len())
+  out.bytes.push(match how {
+    Snappy -> 1
+    Zlib -> 2
+    Zstd -> 3
+  })
+  out.bytes.append(small)
+  out.bytes.to_bytes()
+}
+
+// zlib (RFC 1950): two bytes, deflate, and a checksum.
+private fn zlib(data: Bytes, level: Int) -> Bytes {
+  let sum = adler32(data)
+  var out: List[Byte] = [0x78, 0x9C]
+  out.append(gzip.deflate(data, level < 0 ? 6 : level))
+  out.push((sum >> 24) & 255)
+  out.push((sum >> 16) & 255)
+  out.push((sum >> 8) & 255)
+  out.push(sum & 255)
+  out.to_bytes()
+}
+
+private fn adler32(data: Bytes) -> Int {
+  var a = 1
+  var b = 0
+  var at = 0
+  let n = data.len()
+  while at < n {
+    // (As many as fit before the sums must be made smaller.)
+    let end = at + 3800 < n ? at + 3800 : n
+    while at < end {
+      a += data.byte(at)
+      b += a
+      at += 1
+    }
+    a = a % 65521
+    b = b % 65521
+  }
+  (b << 16) | a
+}
+
+private fn unzlib(data: Bytes, size: Int) -> Bytes! {
+  let n = data.len()
+  if n < 6 or data.byte(0) & 15 != 8 or data.uint16_be(0) % 31 != 0 or data.byte(1) & 32 != 0 {
+    return Invalid("it isn't zlib")
+  }
+  let out = gzip.inflate(data.slice(2, n - 4), size)
+  if adler32(out) != data.uint32_be(n - 4) {
+    return Invalid("its checksum is wrong")
+  }
+  out
+}
+
+// ================================================================ reading
+
+// The next message as a reply to `request`. (0: to any.)
+fn receive(link: Link, request: Int, deadline: Int, host: String, limits: Limits) -> Reply! {
+  var data = link.receive(deadline, host)?
+  while data.len() < 16 {
+    data = data + link.receive(deadline, host)?
+  }
+  let size = data.int32_le(0)
+  if size < 21 or size > limits.max_size {
+    return lost(host, "it sent a message of {size} bytes, and the limit is {limits.max_size}")
+  }
+  if data.len() < size {
+    // Long answers come in many parts: joined once.
+    var parts: List[Byte] = []
+    parts.append(data)
+    while parts.len() < size {
+      parts.append(link.receive(deadline, host)?)
+    }
+    data = parts.to_bytes()
+  }
+  if data.len() > size {
+    return lost(host, "it sent more than one answer")
+  }
+  if request != 0 and data.int32_le(8) != request {
+    return lost(host, "it answered another question")
+  }
+  opened(data, host, limits)
+}
+
+// A whole message, taken out of what's around it.
+fn opened(message: Bytes, host: String, limits: Limits) -> Reply! {
+  var data = message
+  var kind = data.int32_le(12)
+  var at = 16
+  if kind == COMPRESSED {
+    if data.len() < 25 {
+      return lost(host, "its message is broken")
+    }
+    kind = data.int32_le(16)
+    let size = data.int32_le(20)
+    if size < 5 or size > limits.max_size {
+      return lost(host, "it sent a compressed message of {size} bytes, and the limit is {limits.max_size}")
+    }
+    data = grown(data.byte(24), data.slice(25, data.len()), size) catch e {
+      return lost(host, "its compressed message is broken: {e.message}")
+    }
+    if data.len() != size {
+      return lost(host, "its compressed message doesn't have the size it says")
+    }
+    at = 0
+  }
+  if kind != MSG {
+    return lost(host, "it doesn't speak this protocol (message {kind})")
+  }
+  let flags = data.uint32_le(at)
+  // Bits from 0 to 15 must be known: 1 for a checksum, 2 for more to come.
+  if flags & 0xFFFC != 0 {
+    return lost(host, "its message has marks that aren't known ({flags})")
+  }
+  var end = data.len()
+  if flags & 1 == 1 {
+    end -= 4
+    if message.int32_le(12) == MSG and end > at and gzip.crc32c(data.slice(0, end), 0) != data.uint32_le(end) {
+      return lost(host, "the checksum of its message is wrong")
+    }
+  }
+  // An answer has one part: a document.
+  let size = end > at + 5 and data.byte(at + 4) == 0 ? size_of(data, 3, at + 5, end) : -1
+  if size < 0 or at + 5 + size != end {
+    return lost(host, "its message is broken")
+  }
+  Reply(data, at + 5, end, flags & 2 == 2, Limits(limits.max_depth, 0, limits.max_values))
+}
+
+private fn grown(how: Int, data: Bytes, size: Int) -> Bytes! {
+  match how {
+    0 -> data
+    1 -> snappy.decompress_with(data, snappy.Options(size))?
+    2 -> unzlib(data, size)?
+    3 -> zstd.decompress_with(data, zstd.Options(max_size: size))?
+    _ -> return Invalid("the compressor {how} isn't known")
+  }
+}

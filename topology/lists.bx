@@ -1,0 +1,211 @@
+/*
+  topology/lists.bx: mongodb+srv:// addresses: DNS lists the servers and some
+  options. An inner part of the mongodb package.
+*/
+
+import dns
+import math
+import time
+import connection.address.{checked, settled, with_options}
+import connection.options.{Host, Settings}
+import topology.clusters.{Cluster}
+import connection.watching
+
+type Found {
+  settings: Settings
+  hosts: List[Host]
+}
+
+private fn failed(name: String, why: String) -> Error {
+  Unavailable("mongodb: the servers of {name} can't be found: {why}")
+}
+
+// Asks DNS for the servers and the options of the address.
+fn looked_up(s: Settings) -> Found! {
+  let r = resolver(s)?
+  var hosts: List[Host] = []
+  for h in listed(r, s)? {
+    if not is_good(h, s) {
+      return Forbidden("mongodb: DNS lists {h.text()} for {s.srv_name}, which isn't in its domain")
+    }
+    hosts.push(h)
+  }
+
+  var out = s
+  let texts: List[String]! = r.texts(s.srv_name)
+  match texts {
+    ok(all) -> {
+      if all.len() > 1 {
+        return Invalid("mongodb: {s.srv_name} has {all.len()} TXT records, and can have one")
+      }
+      if all.len() == 1 {
+        out = with_texts(s, all[0])?
+      }
+    }
+    err(NotFound) -> {}
+    err(e) -> return failed(s.srv_name, e.message)
+  }
+  out = checked(settled(out))?
+  Found(out, some_of(hosts, s.srv_max_hosts))
+}
+
+private fn resolver(s: Settings) -> dns.Resolver! {
+  if s.dns_servers.len() > 0 {
+    return dns.resolver(s.dns_servers)
+  }
+  dns.system_resolver()
+}
+
+private fn listed(r: dns.Resolver, s: Settings) -> List[Host]! {
+  let found = r.services(s.srv_service, "tcp", s.srv_name) catch e {
+    return failed(s.srv_name, e.message)
+  }
+  if found.len() == 0 {
+    return failed(s.srv_name, "DNS lists none")
+  }
+  var out: List[Host] = []
+  for t in found {
+    let name = t.host.ends_with(".") ? t.host.slice(0, t.host.len() - 1) : t.host
+    out.push(Host(name.lower(), t.port))
+  }
+  out
+}
+
+// The options of a TXT record: only these three, and never over what the
+// address says.
+private fn with_texts(s: Settings, text: String) -> Settings! {
+  let said = with_options(Settings(), text) catch e {
+    return Invalid("mongodb: the TXT record of {s.srv_name}: {e.message.replace("mongodb: ", "")}")
+  }
+  var out = s
+  for name in said.from_address {
+    match name {
+      "authSource" -> if not s.from_address.contains(name) {
+        out.auth_source = said.auth_source
+      }
+      "replicaSet" -> if not s.from_address.contains(name) {
+        out.replica_set = said.replica_set
+      }
+      "loadBalanced" -> if not s.from_address.contains(name) {
+        out.load_balanced = said.load_balanced
+      }
+      _ -> return Invalid("mongodb: the TXT record of {s.srv_name} can only have authSource, replicaSet and loadBalanced, not {name}")
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- which names are good
+
+// DNS isn't to be trusted blindly: a server it names must be in the domain of
+// the address, or in the one you gave.
+fn is_good(h: Host, s: Settings) -> Bool {
+  match s.srv_check {
+    some(f) -> return f(h.name)
+    none -> {}
+  }
+  for label in h.name.split(".") {
+    if label == "" {
+      return false
+    }
+    for i in 0..label.len() {
+      let b = label.byte(i)
+      if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95) {
+        return false
+      }
+    }
+  }
+  if s.srv_allowed_suffix != "" {
+    return h.name.ends_with(".{without_dots(s.srv_allowed_suffix)}")
+  }
+  let parts = s.srv_name.split(".")
+  if parts.len() < 3 {
+    return h.name.ends_with(".{s.srv_name}") and h.name.split(".").len() > parts.len()
+  }
+  h.name.ends_with(s.srv_name.slice(parts[0].len(), s.srv_name.len()))
+}
+
+fn without_dots(domain: String) -> String {
+  var from = 0
+  var to = domain.len()
+  while from < to and domain.byte(from) == 46 {
+    from += 1
+  }
+  while to > from and domain.byte(to - 1) == 46 {
+    to -= 1
+  }
+  domain.slice(from, to)
+}
+
+// `most` of them, chosen at random; all of them for 0.
+fn some_of(hosts: List[Host], most: Int) -> List[Host] {
+  if most == 0 or most >= hosts.len() {
+    return hosts
+  }
+  var all = hosts
+  var out: List[Host] = []
+  while out.len() < most {
+    let i = math.random_int(0, all.len())
+    out.push(all[i])
+    all.remove_at(i)
+  }
+  out
+}
+
+// ================================================================ again and again
+
+extend Cluster {
+  // The list can change while the program runs: routers of a sharded cluster
+  // come and go.
+  fn relist(self, s: Settings) {
+    var pause = s.srv_rescan_ms
+    while not self.is_closed() {
+      time.sleep(pause)
+      match self.topology().kind {
+        Sharded, NotKnown -> {}
+        Single, NoPrimary, WithPrimary, Balanced -> continue
+      }
+      match self.listed_now(s) {
+        ok(hosts) -> {
+          pause = s.srv_rescan_ms
+          self.tell_list(hosts)
+        }
+        err(e) -> {
+          pause = s.heartbeat_ms
+          s.hooks.said(watching.LogWarning, e.message)
+        }
+      }
+    }
+  }
+
+  fn listed_now(self, s: Settings) -> List[String]! {
+    let r = resolver(s)?
+    var good: List[Host] = []
+    for h in listed(r, s)? {
+      if is_good(h, s) {
+        good.push(h)
+      } else {
+        s.hooks.said(watching.LogWarning, "DNS lists {h.text()} for {s.srv_name}, which isn't in its domain: it's left out")
+      }
+    }
+    if good.len() == 0 {
+      return failed(s.srv_name, "no server that DNS lists is in its domain")
+    }
+
+    // The ones we have stay; new ones fill the rest.
+    var names: List[String] = []
+    var fresh: List[Host] = []
+    let t = self.topology()
+    for h in good {
+      match t.find(h.text()) {
+        some(_) -> names.push(h.text())
+        none -> fresh.push(h)
+      }
+    }
+    var room = s.srv_max_hosts == 0 ? fresh.len() : s.srv_max_hosts - names.len()
+    for h in room > 0 ? some_of(fresh, room) : [] {
+      names.push(h.text())
+    }
+    names
+  }
+}

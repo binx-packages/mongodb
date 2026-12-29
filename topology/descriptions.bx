@@ -1,0 +1,222 @@
+/*
+  topology/descriptions.bx: what one server says of itself in its answer to
+  `hello`. An inner part of the mongodb package.
+*/
+
+import time
+import bson.values.{Doc}
+import connection.replies.{Reply}
+
+enum ServerKind {
+  Unknown = "Unknown"
+  Standalone = "Standalone"
+  Mongos = "Mongos"
+  RsPrimary = "RSPrimary"
+  RsSecondary = "RSSecondary"
+  RsArbiter = "RSArbiter"
+  RsOther = "RSOther"
+  RsGhost = "RSGhost"
+  PossiblePrimary = "PossiblePrimary"
+  Balancer = "LoadBalancer"
+}
+
+type Server {
+  address: String
+  kind: ServerKind = Unknown
+
+  // Its name for itself, and the members it knows.
+  me: String = ""
+  hosts: List[String] = []
+  set_name: String = ""
+  primary: String = ""
+  set_version: Int? = none
+  election: String = ""
+  tags: Map[String, String] = {}
+
+  // The time of its last write, by its own clock; 0 when it doesn't say.
+  last_write_ms: Int = 0
+  min_wire: Int = 0
+  max_wire: Int = 0
+
+  // How long it keeps a session, in minutes; none when it has none.
+  session_minutes: Int? = none
+
+  // Which of its lives this is, and how many changes it had: older news are
+  // recognized by them.
+  life: String = ""
+  changes: Int = -1
+
+  // Limits of what it takes.
+  max_document: Int = 16_777_216
+  max_message: Int = 48_000_000
+  max_batch: Int = 100_000
+
+  // The round trip, a moving average in microseconds; -1 before the first.
+  rtt_us: Int = -1
+
+  // The last ten round trips: the shortest says what an answer costs at least.
+  trips: List[Int] = []
+
+  // When this was learned, by our clock.
+  updated_ms: Int = 0
+
+  // Why it's unknown.
+  why: String = ""
+
+  // ---------------------------------------------------------------- of one connection
+
+  compressors: List[String] = []
+
+  // The number the server has for the connection.
+  connection: Int = 0
+  service: String = ""
+  hello_ok: Bool = false
+
+  fn has_data(self) -> Bool {
+    match self.kind {
+      Standalone, Mongos, RsPrimary, RsSecondary, Balancer -> true
+      _ -> false
+    }
+  }
+
+  // The same place, when nothing is known of it.
+  fn unknown(self, why: String) -> Server {
+    Server(address: self.address, why: why, life: self.life, changes: self.changes, updated_ms: time.now_ms())
+  }
+
+  // The same with one more round trip measured.
+  fn with_trip(self, us: Int) -> Server {
+    var s = self
+    s.trips.push(us)
+    if s.trips.len() > 10 {
+      s.trips.remove_at(0)
+    }
+    s.rtt_us = s.rtt_us < 0 ? us : (us + s.rtt_us * 4) / 5
+    s
+  }
+
+  // The shortest round trip in milliseconds; 0 before there are two.
+  fn least_trip_ms(self) -> Int {
+    if self.trips.len() < 2 {
+      return 0
+    }
+    var least = self.trips[0]
+    for t in self.trips {
+      if t < least {
+        least = t
+      }
+    }
+    least / 1000
+  }
+
+  // Whether two descriptions say the same of the server (the round trip and the
+  // last write change all the time).
+  fn same(self, other: Server) -> Bool {
+    var a = self
+    var b = other
+    a.rtt_us = 0
+    b.rtt_us = 0
+    a.trips = []
+    b.trips = []
+    a.updated_ms = 0
+    b.updated_ms = 0
+    a.last_write_ms = 0
+    b.last_write_ms = 0
+    a.connection = 0
+    b.connection = 0
+    a == b
+  }
+
+  // Whether what `other` says is older than this. (Another life of the server
+  // is news, always.)
+  fn newer_than(self, life: String, changes: Int) -> Bool {
+    self.life != "" and self.life == life and self.changes > changes
+  }
+}
+
+// The answer to `hello` as a description.
+fn described(address: String, r: Reply) -> Server! {
+  let d = r.doc()
+  var s = Server(address)
+  s.updated_ms = time.now_ms()
+  s.max_wire = d.int("maxWireVersion") ?? 0
+  s.min_wire = d.int("minWireVersion") ?? 0
+  s.session_minutes = d.int("logicalSessionTimeoutMinutes")
+  s.max_document = positive(d.int("maxBsonObjectSize"), s.max_document)
+  s.max_message = positive(d.int("maxMessageSizeBytes"), s.max_message)
+  s.max_batch = positive(d.int("maxWriteBatchSize"), s.max_batch)
+  s.compressors = d.strings("compression") ?? []
+  s.connection = d.int("connectionId") ?? 0
+  s.hello_ok = d.bool("helloOk") ?? false
+  s.service = id_in(d, "serviceId")
+
+  match d.doc("topologyVersion") {
+    some(v) -> {
+      s.life = id_in(v, "processId")
+      s.changes = v.int("counter") ?? -1
+    }
+    none -> {}
+  }
+
+  s.set_name = d.string("setName") ?? ""
+  s.set_version = d.int("setVersion")
+  s.election = id_in(d, "electionId")
+  s.me = (d.string("me") ?? "").lower()
+  s.primary = (d.string("primary") ?? "").lower()
+  for list in ["hosts", "passives", "arbiters"] {
+    for one in d.strings(list) ?? [] {
+      s.hosts.push(one.lower())
+    }
+  }
+  match d.doc("tags") {
+    some(t) -> {
+      for i in 0..t.names.len() {
+        s.tags[t.names[i]] = t.values[i].string() ?? ""
+      }
+    }
+    none -> {}
+  }
+  match d.doc("lastWrite") {
+    some(w) -> match w.time("lastWriteDate") {
+      some(t) -> s.last_write_ms = t.unix_ms()
+      none -> {}
+    }
+    none -> {}
+  }
+  s.kind = kind_of(d, s.set_name)
+  s
+}
+
+private fn positive(n: Int?, usual: Int) -> Int {
+  let v = n ?? 0
+  v > 0 ? v : usual
+}
+
+private fn id_in(d: Doc, name: String) -> String {
+  match d.id(name) {
+    some(id) -> id.hex
+    none -> ""
+  }
+}
+
+private fn kind_of(d: Doc, set_name: String) -> ServerKind {
+  if (d.int("ok") ?? 0) != 1 {
+    return Unknown
+  }
+  if (d.string("msg") ?? "") == "isdbgrid" {
+    return Mongos
+  }
+  if set_name != "" {
+    if d.bool("hidden") ?? false {
+      return RsOther
+    }
+    if (d.bool("isWritablePrimary") ?? false) or (d.bool("ismaster") ?? false) {
+      return RsPrimary
+    }
+    if d.bool("secondary") ?? false {
+      return RsSecondary
+    }
+    return (d.bool("arbiterOnly") ?? false) ? RsArbiter : RsOther
+  }
+  (d.bool("isreplicaset") ?? false) ? RsGhost : Standalone
+}

@@ -1,0 +1,489 @@
+/*
+  topology/clusters.bx: the servers of a client: one process owns what is known
+  of them, starts and stops their monitors, and tells whoever waits for one. An
+  inner part of the mongodb package.
+
+  Everybody else reads a copy that lies in a shared table, so choosing a server
+  asks nobody.
+*/
+
+import math
+import process
+import shared
+import time
+import connection.address.{host}
+import connection.links.{Link, after, left, sooner}
+import connection.options.{Host, ReadPreference, Settings}
+import connection.replies
+import connection.watching.{LogLevel, ServerChange, ServerEvent}
+import topology.choosing.{near, suitable, without}
+import topology.descriptions.{Server}
+import topology.lists.{looked_up}
+import topology.monitors.{Monitor, News}
+import topology.pools.{Base, Pool, base, pool}
+import topology.topologies.{Topology, beginning}
+
+type Cluster {
+  base: Base
+
+  // The one Topology, under the key 0, and how many changes it had.
+  private known: shared.Table[Int, Topology]
+  private changes: shared.Number
+  private pools: shared.Table[String, Pool]
+  private box: Channel[News]
+  private closed: shared.Number
+
+  fn topology(self) -> Topology {
+    self.known.peek(0) ?? Topology()
+  }
+
+  fn pool(self, address: String) -> Pool? {
+    self.pools.peek(address)
+  }
+
+  fn all_pools(self) -> List[Pool] {
+    var out: List[Pool] = []
+    for a in self.pools.keys() {
+      match self.pools.peek(a) {
+        some(p) -> out.push(p)
+        none -> {}
+      }
+    }
+    out
+  }
+
+  // ================================================================ choosing a server
+
+  /*
+    A server for one operation, with its pool. `failed` are those that this
+    operation had trouble with: they come last. Without a fit one, it waits
+    until there is, for `selection_ms` or until `deadline`.
+  */
+  fn choose(self, write: Bool, how: ReadPreference, failed: List[String], deadline: Int) -> Pool! {
+    let s = self.base.settings
+    var until = 0
+    while true {
+      if self.closed.get() == 1 {
+        return Failed("mongodb: the client is closed")
+      }
+      let seen = self.changes.get()
+      let t = self.topology()
+      if t.stranger != "" {
+        return Failed("mongodb: {t.stranger}", {"stranger": "yes"})
+      }
+      let fit = suitable(t, write, how, s.heartbeat_ms)
+      if fit.len() > 0 {
+        match self.one_of(near(without(fit, failed), s.local_threshold_ms)) {
+          some(p) -> return p
+          none -> {}
+        }
+      }
+
+      if until == 0 {
+        until = sooner(after(s.selection_ms), deadline)
+      }
+      if until > 0 and time.now_ms() >= until {
+        return self.nobody(write, how, t)
+      }
+      let reply: Channel[Bool] = channel(1)
+      self.box.send(monitors.Waiting(reply, seen))
+      if until == 0 {
+        let _ = reply.receive()
+      } else {
+        let _ = reply.receive_within(left(until))
+      }
+    }
+  }
+
+  // Of two chosen at random, the one with less to do.
+  private fn one_of(self, all: List[Server]) -> Pool? {
+    if all.len() == 1 {
+      return self.pools.peek(all[0].address)
+    }
+    if all.len() == 0 {
+      return none
+    }
+    let i = math.random_int(0, all.len())
+    var j = math.random_int(0, all.len() - 1)
+    if j >= i {
+      j += 1
+    }
+    let a = self.pools.peek(all[i].address)
+    let b = self.pools.peek(all[j].address)
+    match a {
+      some(p) -> match b {
+        some(q) -> q.in_use.get() < p.in_use.get() ? b : a
+        none -> a
+      }
+      none -> b
+    }
+  }
+
+  // Why there is no server, with what is known of each.
+  private fn nobody(self, write: Bool, how: ReadPreference, t: Topology) -> Error {
+    var parts: List[String] = []
+    for s in t.servers {
+      parts.push("{s.address} is {s.kind}" + (s.why == "" ? "" : " ({s.why.replace("mongodb: ", "")})"))
+    }
+    let wanted = write ? "that takes writes" : "for reading from \"{how.mode}\""
+    let known = parts.len() == 0 ? "no servers are known" : parts.join("; ")
+    Unavailable("mongodb: there was no server {wanted} in time: {known}", {"selection": "yes", "timeout": "yes"})
+  }
+
+  // ================================================================ trouble
+
+  // An operation failed with `e` on a connection of `generation` of this pool:
+  // what that says of the server.
+  fn trouble(self, p: Pool, e: Error, generation: Int, service: String) {
+    let state = e.fields["state"] ?? ""
+    let network = (e.fields["network"] ?? "") == "yes"
+    let opening = (e.fields["opening"] ?? "") == "yes"
+    if not network and state == "" and not opening {
+      return
+    }
+    if (e.fields["cleared"] ?? "") == "yes" or generation < p.generation_of(service) {
+      return
+    }
+    if replies.has_label(e, "SystemOverloadedError") {
+      return
+    }
+    if self.base.settings.load_balanced {
+      if service != "" and (state == "shutdown" or state == "") {
+        p.clear(service, false)
+      }
+      return
+    }
+    let late = (e.fields["timeout"] ?? "") == "yes"
+    if state == "" and late and not opening {
+      // A slow answer isn't a dead server.
+      return
+    }
+    let life = e.fields["life"] ?? ""
+    let changes = (e.fields["changes"] ?? "").to_int() ?? -1
+    let done: Channel[Bool] = channel(1)
+    self.box.send(monitors.Trouble(p.address, e.message, generation, life, changes, state == "" or state == "shutdown", state != ""))
+    // Until it's known: the next choice must not take the same server for a
+    // good one.
+    self.box.send(monitors.Waiting(done, -1))
+    let _ = done.receive_within(1000)
+  }
+
+  // ================================================================ the end
+
+  fn close(self) {
+    if self.closed.set(1) == 0 {
+      self.box.send(monitors.Close)
+      for p in self.all_pools() {
+        p.close()
+      }
+    }
+  }
+
+  // The servers that DNS lists now.
+  fn tell_list(self, hosts: List[String]) {
+    self.box.send(monitors.Listed(hosts))
+  }
+
+  fn is_closed(self) -> Bool {
+    self.closed.get() == 1
+  }
+
+  // ================================================================ the owner
+
+  fn own(self) {
+    let _s = self.base.settings
+    var t = self.topology()
+    var watched: Map[String, Watched] = {}
+    var waiting: List[Channel[Bool]] = []
+    self.tell(watching.TopologyOpened, "", "", "", none)
+    watched = self.staffed(watched, t)
+
+    while true {
+      let news = match self.box.receive() {
+        some(n) -> n
+        none -> return
+      }
+      let before = t
+      match news {
+        Said(server, us) -> {
+          match t.server(server.address) {
+            some(old) -> if not old.newer_than(server.life, server.changes) {
+              var now = server
+              now.trips = old.trips
+              now.rtt_us = old.rtt_us
+              t = t.after(us >= 0 ? now.with_trip(us) : now)
+              if server.has_data() {
+                match self.pools.peek(server.address) {
+                  some(p) -> p.ready()
+                  none -> {}
+                }
+              }
+              if us < 0 {
+                watched = with_meter(watched, server.address)
+              }
+            }
+            none -> {}
+          }
+        }
+        Trip(address, us) -> {
+          match t.find(address) {
+            some(i) -> t.servers[i] = t.servers[i].with_trip(us)
+            none -> {}
+          }
+        }
+        Silent(address, why, late) -> {
+          match t.server(address) {
+            some(old) -> {
+              t = t.after(Server(address: address, why: why, updated_ms: time.now_ms()))
+              if old.kind != descriptions.Unknown or late {
+                self.clear(address, late)
+              }
+            }
+            none -> {}
+          }
+        }
+        Asking(address, link) -> {
+          match watched[address] {
+            some(w) -> {
+              var now = w
+              now.link = link
+              watched[address] = now
+            }
+            none -> {}
+          }
+        }
+        Trouble(address, why, generation, life, changes, clear, look) -> {
+          match t.server(address) {
+            some(old) -> {
+              let current = match self.pools.peek(address) {
+                some(p) -> p.generation_of("") == generation
+                none -> false
+              }
+              let is_news = life == "" or old.life != life or old.changes < changes
+              if current and is_news {
+                t = t.after(Server(address: address, why: why, life: life, changes: changes, updated_ms: time.now_ms()))
+                if clear {
+                  self.clear(address, false)
+                }
+                match watched[address] {
+                  some(w) -> if look {
+                    w.monitor.wake.send(1)
+                  } else {
+                    w.cut_short()
+                  }
+                  none -> {}
+                }
+              }
+            }
+            none -> {}
+          }
+        }
+        Listed(hosts) -> t = t.relisted(hosts)
+        Waiting(reply, seen) -> {
+          if seen != self.changes.get() {
+            reply.send(true)
+          } else {
+            waiting.push(reply)
+            for a in watched.keys() {
+              match watched[a] {
+                some(w) -> w.monitor.wake.send(1)
+                none -> {}
+              }
+            }
+          }
+        }
+        Close -> {
+          for a in watched.keys() {
+            match watched[a] {
+              some(w) -> w.stop()
+              none -> {}
+            }
+          }
+          for reply in waiting {
+            reply.send(true)
+          }
+          self.tell(watching.TopologyClosed, "", t.kind.text(), "", none)
+          return
+        }
+      }
+
+      if t != before {
+        self.known.put(0, t)
+        self.changes.add(1)
+        self.compare(before, t)
+        watched = self.staffed(watched, t)
+        for reply in waiting {
+          reply.send(true)
+        }
+        waiting = []
+      }
+    }
+  }
+
+  private fn clear(self, address: String, interrupt: Bool) {
+    match self.pools.peek(address) {
+      some(p) -> p.clear("", interrupt)
+      none -> {}
+    }
+  }
+
+  // A pool and a monitor for every server, and none for those that left.
+  private fn staffed(self, given: Map[String, Watched], t: Topology) -> Map[String, Watched] {
+    var watched = given
+    let s = self.base.settings
+    for server in t.servers {
+      if not self.pools.has(server.address) {
+        // (An address that isn't one was refused before it got here.)
+        let place = host(server.address) catch _ { Host(server.address) }
+        self.pools.put(server.address, pool(self.base, place))
+      }
+      if not s.load_balanced and not watched.has(server.address) {
+        let place = host(server.address) catch _ { Host(server.address) }
+        let m = Monitor(self.base, place, server.address, self.box, channel())
+        watched[server.address] = Watched(m, spawn m.watch())
+      }
+    }
+    for a in watched.keys() {
+      match t.find(a) {
+        some(_) -> {}
+        none -> {
+          match watched[a] {
+            some(w) -> w.stop()
+            none -> {}
+          }
+          watched.remove(a)
+        }
+      }
+    }
+    for a in self.pools.keys() {
+      match t.find(a) {
+        some(_) -> {}
+        none -> match self.pools.pull(a) {
+          some(p) -> p.close()
+          none -> {}
+        }
+      }
+    }
+    watched
+  }
+
+  // ================================================================ who is told
+
+  private fn tell(self, change: ServerChange, address: String, was: String, is_now: String, failed: Error?) {
+    match self.base.settings.hooks.servers {
+      some(f) -> f(ServerEvent(change, address, was, is_now, 0, failed))
+      none -> {}
+    }
+  }
+
+  private fn compare(self, before: Topology, now: Topology) {
+    for s in now.servers {
+      match before.server(s.address) {
+        some(old) -> if not old.same(s) {
+          self.tell(watching.ServerChanged, s.address, old.kind.text(), s.kind.text(), reason(s.why))
+          if old.kind != s.kind {
+            let why = s.why == "" ? "" : ": {s.why.replace("mongodb: ", "")}"
+            let level: LogLevel = s.why == "" ? watching.LogInfo : watching.LogWarning
+            self.base.settings.hooks.said(level, "{s.address} was {old.kind} and is {s.kind}{why}")
+          }
+        }
+        none -> self.tell(watching.ServerOpened, s.address, "", s.kind.text(), none)
+      }
+    }
+    for s in before.servers {
+      match now.find(s.address) {
+        some(_) -> {}
+        none -> {
+          self.tell(watching.ServerClosed, s.address, s.kind.text(), "", none)
+          self.base.settings.hooks.said(watching.LogInfo, "{s.address} isn't one of the servers any more")
+        }
+      }
+    }
+    if before.kind != now.kind {
+      self.tell(watching.TopologyChanged, "", before.kind.text(), now.kind.text(), none)
+    }
+  }
+}
+
+private fn reason(why: String) -> Error? {
+  if why == "" {
+    return none
+  }
+  let e = Unavailable(why)
+  e
+}
+
+// A server's monitor at work.
+private type Watched {
+  monitor: Monitor
+  watcher: Process
+  meter: Process? = none
+  link: Link? = none
+
+  fn stop(self) {
+    self.watcher.stop()
+    match self.meter {
+      some(p) -> p.stop()
+      none -> {}
+    }
+  }
+
+  // The question that the server keeps is given up, and asked again.
+  fn cut_short(self) {
+    match self.link {
+      some(l) -> l.close()
+      none -> {}
+    }
+  }
+}
+
+private fn with_meter(given: Map[String, Watched], address: String) -> Map[String, Watched] {
+  var watched = given
+  match watched[address] {
+    some(w) -> match w.meter {
+      some(_) -> {}
+      none -> {
+        var now = w
+        let m = w.monitor
+        now.meter = spawn m.measure()
+        watched[address] = now
+      }
+    }
+    none -> {}
+  }
+  watched
+}
+
+// ================================================================ the beginning
+
+// The servers of these settings, watched from now on.
+fn cluster(given: Settings) -> Cluster! {
+  var s = given
+  var listed: List[Host] = s.hosts
+  if s.srv_name != "" {
+    let found = looked_up(s)?
+    s = found.settings
+    listed = found.hosts
+  }
+  var hosts: List[String] = []
+  for h in listed {
+    if not hosts.contains(h.text()) {
+      hosts.push(h.text())
+    }
+  }
+
+  let c = Cluster(
+    base: base(s),
+    known: shared.table(),
+    changes: shared.number(0),
+    pools: shared.table(),
+    box: channel(),
+    closed: shared.number(0),
+  )
+  c.known.put(0, beginning(hosts, s.direct, s.load_balanced, s.replica_set))
+  spawn c.own()
+  if s.srv_name != "" and not s.load_balanced {
+    spawn c.relist(s)
+  }
+  c
+}
