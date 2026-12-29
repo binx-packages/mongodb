@@ -1,0 +1,242 @@
+/*
+  tests/asking_test.bx: filters, changes and expressions as the documents that
+  a server gets, and values from people that try to be more than values.
+*/
+
+import asking.filters
+import mongodb.{Doc, Filter}
+import time
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message.replace("mongodb: ", "")
+  }
+}
+
+private fn shown(f: Filter) -> String {
+  match f.doc() {
+    ok(d) -> d.text()
+    err(e) -> e.message
+  }
+}
+
+fn test_every_condition() -> ! {
+  let f = mongodb.all()
+  let square = Doc().with("type", "Polygon").with("coordinates", mongodb.Array([]))
+  let cases: Map[String, Filter] = {
+    '{}': f,
+    '{"a":1}': f.equals("a", 1),
+    '{"a":{"$eq":{"b":1}}}': f.equals("a", Doc().with("b", 1)),
+    '{"a":{"$eq":{"$regularExpression":{"pattern":"x","options":""}}}}': f.equals("a", mongodb.Regex("x", "")),
+    '{"a":[1,2]}': f.equals("a", [1, 2]),
+    '{"a":{"$ne":null}}': f.differs("a", mongodb.Null),
+    '{"a":{"$gt":1,"$lt":5}}': f.more_than("a", 1).less_than("a", 5),
+    '{"a":{"$gte":1,"$lte":5}}': f.at_least("a", 1).at_most("a", 5),
+    '{"a":{"$in":["x","y"]}}': f.one_of("a", ["x", "y"]),
+    '{"a":{"$nin":[1]}}': f.none_of("a", [1]),
+    '{"a":{"$exists":true},"b":{"$exists":false}}': f.exists("a").missing("b"),
+    '{"a":{"$type":"decimal"}}': f.of_type("a", "decimal"),
+    '{"a":{"$regularExpression":{"pattern":"^x\\\\.y","options":""}}}': f.starts_with("a", "x.y"),
+    '{"a":{"$regularExpression":{"pattern":"x\\\\*","options":""}},"b":{"$regularExpression":{"pattern":"é","options":"i"}}}': f.has_text("a", "x*").has_text_ignoring_case("b", "é"),
+    '{"a":{"$regularExpression":{"pattern":"^a.b$","options":"im"}}}': f.matches("a", "^a.b$", "im"),
+    '{"$text":{"$search":"latte"}}': f.text("latte"),
+    '{"$text":{"$search":"latte","$language":"french","$caseSensitive":true,"$diacriticSensitive":false}}': f.text_with("latte", "french", true, false),
+    '{"$text":{"$search":"latte","$caseSensitive":false,"$diacriticSensitive":true}}': f.text_with("latte", "", false, true),
+    '{"a":{"$all":["x"]},"b":{"$size":3}}': f.has_all("a", ["x"]).count_is("b", 3),
+    '{"a":{"$elemMatch":{"b":1,"c":{"$gt":2}}}}': f.has_item("a", mongodb.equals("b", 1).more_than("c", 2)),
+    '{"a":{"$mod":[4,1]}}': f.remainder("a", 4, 1),
+    '{"a":{"$bitsAllSet":3,"$bitsAllClear":4,"$bitsAnySet":5,"$bitsAnyClear":6}}': f.bits_set("a", 3).bits_clear("a", 4).any_bit_set("a", 5).any_bit_clear("a", 6),
+    '{"a":{"$nearSphere":{"$geometry":{"type":"Point","coordinates":[-73.5,45.5]},"$maxDistance":100.0}}}': f.near("a", -73.5, 45.5, 100.0),
+    '{"a":{"$nearSphere":{"$geometry":{"type":"Point","coordinates":[-73.5,45.5]}}}}': f.near("a", -73.5, 45.5, 0.0),
+    '{"a":{"$geoWithin":{"$centerSphere":[[-73.5,45.5],1.0]}}}': f.around("a", -73.5, 45.5, 6_378_100.0),
+    '{"a":{"$geoWithin":{"$geometry":{"type":"Polygon","coordinates":[]}}},"b":{"$geoIntersects":{"$geometry":{"type":"Polygon","coordinates":[]}}}}': f.within("a", square).crosses("b", square),
+    '{"$or":[{"a":1},{"b":2}]}': mongodb.either([mongodb.equals("a", 1), mongodb.equals("b", 2)]),
+    '{"$nor":[{"a":1}],"$and":[{"$nor":[{"b":2}]}]}': f.neither([mongodb.equals("a", 1)]).neither([mongodb.equals("b", 2)]),
+    '{"a":1,"b":2}': f.equals("a", 1).also(mongodb.equals("b", 2)),
+    '{"a":{"$geoNear":5}}': f.with_operator("a", "$geoNear", 5),
+    '{"$expr":{"$gt":["$a","$b"]}}': f.expression(Doc().with("$gt", ["$a", "$b"])),
+
+    // Two on one field that can't be one: both hold.
+    '{"a":1,"$and":[{"a":2}]}': f.equals("a", 1).equals("a", 2),
+    '{"a":{"$gt":1},"$and":[{"a":{"$gt":2}},{"a":{"$regularExpression":{"pattern":"x","options":""}}}]}': f.more_than("a", 1).more_than("a", 2).has_text("a", "x"),
+
+    // The program's own JSON, with more after it, and before it.
+    '{"a":{"$gt":1},"b":2}': mongodb.filter('{"a": {"$gt": 1}}')?.equals("b", 2),
+    '{"b":2,"$and":[{"a":1}]}': mongodb.equals("b", 2).also(mongodb.raw_filter(Doc().with("a", 1))),
+    '{"$and":[{"x":1},{"a":2}],"a":1}': mongodb.filter('{"$and": [{"x": 1}], "a": 1}')?.equals("a", 2),
+  }
+  for want in cases.keys() {
+    assert_eq(shown(cases[want] ?? f), want)
+  }
+}
+
+fn test_conditions_that_cant_be() {
+  let f = mongodb.all()
+  let bad = f.equals("$where", 1)
+  let wrong: Map[String, Filter] = {
+    "one_of and none_of take a list": f.one_of("a", 5),
+    "a pattern goes to `matches`": f.one_of("a", mongodb.Array([mongodb.Regex("x", "")])),
+    'a field\'s name can\'t begin with $ in a filter: "$where"': bad,
+    "either and neither take one filter or more": f.either([]),
+    'in a filter: "$a"': f.has_item("x", f.equals("$a", 1)),
+    'in a filter: "$b"': f.either([f.equals("$b", 1)]),
+    'in a filter: "$c"': f.also(f.equals("$c", 1)),
+    'in a filter: "$d"': f.equals("$d", 1).equals("$e", 1).one_of("a", 5),
+  }
+  for want in wrong.keys() {
+    let said = shown(wrong[want] ?? f)
+    assert(said.contains(want))
+  }
+  assert(why(mongodb.filter("[1]")) != "")
+}
+
+// ================================================================ people's values
+
+/*
+  What a form or a JSON body can hold never becomes a question: a text stays a
+  text, a pattern's signs mean themselves, and a document is compared as a
+  document.
+*/
+fn test_a_value_never_becomes_an_operator() -> ! {
+  // A text that looks like an operator.
+  assert_eq(shown(mongodb.equals("password", '{"$ne": ""}')), '{"password":"{\\"$ne\\": \\"\\"}"}')
+  assert_eq(shown(mongodb.equals("password", "$ne")), '{"password":"$ne"}')
+
+  // A document made from a JSON body: {"password": {"$ne": ""}}.
+  let body = mongodb.parse('{"password": {"$ne": ""}, "all": [{"$gt": 1}], "p": {"$regex": ".*"}}')
+  for name in body.names {
+    let v = body.get(name) ?? mongodb.Null
+    let f = mongodb.equals(name, v).doc()
+    let sent = f.get(name) ?? mongodb.Null
+    match sent {
+      Nested(d) -> assert_eq(d.names, ["$eq"])
+      Array(items) -> assert_eq(items.len(), 1)
+      _ -> assert(false)
+    }
+    assert(shown(mongodb.all().more_than(name, v)).starts_with('{"NAME":{"$gt":'.replace("NAME", name)))
+  }
+
+  // Patterns.
+  let sign = ".*+?^$()[]|/\\#-\0\{\}"
+  let text = filters.escaped(sign)
+  assert_eq(text, "\\.\\*\\+\\?\\^\\$\\(\\)\\[\\]\\|\\/\\\\\\#\\-\\x00\\\{\\\}")
+  assert_eq(filters.escaped("Café 5_a"), "Café 5_a")
+
+  // In a change: stored as it is.
+  assert_eq(mongodb.set("a", body).doc()?.text(), '{"$set":{"a":{"password":{"$ne":""},"all":[{"$gt":1}],"p":{"$regex":".*"}}}}')
+
+  // In an expression: never the value of a field.
+  assert_eq(mongodb.literal("$password").to_value()?.text(), '{"$literal":"$password"}')
+  assert_eq(mongodb.literal(body).to_value()?.text(), '{"$literal":' + body.text() + "}")
+}
+
+// ================================================================ changes
+
+private fn changed(c: mongodb.Change) -> String {
+  match c.to_value() {
+    ok(v) -> v.text()
+    err(e) -> e.message
+  }
+}
+
+fn test_every_change() -> ! {
+  let c = mongodb.change()
+  let cases: Map[String, mongodb.Change] = {
+    '{"$set":{"a":1,"b":"x"}}': mongodb.set("a", 1).set("b", "x"),
+    '{"$set":{"a":1,"b":2}}': c.set_all(Doc().with("a", 1).with("b", 2)),
+    '{"$setOnInsert":{"a":1},"$unset":{"b":""},"$rename":{"c":"d"}}': c.set_when_new("a", 1).unset("b").rename("c", "d"),
+    '{"$inc":{"a":-1},"$mul":{"b":1.5},"$min":{"c":1},"$max":{"d":2}}': c.add("a", -1).multiply("b", 1.5).at_most("c", 1).at_least("d", 2),
+    '{"$currentDate":{"a":true}}': c.set_now("a"),
+    '{"$bit":{"a":{"and":1},"b":{"or":2},"c":{"xor":3}}}': c.bits_and("a", 1).bits_or("b", 2).bits_xor("c", 3),
+    '{"$push":{"a":{"$each":[1]},"b":{"$each":[1,2]}}}': c.push("a", 1).push_all("b", [1, 2]),
+    '{"$push":{"a":{"$each":["x"],"$position":0,"$slice":-5,"$sort":{"n":-1}}}}': c.push_with("a", ["x"], mongodb.PushOptions(0, -5, "n", true)),
+    '{"$push":{"a":{"$each":["x"],"$sort":1}}}': c.push_with("a", ["x"], mongodb.PushOptions(sort_by: ".")),
+    '{"$addToSet":{"a":{"$each":[[1]]},"b":{"$each":[1,2]}}}': c.push_new("a", [1]).push_all_new("b", [1, 2]),
+    '{"$pop":{"a":-1,"b":1}}': c.drop_first("a").drop_last("b"),
+    '{"$pullAll":{"a":["x"],"b":[1,2]}}': c.pull("a", "x").pull_all("b", [1, 2]),
+    '{"$pull":{"a":{"b":{"$gt":1}}}}': c.pull_where("a", mongodb.all().more_than("b", 1)),
+    '{"$new":{"a":1}}': c.with_operator("$new", "a", 1),
+    '{"$inc":{"n":1}}': mongodb.change_from('{"$inc": {"n": 1}}')?,
+    '[{"$set":{"a":"$b"}}]': mongodb.computed(mongodb.pipeline().put("a", mongodb.field("b")))?,
+  }
+  for want in cases.keys() {
+    assert_eq(changed(cases[want] ?? c), want)
+  }
+
+  let items = c.set("a.$[big].n", 1).only_items("big", mongodb.all().at_least("big.n", 5)).only_items("x", mongodb.either([mongodb.equals("x", 1)]))
+  assert_eq(items.item_filters().len(), 2)
+  assert_eq(items.item_filters()[0].text(), '{"big.n":{"$gte":5}}')
+}
+
+fn test_changes_that_cant_be() -> ! {
+  let c = mongodb.change()
+  let bad = mongodb.equals("$x", 1)
+  let wrong: Map[String, mongodb.Change] = {
+    "there's nothing to change": c,
+    'a field to change needs a name that doesn\'t begin with $: ""': c.set("", 1),
+    'a field to change needs a name that doesn\'t begin with $: "$a"': c.set("$a", 1).set("$b", 2),
+    '"a" is changed twice': c.set("a", 1).add("a", 1),
+    'a field can\'t be renamed to "$b"': c.rename("a", "$b"),
+    'a field can\'t be renamed to ""': c.rename("a", ""),
+    "b: push_all and push_with take a list": c.push_all("b", 1),
+    "b: push_all_new takes a list": c.push_all_new("b", 1).push_all_new("c", 1),
+    "b: pull_all takes a list": c.pull_all("b", 1),
+    'a field\'s name can\'t begin with $ in a filter: "$x"': c.pull_where("a", bad),
+    'the fields of only_items("big") begin with "big.": n': c.set("a", 1).only_items("big", mongodb.equals("n", 1)),
+    "a computed change is all in its pipeline": mongodb.computed(mongodb.pipeline().put("a", mongodb.literal(1)))?.set("b", 1),
+  }
+  for want in wrong.keys() {
+    assert_eq(changed(wrong[want] ?? c), "mongodb: " + want)
+  }
+  assert(changed(c.only_items("a", bad)).contains("can't begin with $"))
+  assert(why(mongodb.computed(mongodb.pipeline())).contains("nothing to change"))
+  assert(why(mongodb.computed(mongodb.pipeline().only(["$a"]))).contains("can't begin with $"))
+  assert(why(mongodb.change_from('{}')).contains("nothing to change"))
+  assert(why(mongodb.change_from('{"a": 1}')).contains('"a" isn\'t an operator'))
+}
+
+// ================================================================ expressions and pipelines
+
+fn test_expressions() -> ! {
+  let a = mongodb.field("a")
+  let at = time.parse_unix(0)
+  let cases: Map[String, mongodb.Expression] = {
+    '"$a"': a,
+    '{"$add":["$a",1]}': a.plus(mongodb.literal(1)),
+    '{"$subtract":["$a",1.5]}': a.minus(mongodb.literal(1.5)),
+    '{"$multiply":["$a",true]}': a.times(mongodb.literal(true)),
+    '{"$divide":["$a",null]}': a.divided_by(mongodb.literal(mongodb.Null)),
+    '{"$ifNull":["$a",{"$literal":"x"}]}': a.or_else(mongodb.literal("x")),
+    '{"$dateToString":{"date":"$a","format":{"$literal":"%Y"},"timezone":{"$literal":"America/Montreal"}}}': a.date_text("%Y", "America/Montreal"),
+    '{"$date":"1970-01-01T00:00:00Z"}': mongodb.literal(at),
+    '{"$cond":["$a",1,2]}': mongodb.expression('{"$cond": ["$a", 1, 2]}')?,
+  }
+  for want in cases.keys() {
+    assert_eq((cases[want] ?? a).to_value()?.text(), want)
+  }
+  assert(why(a.plus(mongodb.field("$b")).to_value()).contains("a field's name isn't empty"))
+  assert(why(mongodb.expression("5")).contains("isn't a document"))
+}
+
+fn test_steps_of_pipelines() -> ! {
+  let a = mongodb.field("a")
+  let p = mongodb.pipeline()
+  let cases: Map[String, mongodb.Pipeline] = {
+    '[{"$match":{"a":1}},{"$limit":1},{"$skip":2}]': p.matching(mongodb.equals("a", 1)).limit(1).skip(2),
+    '[{"$project":{"a":1}},{"$unwind":"$a"},{"$unwind":{"path":"$b","includeArrayIndex":"i","preserveNullAndEmptyArrays":true}},{"$unwind":{"path":"$c","preserveNullAndEmptyArrays":false}}]': p.only(["a"]).unwind("a").unwind_with("b", "i", true).unwind_with("c", "", false),
+    '[{"$group":{"_id":"$a","s":{"$sum":"$a"},"v":{"$avg":"$a"},"l":{"$min":"$a"},"h":{"$max":"$a"},"f":{"$first":"$a"},"c":{"$push":"$a"}}}]': p.group("a", [mongodb.sum("s", a), mongodb.average("v", a), mongodb.lowest("l", a), mongodb.highest("h", a), mongodb.first_of("f", a), mongodb.collected("c", a)]),
+    '[{"$bucket":{"groupBy":"$a","boundaries":[0,5],"default":"other"}}]': p.bucket(a, [mongodb.Int32(0), mongodb.Int32(5)], mongodb.Text("other"), []),
+    '[{"$count":"n"}]': p.count("n"),
+    '[{"$facet":{"x":[{"$limit":1}]}}]': p.facet({"x": p.limit(1)}),
+    '[{"$lookup":{"from":"b","localField":"x","foreignField":"y","pipeline":[{"$limit":1}],"as":"z"}}]': p.lookup_with("b", "x", "y", "z", p.limit(1)),
+    '[{"$unionWith":{"coll":"b","pipeline":[{"$limit":1}]}}]': p.union("b", p.limit(1)),
+    '[{"$merge":{"into":"kept","whenMatched":"merge","whenNotMatched":"insert"}}]': p.merge("kept", mongodb.MergeOptions()),
+  }
+  for want in cases.keys() {
+    let docs = (cases[want] ?? p).docs()
+    assert_eq(docs.to_bson().text(), want)
+  }
+  assert((cases['[{"$count":"n"}]'] ?? p).writes() == false)
+  assert(p.out("x").writes())
+}
