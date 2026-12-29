@@ -136,6 +136,28 @@ fn test_choosing_by_yourself() -> ! {
   s.stop()
 }
 
+// A group of ten times as many writes takes about ten times as long: what was
+// written isn't copied for each one more. (With copies it takes 100 times.)
+fn test_large_groups_arent_copied() -> ! {
+  let c = mongodb.connect("mongodb://127.0.0.1:1/shop")
+  let cafes = c.default_database()?.collection("cafes")
+  let few = time_of(cafes, 2_000)
+  let many = time_of(cafes, 20_000)
+  assert(many < few * 40)
+  c.close()
+}
+
+private fn time_of(cafes: mongodb.Collection[Doc], n: Int) -> Int {
+  let d = Doc().with("_id", 1).with("name", "Le Matin, 4200 rue Saint-Denis, Montreal, H2J 2K9, open every day")
+  let t = time.now_ns()
+  var b = cafes.bulk()
+  for _ in 0..n {
+    b.insert(d)
+  }
+  assert_eq(b.len(), n)
+  time.now_ns() - t
+}
+
 // ================================================================ connections that can't be made
 
 private fn meeting(s: mongodb.Settings, to: Host) -> Error {

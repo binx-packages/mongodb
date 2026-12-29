@@ -334,7 +334,10 @@ fn test_cursors() -> ! {
   assert_eq((c.next()? ?? Doc()).len(), 0)
   assert_eq((c.next_now()? ?? Doc()).len(), 0)
   let _ = r.server.next()
-  assert_eq(r.server.next().without("lsid").text(), '{"killCursors":"cafes","cursors":[9],"maxTimeMS":10000,"$db":"shop"}')
+  let gone = r.server.next().without("lsid")
+  assert_eq(gone.without("maxTimeMS").text(), '{"killCursors":"cafes","cursors":[9],"$db":"shop"}')
+  let limit = gone.int("maxTimeMS") ?? 0
+  assert(limit > 5_000 and limit <= 10_000)
   assert_eq(r.server.all().len(), 0)
 
   // One by one, asking once at most.

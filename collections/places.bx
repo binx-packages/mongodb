@@ -163,6 +163,20 @@ fn checked_name(what: String, name: String) -> ! {
 type Form[T] {
   write: fn(T, Out) -> Out
   read: fn(Bytes, Int) -> T!
+
+  // Adds a document to what was written. It's written apart first: a list that
+  // goes through a function kept in a field is copied, and a group of writes
+  // would be copied for each of its documents.
+  fn add(self, item: T, given: Out) -> Out {
+    var w = given
+    var one = Out()
+    one.fresh = w.fresh
+    one.depth = w.depth
+    one = self.write(item, one)
+    w.join(one)
+    w.fresh = false
+    w
+  }
 }
 
 // Documents as `Doc`s, that can have any field.

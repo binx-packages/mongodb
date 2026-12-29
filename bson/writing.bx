@@ -109,6 +109,18 @@ type Out {
     }
   }
 
+  // What was written apart, at the end of this.
+  var fn join(self, one: Out) {
+    let start = self.bytes.len()
+    self.bytes.append(one.bytes)
+    for at in one.ids {
+      self.ids.push(at < 0 ? at : at + start)
+    }
+    if one.wrong != "" {
+      self.refuse(one.wrong)
+    }
+  }
+
   // ================================================================ documents and lists
 
   // Where a document begins: `close` writes its length there.

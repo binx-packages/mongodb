@@ -86,7 +86,7 @@ type Bulk[T] {
     let at = self.batch(writes.Insert)
     var w = self.lend(at)
     w.fresh = true
-    w = self.form.write(item, w)
+    w = self.form.add(item, w)
     self.give(at, w, false)
   }
 
@@ -133,7 +133,7 @@ type Bulk[T] {
     w.value("q", values.Nested(q))
     w.known(reading.NESTED, "u")
     let from = w.bytes.len()
-    w = self.form.write(item, w)
+    w = self.form.add(item, w)
     checked_replacement(w.bytes, from) catch e { self.refuse(e) }
     w = update_rest(w, [], false, o)
     w.close(start)
@@ -266,7 +266,7 @@ type ClientBulk {
     w.int("insert", number)
     w.known(reading.NESTED, "document")
     w.fresh = true
-    w = into.form.write(item, w)
+    w = into.form.add(item, w)
     w.fresh = false
     w.close(at)
     self.ops = w
@@ -326,7 +326,7 @@ type ClientBulk {
     w.value("filter", values.Nested(q))
     w.known(reading.NESTED, "updateMods")
     let from = w.bytes.len()
-    w = of.form.write(item, w)
+    w = of.form.add(item, w)
     checked_replacement(w.bytes, from) catch e { self.refuse(e) }
     w = update_rest(w, [], false, o)
     w.close(at)

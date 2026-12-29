@@ -128,7 +128,7 @@ type Collection[T] {
     var w = Out()
     for i in 0..n {
       w.fresh = true
-      w = self.form.write(items[i], w)
+      w = self.form.add(items[i], w)
       b.ends.push(w.bytes.len())
       b.places.push(i)
     }
@@ -212,7 +212,7 @@ type Collection[T] {
     w.value("q", values.Nested(filter.doc()?))
     w.known(reading.NESTED, "u")
     let from = w.bytes.len()
-    w = self.form.write(item, w)
+    w = self.form.add(item, w)
     writes.checked_replacement(w.bytes, from)?
     w = writes.update_rest(w, [], false, o)
     w.close(at)
@@ -279,7 +279,7 @@ type Collection[T] {
     w.value("query", values.Nested(filter.doc()?))
     w.known(reading.NESTED, "update")
     let from = w.bytes.len()
-    w = self.form.write(item, w)
+    w = self.form.add(item, w)
     writes.checked_replacement(w.bytes, from)?
     self.found_and(w, o)?
   }
