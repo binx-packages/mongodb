@@ -212,6 +212,21 @@ fn test_transactions_that_end_oddly() -> ! {
   let e = failure_of(u.session().run(mongodb.TransactionOptions(), 80, fn(x) => written(x, there)))
   assert_eq(e.fields["timeout"] ?? "", "yes")
   assert_eq(e.fields["code"] ?? "", "64")
+
+  // Also when the time ends while nobody answers: the reason is the last one
+  // that a server gave.
+  let asked = shared.number(0)
+  let v = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(router())
+    "commitTransaction" -> asked.add(1) < 3 ? unknown : pretend.Hang
+    _ -> pretend.Usual
+  })
+  let w = mongodb.connect(v.uri(""))
+  let far = w.default_database()?.collection("cafes")
+  let f = failure_of(w.session().run(mongodb.TransactionOptions(), 200, fn(x) => written(x, far)))
+  assert_eq("{f.fields["timeout"] ?? ""} {f.fields["code"] ?? ""}", "yes 64")
+  w.close()
+  v.stop()
   u.close()
   t.stop()
 }

@@ -167,6 +167,9 @@ fn test_opening_ahead_fails() -> ! {
     }
   }
   assert(s.connections.get() > so_far)
+
+  // (A moment, so that whoever opened it sees that it failed.)
+  time.sleep(200)
   c.close()
   s.stop()
 }

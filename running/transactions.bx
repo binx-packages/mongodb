@@ -219,15 +219,20 @@ extend Session {
       // The work ended it by itself.
       return none
     }
+    var last: Error? = none
     while true {
       self.commit() catch e {
         let code = e.fields["code"] ?? ""
-        if not has_label(e, "UnknownTransactionCommitResult") or code == "50" {
+        let late = jobs.is_over(deadline)
+        let mine = late and (e.fields["timeout"] ?? "") == "yes"
+        if not mine and (not has_label(e, "UnknownTransactionCommitResult") or code == "50") {
           return e
         }
-        if jobs.is_over(deadline) {
-          return with_field(e, "timeout", "yes")
+        if late {
+          // (What a server said before tells more than that the time is over.)
+          return with_field(code == "" ? last ?? e : e, "timeout", "yes")
         }
+        last = e
         continue
       }
       return none
