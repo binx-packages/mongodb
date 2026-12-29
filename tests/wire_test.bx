@@ -1,0 +1,414 @@
+/*
+  tests/wire_test.bx: messages as bytes, made smaller too, answers that lie,
+  and the way to a server: TLS and a SOCKS5 proxy.
+*/
+
+import bson.reading.{Limits}
+import bson.values.{Doc}
+import connection.links.{Link, after, connect, sooner}
+import connection.messages.{opened, receive, squeezed, written}
+import connection.options.{Host, Settings}
+import connection.wires.{agreed, cloud, greeting, stranger}
+import connection.replies.{Reply}
+import env
+import gzip
+import mongodb
+import net
+import tests.pretend.{Act, answer, start, start_secure}
+import time
+import topology.descriptions.{Server}
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn nothing() -> List[Byte] {
+  []
+}
+
+private fn changed(b: Bytes, at: Int, to: List[Byte]) -> Bytes {
+  var out = b.to_list()
+  for i in 0..to.len() {
+    out[at + i] = to[i]
+  }
+  out.to_bytes()
+}
+
+fn test_answers_in_every_dress() -> ! {
+  let d = Doc().with("ok", 1).with("text", "Montreal ".repeat(500))
+  let limits = Limits()
+  for how in 0..4 {
+    let b = answer(d, 5, 0, how)
+    assert(how == 0 or b.len() < 2_000)
+    let r = opened(b, "h", limits)
+    assert_eq(r.doc()?.text(), d.text())
+  }
+
+  // zlib at its own levels, and nothing changed at level 0.
+  for level in [-1, 0, 1, 9] {
+    let small = squeezed(answer(d, 5, 0, 0), options.Zlib, level, 3)
+    assert_eq(opened(small, "h", limits)?.doc()?.text(), d.text())
+  }
+
+  // Not made smaller, but in that form: kind 0.
+  let whole = answer(d, 5, 0, 0)
+  let body = whole.slice(16, whole.len())
+  var plain = squeezed(whole, options.Snappy, -1, 3).slice(0, 24).to_list()
+  plain.push(0)
+  plain.append(body)
+  assert_eq(opened(plain.to_bytes(), "h", limits)?.doc()?.text(), d.text())
+}
+
+fn test_answers_that_lie() -> ! {
+  let limits = Limits(max_size: 1_000)
+  let d = Doc().with("ok", 1).with("a", "x".repeat(60))
+  let good = answer(d, 5, 0, 0)
+  assert_eq(why(opened(good, "h", limits)), "")
+
+  // Another protocol, marks nobody knows, a second part, a length that's off.
+  assert(why(opened(changed(good, 12, [1, 0]), "h", limits)).contains("doesn't speak this protocol (message 1)"))
+  assert(why(opened(changed(good, 16, [4]), "h", limits)).contains("marks that aren't known (4)"))
+  assert(why(opened(changed(good, 20, [1]), "h", limits)).contains("its message is broken"))
+  assert(why(opened(changed(good, 21, [200]), "h", limits)).contains("its message is broken"))
+  assert(why(opened(changed(good, 21, [10]), "h", limits)).contains("its message is broken"))
+
+  // A checksum: a wrong one, a right one, and no room for it.
+  assert(why(opened(changed(good, 16, [1]), "h", limits)).contains("the checksum of its message is wrong"))
+  var signed = changed(changed(good, 16, [1]), 0, [good.len() + 4]).to_list()
+  let sum = gzip.crc32c(signed.to_bytes(), 0)
+  for i in 0..4 {
+    signed.push((sum >> (i * 8)) & 255)
+  }
+  assert_eq(opened(signed.to_bytes(), "h", limits)?.doc()?.text(), d.text())
+  assert(why(opened(changed(good.slice(0, 21), 16, [1]), "h", limits)) != "")
+
+  // Compressed ones.
+  for how in 1..4 {
+    let small = answer(d, 5, 0, how)
+    assert(why(opened(small.slice(0, 20), "h", limits)).contains("broken"))
+    assert(why(opened(changed(small, 20, [0, 0, 0, 1]), "h", limits)).contains("the limit is 1000"))
+    assert(why(opened(changed(small, 20, [1, 0, 0, 0]), "h", limits)).contains("a compressed message of 1 bytes"))
+    assert(why(opened(changed(small, 20, [100]), "h", limits)) != "")
+    assert(why(opened(changed(small, 20, [250]), "h", limits)) != "")
+    assert(why(opened(changed(small, small.len() - 3, [1, 2, 3]), "h", limits)) != "")
+    assert(why(opened(changed(small, 24, [9]), "h", limits)).contains("the compressor 9 isn't known"))
+    for i in 16..small.len() {
+      for b in [0, 1, 127, 255] {
+        let _ = why(opened(changed(small, i, [b]), "h", limits))
+      }
+    }
+  }
+  let zipped = answer(d, 5, 0, 2)
+  assert(why(opened(changed(zipped, 25, [0x79]), "h", limits)).contains("it isn't zlib"))
+  assert(why(opened(zipped.slice(0, 28), "h", limits)).contains("it isn't zlib"))
+  assert(why(opened(changed(zipped, zipped.len() - 1, [zipped.byte(zipped.len() - 1) ^ 1]), "h", limits)).contains("its checksum is wrong"))
+
+  // An empty document: an answer with nothing in it.
+  assert_eq(why(opened(answer(Doc(), 5, 0, 0), "h", limits)), "")
+}
+
+fn test_bytes_of_a_command() {
+  let front: List[Byte] = [16, 97, 0, 1, 0, 0, 0]
+  let one = written(7, front, nothing(), [], false)
+  assert_eq(one.hex(), "21000000" + "07000000" + "00000000" + "dd070000" + "00000000" + "00" + "0c000000" + "10610001000000" + "00")
+  let docs: List[Byte] = [5, 0, 0, 0, 0]
+  let two = written(7, front, nothing(), [messages.Sequence("documents", docs)], true)
+  assert_eq(two.hex(), "35000000" + "07000000" + "00000000" + "dd070000" + "02000000" + "00" + "0c000000" + "10610001000000" + "00" + "01" + "13000000" + "646f63756d656e747300" + "0500000000")
+}
+
+// ================================================================ in parts, and not at all
+
+// A server that says these bytes to whoever connects, with a pause after each,
+// and then ends, or stays. It gives its port.
+private fn saying(parts: List[Bytes], stay: Bool) -> Host! {
+  let l = net.listen_at(0)?
+  spawn says(l, parts, stay)
+  Host("127.0.0.1", l.port)
+}
+
+private fn says(l: net.Listener, parts: List[Bytes], stay: Bool) {
+  match l.accept() {
+    some(c) -> {
+      for p in parts {
+        let _ = c.write_bytes(p)
+        time.sleep(15)
+      }
+      if stay {
+        time.sleep(3_000)
+      }
+      c.close()
+    }
+    none -> {}
+  }
+}
+
+private fn heard(parts: List[Bytes], stay: Bool, wait: Int, limits: Limits) -> Reply! {
+  let link = connect(saying(parts, stay)?, Settings(), 0)?
+  let r = receive(link, 5, after(wait), "h", limits) catch e {
+    link.close()
+    return e
+  }
+  link.close()
+  r
+}
+
+fn test_answers_that_come_in_parts() -> ! {
+  let limits = Limits()
+  let d = Doc().with("ok", 1).with("a", "x".repeat(60))
+  let good = answer(d, 5, 0, 0)
+  assert_eq(heard([good], false, 2_000, limits)?.doc()?.text(), d.text())
+  assert_eq(heard([good.slice(0, 3), good.slice(3, 20), good.slice(20, 50), good.slice(50, good.len())], false, 0, limits)?.doc()?.text(), d.text())
+
+  assert(why(heard([good.slice(0, 30)], false, 2_000, limits)).contains("the server closed the connection"))
+  assert(why(heard([good.slice(0, 30)], true, 50, limits)).contains("no answer in time"))
+  assert(why(heard([good + good], true, 2_000, limits)).contains("it sent more than one answer"))
+  assert(why(heard([answer(d, 6, 0, 0)], true, 2_000, limits)).contains("it answered another question"))
+  assert(why(heard([good], true, 2_000, Limits(max_size: 50))).contains("the limit is 50"))
+  assert(why(heard(["HTTP/1.1 400 Bad Request\r\n".to_bytes()], true, 2_000, limits)).contains("it sent a message of"))
+  assert(why(heard([changed(good, 0, [5, 0])], true, 2_000, limits)).contains("a message of 5 bytes"))
+}
+
+fn test_deadlines() {
+  assert_eq(after(0), 0)
+  assert_eq(sooner(0, 5), 5)
+  assert_eq(sooner(5, 0), 5)
+  assert_eq(sooner(5, 3), 3)
+  assert_eq(sooner(3, 5), 3)
+}
+
+// ================================================================ the way there
+
+private fn usual(_d: Doc) -> Act {
+  pretend.Usual
+}
+
+fn test_inside_tls() -> ! {
+  let s = start_secure(false, usual)
+  let o = "/shop?serverSelectionTimeoutMS=1500&serverMonitoringMode=poll&tls=true"
+  let c = mongodb.connect("mongodb://localhost:{s.port}{o}&tlsCAFile=tests/data/ca.pem&appName=caisse")
+  c.ping()
+  c.ping()
+  c.close()
+
+  // An authority that nobody knows, and a file that isn't there.
+  let unknown = mongodb.connect("mongodb://localhost:{s.port}{o}")
+  let said = failed(unknown.ping())
+  assert(said.contains("localhost:{s.port} is Unknown"))
+  unknown.close()
+  let lost = mongodb.connect("mongodb://localhost:{s.port}{o}&tlsCAFile=tests/data/nobody.pem")
+  assert(failed(lost.ping()).contains("nobody.pem"))
+  lost.close()
+  s.stop()
+
+  // A server that asks for a certificate.
+  let t = start_secure(true, usual)
+  let known = mongodb.connect("mongodb://localhost:{t.port}{o}&tlsCAFile=tests/data/ca.pem&tlsCertificateKeyFile=tests/data/client.pem")
+  known.ping()
+  known.close()
+  t.stop()
+
+  // One that doesn't speak TLS at all: silent, and then gone.
+  assert(why(connect(saying([], true)?, Settings(tls: true), after(100))).contains("the TLS handshake didn't end"))
+  assert(why(connect(saying(["hello".to_bytes()], false)?, Settings(tls: true), after(1_000))) != "")
+  assert(why(connect(Host("127.0.0.1", 1), Settings(), after(1_000))).contains("can't connect"))
+}
+
+private fn failed(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+fn test_a_connection_that_ends() -> ! {
+  // Resting quietly, with a word nobody asked for, and closed.
+  for secure in [false, true] {
+    let l = secure ? tls_link()? : connect(saying([], true)?, Settings(), after(1_000))?
+    assert(l.quiet())
+    assert_eq(l.is_secure(), secure)
+    assert(l.keep())
+    l.close()
+  }
+  let said = connect(saying(["x".to_bytes()], true)?, Settings(), after(1_000))
+  time.sleep(60)
+  assert(not said.quiet())
+  let gone = connect(saying([], false)?, Settings(), after(1_000))
+  time.sleep(60)
+  assert(not gone.quiet())
+  gone.close()
+  assert(failed(gone.send("x".to_bytes(), 0, "h")).contains("the connection is closed"))
+
+  // One that takes nothing: the message is large, and the time short.
+  let full = connect(saying([], true)?, Settings(), after(1_000))
+  let much = "x".repeat(20_000_000).to_bytes()
+  assert(failed(full.send(much, after(100), "h")).contains("didn't take the message in time"))
+  full.close()
+}
+
+private fn tls_link() -> Link! {
+  let s = start_secure(false, fn(_d) => pretend.Hang)?
+  connect(Host("localhost", s.port), Settings(tls: true, tls_ca_file: "tests/data/ca.pem"), after(2_000))?
+}
+
+// ================================================================ through a proxy
+
+// A SOCKS5 proxy for one connection: it checks what it's told, says these
+// answers, and then carries bytes between the two.
+private fn proxy(answers: List[List[Byte]], to: Int, asked: Channel[Bytes]) -> Int! {
+  let l = net.listen_at(0)?
+  spawn proxying(l, answers, to, asked)
+  l.port
+}
+
+private fn proxying(l: net.Listener, answers: List[List[Byte]], to: Int, asked: Channel[Bytes]) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn through(c, answers, to, asked)
+      none -> return
+    }
+  }
+}
+
+private fn through(c: net.Conn, answers: List[List[Byte]], to: Int, asked: Channel[Bytes]) {
+  for a in answers {
+    asked.send(c.read_bytes() ?? "".to_bytes())
+    if a.len() > 0 {
+      let _ = c.write_bytes(a.to_bytes())
+    }
+  }
+  if to > 0 {
+    match net.connect("127.0.0.1", to) {
+      ok(other) -> {
+        spawn carry(other, c)
+        carry(c, other)
+      }
+      err(_) -> {}
+    }
+  }
+  c.close()
+}
+
+private fn carry(from: net.Conn, to: net.Conn) {
+  while true {
+    match from.read_bytes() {
+      some(b) -> if not to.write_bytes(b) {
+        return
+      }
+      none -> {
+        to.close()
+        return
+      }
+    }
+  }
+}
+
+fn test_through_a_proxy() -> ! {
+  let s = start(usual)
+  let asked: Channel[Bytes] = channel()
+  let p = proxy([[5, 2], [1, 0], [5, 0, 0, 1, 127, 0, 0, 1, 1, 1]], s.port, asked)
+  let c = mongodb.connect(s.uri("proxyHost=127.0.0.1&proxyPort={p}&proxyUsername=ana&proxyPassword=pw"))
+  c.ping()
+  assert_eq((asked.receive() ?? "".to_bytes()).hex(), "05020002")
+  assert_eq((asked.receive() ?? "".to_bytes()).hex(), "0103616e61027077")
+  let place = (asked.receive() ?? "".to_bytes()).hex()
+  assert(place.starts_with("0501000309" + "3132372e302e302e31"))
+  c.close()
+  s.stop()
+}
+
+private fn by_proxy(answers: List[List[Byte]], more: Settings) -> String! {
+  let asked: Channel[Bytes] = channel()
+  var s = more
+  s.proxy_host = "127.0.0.1"
+  s.proxy_port = proxy(answers, 0, asked)?
+  why(connect(Host("db.example.ca"), s, after(500)))
+}
+
+fn test_a_proxy_that_refuses() -> ! {
+  let me = Settings(proxy_user: "ana", proxy_password: "pw")
+  assert(by_proxy([[4, 0]], Settings())?.contains("doesn't speak SOCKS5"))
+  assert(by_proxy([[5, 255]], Settings())?.contains("asks for a login"))
+  assert(by_proxy([[5, 2], [1, 1]], me)?.contains("refused the user or the password"))
+  assert(by_proxy([[5, 0], [5, 5, 0, 1, 0]], Settings())?.contains("can't reach db.example.ca:27017 (code 5)"))
+  assert(by_proxy([[5, 0], [5, 0, 0, 3, 2, 97, 98, 0, 1, 9]], Settings())?.contains("says more than SOCKS5 has"))
+  assert(by_proxy([[5]], Settings())?.contains("it closed the connection"))
+  assert(by_proxy([[5, 0], [], [5]], Settings())?.contains("no answer in time"))
+  assert_eq(by_proxy([[5, 0], [5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], Settings())?, "")
+  assert(why(connect(Host("a".repeat(256)), Settings(proxy_host: "127.0.0.1", proxy_port: proxy([[5, 0]], 0, channel())?), after(500))).contains("more than 255 bytes"))
+}
+
+// ================================================================ the greeting
+
+fn test_the_greeting() -> ! {
+  var s = Settings(app_name: "caisse", compressors: ["zstd", "zlib"])
+  let d = greeting(s)
+  assert_eq(d.names, ["isMaster", "helloOk", "backpressure", "client", "compression"])
+  assert_eq(d.strings("compression") ?? [], ["zstd", "zlib"])
+  assert_eq((d.at("client.application.name") ?? mongodb.Null).string(), "caisse")
+  assert_eq((d.at("client.driver.name") ?? mongodb.Null).string(), "binx-mongodb")
+  s.api = mongodb.ServerApi(strict: true, deprecation_errors: true)
+  let api = greeting(s)
+  assert_eq(api.names[0], "hello")
+  assert_eq("{api.string("apiVersion") ?? ""} {api.bool("apiStrict") ?? false} {api.bool("apiDeprecationErrors") ?? false}", "1 true true")
+  s.api = none
+  s.load_balanced = true
+  assert_eq(greeting(s).names[0], "hello")
+  assert_eq(greeting(s).bool("loadBalanced"), true)
+
+  assert_eq((agreed(s, ["snappy", "zlib"]) ?? options.Snappy).text(), "zlib")
+  match agreed(s, ["snappy"]) {
+    some(_) -> assert(false)
+    none -> {}
+  }
+  assert(stranger(Server("h", min_wire: 99, max_wire: 99)).contains("too new"))
+  assert(stranger(Server("h", max_wire: 5)).contains("too old"))
+  assert_eq(stranger(Server("h", max_wire: 25)), "")
+}
+
+fn test_functions_as_a_service() -> ! {
+  for name in ["AWS_EXECUTION_ENV", "AWS_LAMBDA_RUNTIME_API", "FUNCTIONS_WORKER_RUNTIME", "K_SERVICE", "FUNCTION_NAME", "VERCEL"] {
+    env.set(name, "")
+  }
+  assert_eq(cloud(), "")
+  let all: Map[String, String] = {
+    "AWS_LAMBDA_RUNTIME_API": "aws.lambda",
+    "FUNCTIONS_WORKER_RUNTIME": "azure.func",
+    "K_SERVICE": "gcp.func",
+    "FUNCTION_NAME": "gcp.func",
+    "VERCEL": "vercel",
+  }
+  for name in all.keys() {
+    env.set(name, "1")
+    assert_eq(cloud(), all[name] ?? "")
+    assert_eq((greeting(Settings()).at("client.env.name") ?? mongodb.Null).string(), all[name] ?? "")
+    env.set(name, "")
+  }
+  env.set("AWS_EXECUTION_ENV", "AWS_Lambda_provided")
+  assert_eq(cloud(), "aws.lambda")
+  env.set("AWS_EXECUTION_ENV", "")
+}
+
+// Servers that this package can't talk to.
+fn test_strangers() -> ! {
+  let old = start(fn(_d) => pretend.Say(pretend.hello().with("maxWireVersion", 5)))
+  let c = mongodb.connect(old.uri(""))
+  assert(failed(c.ping()).contains("too old for this package"))
+  c.close()
+  old.stop()
+
+  let alone = start(usual)
+  let b = mongodb.connect(alone.uri("loadBalanced=true"))
+  assert(failed(b.ping()).contains("isn't behind a load balancer"))
+  b.close()
+  alone.stop()
+
+  // One that answers the greeting with a failure, and one with nonsense.
+  let no = start(fn(_d) => pretend.Say(pretend.fault(1, "go away", [])))
+  let d = mongodb.connect(no.uri("serverSelectionTimeoutMS=100"))
+  assert(failed(d.ping()).contains("go away"))
+  d.close()
+  no.stop()
+}

@@ -7,9 +7,12 @@ import net
 import process
 import shared
 import time
+import tls
+import bson.bits.{no_bytes}
 import bson.reading.{Limits, decode_at}
 import bson.values.{Doc}
 import bson.writing.{Out}
+import connection.links.{Link}
 import connection.messages
 import connection.options.{Compressor}
 
@@ -44,7 +47,13 @@ type Pretend {
 
   // "mongodb://127.0.0.1:12345/shop" and options that make tests quick.
   fn uri(self, more: String) -> String {
-    "mongodb://{self.host()}/shop?serverMonitoringMode=poll&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000{more == "" ? "" : "&" + more}"
+    var all = more == "" ? "" : "&" + more
+    for one in ["serverMonitoringMode=poll", "serverSelectionTimeoutMS=2000", "connectTimeoutMS=2000"] {
+      if not more.contains(one.slice(0, one.find("=") ?? 0)) {
+        all = "&{one}{all}"
+      }
+    }
+    "mongodb://{self.host()}/shop?{all}"
   }
 
   fn host(self) -> String {
@@ -98,7 +107,7 @@ private fn listen(port: Int, ready: Channel[Int], heard: Channel[Doc], connectio
         match l.accept() {
           some(c) -> {
             let n = connections.add(1)
-            spawn serve(c, n, heard, act)
+            spawn serve(links.Open(c), n, heard, act)
           }
           none -> return
         }
@@ -108,27 +117,56 @@ private fn listen(port: Int, ready: Channel[Int], heard: Channel[Doc], connectio
   }
 }
 
-private fn serve(c: net.Conn, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) {
+// The same inside TLS, with the certificate of the tests, for "localhost" and
+// 127.0.0.1. `people`: who connects must show a certificate too.
+fn start_secure(people: Bool, act: fn(Doc) -> Act) -> Pretend! {
+  let cert = "tests/data/server.pem"
+  let l = people ? tls.listen_clients(0, cert, cert, "tests/data/ca.pem")? : tls.listen(0, cert, cert)?
+  let heard: Channel[Doc] = channel()
+  let connections = shared.number(0)
+  let p = spawn listen_secure(l, heard, connections, act)
+  Pretend(l.tcp.port, heard, p, connections)
+}
+
+private fn listen_secure(l: tls.Listener, heard: Channel[Doc], connections: shared.Number, act: fn(Doc) -> Act) {
+  while true {
+    match l.accept() {
+      some(c) -> {
+        let n = connections.add(1)
+        spawn serve(links.Secure(c), n, heard, act)
+      }
+      none -> {}
+    }
+  }
+}
+
+private fn serve(c: Link, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) {
   talk(c, n, heard, act) catch _ {}
   c.close()
 }
 
-private fn whole(c: net.Conn, n: Int) -> Bytes! {
-  var out: List[Byte] = []
-  while out.len() < n {
-    match c.read_bytes_up_to(n - out.len()) {
-      some(part) -> out.append(part)
-      none -> return Unavailable("over")
-    }
-  }
-  out.to_bytes()
+private type Got {
+  data: Bytes
+  rest: Bytes
 }
 
-private fn talk(c: net.Conn, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) -> ! {
+private fn whole(c: Link, n: Int, before: Bytes) -> Got! {
+  var out = before.to_list()
+  while out.len() < n {
+    out.append(c.receive(0, "a client")?)
+  }
+  let all = out.to_bytes()
+  Got(all.slice(0, n), all.slice(n, all.len()))
+}
+
+private fn talk(c: Link, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) -> ! {
+  var rest = no_bytes()
   while true {
-    let head = whole(c, 16)?
-    let request = head.int32_le(4)
-    let message = head + whole(c, head.int32_le(0) - 16)?
+    let head = whole(c, 16, rest)?
+    let all = whole(c, head.data.int32_le(0), head.data + head.rest)?
+    let message = all.data
+    rest = all.rest
+    let request = message.int32_le(4)
     let how = message.int32_le(12) == messages.COMPRESSED ? message.byte(24) : 0
     let asked = heard_as(message)?
     let silent = asked.bool("$silent") ?? false
@@ -144,18 +182,18 @@ private fn talk(c: net.Conn, n: Int, heard: Channel[Doc], act: fn(Doc) -> Act) -
         Usual -> next = Say(usual(command, n))
         Say(d) -> {
           if not silent {
-            let _ = c.write_bytes(answer(d, request, 0, how))
+            c.send(answer(d, request, 0, how), 0, "a client")?
           }
           break
         }
         SayMore(d) -> {
           // (The next answer is to this one.)
-          let _ = c.write_bytes(answer(d, i == 0 ? request : 7_000 + i, 2, how))
+          c.send(answer(d, i == 0 ? request : 7_000 + i, 2, how), 0, "a client")?
           i += 1
           next = act(command.with("again", i))
         }
         Send(b) -> {
-          let _ = c.write_bytes(b)
+          c.send(b, 0, "a client")?
           break
         }
         Drop -> return

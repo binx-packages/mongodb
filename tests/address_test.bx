@@ -1,0 +1,190 @@
+/*
+  tests/address_test.bx: connection strings: every option, and every mistake
+  with the words that say it.
+*/
+
+import connection.address.{checked, host, parse, settled}
+import mongodb.{Settings}
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message.replace("mongodb: the connection string is wrong: ", "")
+  }
+}
+
+fn test_who_and_where() -> ! {
+  let s = parse("mongodb://ana:p%40ss%2Fw%3A@db1.example.ca,DB2.example.ca:27018,[::1]:27019,[fe80::1]/shop?replicaSet=rs0")
+  assert_eq(s.user, "ana")
+  assert_eq(s.password, "p@ss/w:")
+  var all: List[String] = []
+  for h in s.hosts {
+    all.push(h.text())
+  }
+  assert_eq(all.join(" "), "db1.example.ca:27017 db2.example.ca:27018 [::1]:27019 [fe80::1]:27017")
+  assert_eq(s.database, "shop")
+  assert_eq(s.auth_source, "shop")
+  assert_eq(s.replica_set, "rs0")
+
+  let plain = parse("mongodb://localhost")
+  assert_eq(plain.auth_source, "")
+  assert_eq(plain.database, "")
+  assert_eq(parse("mongodb://ana@localhost/")?.auth_source, "admin")
+  assert_eq(parse("mongodb://ana@localhost/?authSource=people&&appName=a+b")?.app_name, "a+b")
+
+  let srv = parse("mongodb+srv://ana:x@Cluster.example.ca/shop?tls=false")
+  assert_eq(srv.srv_name, "cluster.example.ca")
+  assert(not srv.tls)
+  assert(parse("mongodb+srv://cluster.example.ca")?.tls)
+}
+
+fn test_every_option() -> ! {
+  let s = parse("mongodb://localhost/?appName=caisse&compressors=zstd,zlib,zstd&zlibCompressionLevel=9&connectTimeoutMS=1&socketTimeoutMS=2&timeoutMS=3&serverSelectionTimeoutMS=4&heartbeatFrequencyMS=500&localThresholdMS=6&waitQueueTimeoutMS=7&maxIdleTimeMS=8&maxPoolSize=9&minPoolSize=1&maxConnecting=3&directConnection=true&serverMonitoringMode=poll&serverSelectionTryOnce=true&retryReads=false&retryWrites=false&maxAdaptiveRetries=5&enableOverloadRetargeting=true&readConcernLevel=majority&readPreference=secondary&readPreferenceTags=dc:montreal,rack:1&readPreferenceTags=&maxStalenessSeconds=90&w=2&journal=true&wTimeoutMS=12&ssl=true&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=me.pem&proxyHost=proxy.example.ca&proxyPort=1081&proxyUsername=u&proxyPassword=p&uuidRepresentation=standard&tlsDisableOCSPEndpointCheck=true&tlsInsecure=false")
+  assert_eq(s.app_name, "caisse")
+  assert_eq(s.compressors, ["zstd", "zlib"])
+  assert_eq([s.zlib_level, s.connect_ms, s.socket_ms, s.timeout_ms, s.selection_ms, s.heartbeat_ms, s.local_threshold_ms, s.wait_queue_ms, s.max_idle_ms, s.max_pool_size, s.min_pool_size, s.max_connecting, s.overload_retries], [9, 1, 2, 3, 4, 500, 6, 7, 8, 9, 1, 3, 5])
+  assert(s.direct and s.overload_other_server and not s.retry_reads and not s.retry_writes and s.tls)
+  assert_eq(s.watching.text(), "poll")
+  assert_eq(s.read_level.text(), "majority")
+  assert_eq(s.read.as_doc().text(), '{"mode":"secondary","tags":[{"dc":"montreal","rack":"1"},{}],"maxStalenessSeconds":90}')
+  assert_eq(s.write.as_doc().text(), '{"w":2,"j":true,"wtimeout":12}')
+  assert_eq("{s.tls_ca_file} {s.tls_certificate_key_file} {s.proxy_host} {s.proxy_port} {s.proxy_user} {s.proxy_password}", "ca.pem me.pem proxy.example.ca 1081 u p")
+
+  let t = parse("mongodb://localhost/?loadBalanced=true&w=majority&j=false&readConcernLevel=new")
+  assert(t.load_balanced)
+  assert_eq(t.write.as_doc().text(), '{"w":"majority","j":false}')
+  assert_eq(t.read_level_named, "new")
+
+  let srv = parse("mongodb+srv://cluster.example.ca/?srvServiceName=other&srvMaxHosts=2&srvAllowedHostsSuffix=.Example.ca")
+  assert_eq("{srv.srv_service} {srv.srv_max_hosts} {srv.srv_allowed_suffix}", "other 2 .example.ca")
+}
+
+fn test_logins() -> ! {
+  let wanted: Map[String, String] = {
+    "mongodb://a:b@h/shop?authMechanism=SCRAM-SHA-1": "shop",
+    "mongodb://a:b@h/?authMechanism=SCRAM-SHA-256": "admin",
+    "mongodb://a:b@h/?authMechanism=PLAIN": "$external",
+    "mongodb://a:b@h/ldap?authMechanism=PLAIN": "ldap",
+    "mongodb://h/shop?authMechanism=MONGODB-X509": "$external",
+    "mongodb://h/shop?authMechanism=MONGODB-AWS": "$external",
+    "mongodb://k:s@h/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t%2Cu": "$external",
+    "mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:api%3A%2F%2Fx": "$external",
+    "mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT%3Agcp,TOKEN_RESOURCE:x": "$external",
+    "mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s": "$external",
+    "mongodb://h/?authMechanism=MONGODB-OIDC": "$external",
+  }
+  for address in wanted.keys() {
+    assert_eq("{address} {parse(address)?.auth_source}", "{address} {wanted[address] ?? ""}")
+  }
+  assert_eq(parse("mongodb://k:s@h/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t%2Cu")?.aws_token, "t,u")
+  assert_eq(parse("mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:api%3A%2F%2Fx")?.oidc_resource, "api://x")
+}
+
+fn test_mistakes_are_explained() {
+  let wrong: Map[String, String] = {
+    "http://localhost": "it begins with mongodb:// or mongodb+srv://",
+    "mongodb://": "a host is missing",
+    "mongodb://a,,b": "a host is missing",
+    "mongodb://:27017": "a host is missing",
+    "mongodb://a:0": "a port is from 1 to 65535, not 0",
+    "mongodb://a:65536": "a port is from 1 to 65535, not 65536",
+    "mongodb://a:+1": "a port is from 1 to 65535, not +1",
+    "mongodb://a:b": 'a port is a number from 1 to 65535, not "b"',
+    "mongodb://::1": "an IPv6 address stands in brackets, like [::1]",
+    "mongodb://[::1": "a [ has no ] after it",
+    "mongodb://[::1]x": "after [::1] comes nothing, or a : and the port",
+    "mongodb://[abc]": 'only an IPv6 address stands in brackets, not "abc"',
+    "mongodb://a%20b": "a host has a space or a control character in it",
+    "mongodb://%2Ftmp%2Fmongodb-27017.sock": "BinX has no Unix sockets: use the server's name or address",
+    "mongodb://%2ftmp%2fmongodb-27017.sock": "BinX has no Unix sockets: use the server's name or address",
+    "mongodb://a@b@c": "an @ in the user or the password is written %40",
+    "mongodb://a:b:c@d": "a : in the user or the password is written %3A",
+    "mongodb://a:b/c@d": "a / in the user or the password is written %2F, and an @ is %40",
+    "mongodb://@a": "there's an @, and no user before it",
+    "mongodb://a%4": "a host has a % without two hex digits after it: a % itself is written %25",
+    "mongodb://a%zz": "a host has a % without two hex digits after it: a % itself is written %25",
+    "mongodb://%ff@a": "the user isn't text in UTF-8",
+    "mongodb://a/b.c$": 'a database\'s name can\'t have any of / \ " $, a space or a zero byte',
+    "mongodb+srv://a,b": "mongodb+srv:// takes one name, whose servers DNS lists",
+    "mongodb+srv://a:1": "mongodb+srv:// takes a name without a port: DNS says the ports",
+    "mongodb+srv://": "mongodb+srv:// needs a name such as cluster.example.ca",
+    "mongodb://a/?x": "an option is a name, an = and a value",
+    "mongodb://a/?=x": "an option is a name, an = and a value",
+    "mongodb://a/?maxPoolSiz=1": 'there\'s no option "maxPoolSiz": did you mean maxPoolSize?',
+    "mongodb://a/?retryRaeds=true": 'there\'s no option "retryRaeds": did you mean retryReads?',
+    "mongodb://a/?xyzzyxyzzy=1": 'there\'s no option "xyzzyxyzzy"',
+    "mongodb://a/?tls=true&ssl=false": "tls and ssl are the same option, and they say different things",
+    "mongodb://a/?w=1&W=2": "w is there twice",
+    "mongodb://a/?w=": "w has no value",
+    "mongodb://a/?proxyPort=1": "an option of the proxy needs proxyHost",
+    "mongodb://a/?proxyHost=p&proxyUsername=u": "the proxy needs both a user and a password, or none",
+    "mongodb://a/?tls=yes": "tls is true or false",
+    "mongodb://a/?maxPoolSize=-1": "maxPoolSize is from 0 to 100000, not -1",
+    "mongodb://a/?maxPoolSize=x": "maxPoolSize is a whole number",
+    "mongodb://a/?compressors=gzip": "compressors is one of zstd, snappy and zlib, with commas between them",
+    "mongodb://a/?authMechanism=GSSAPI": "the mechanism GSSAPI (Kerberos) isn't in this package",
+    "mongodb://a/?authMechanism=X": "authMechanism is one of SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, PLAIN, MONGODB-AWS and MONGODB-OIDC",
+    "mongodb://a/?authMechanismProperties=x": "authMechanismProperties is like NAME:value,NAME:value",
+    "mongodb://a/?authMechanismProperties=x:y": 'authMechanismProperties has no "x"',
+    "mongodb://a/?authMechanismProperties=ENVIRONMENT:moon": "ENVIRONMENT is one of azure, gcp, k8s and test",
+    "mongodb://a/?readPreference=secondary&readPreferenceTags=a": "readPreferenceTags is like dc:montreal,rack:1",
+    "mongodb://a/?uuidRepresentation=javaLegacy": "uuidRepresentation is standard: UUIDs are written in their own form, subtype 4",
+    "mongodb://a/?tlsCertificateKeyFilePassword=x": "the key in tlsCertificateKeyFile must have no password: take it off with openssl pkey",
+    "mongodb://a/?tlsInsecure=true": "tlsInsecure isn't possible: BinX always checks certificates. For a server with a certificate of your own, give its authority in tlsCAFile",
+    "mongodb://a,b/?directConnection=true": "directConnection takes one host",
+    "mongodb://a/?directConnection=true&loadBalanced=true": "loadBalanced and directConnection can't be together",
+    "mongodb://a/?loadBalanced=true&replicaSet=r": "loadBalanced and replicaSet can't be together",
+    "mongodb://a,b/?loadBalanced=true": "loadBalanced takes one host: the balancer's",
+    "mongodb://a/?srvMaxHosts=1": "srvServiceName, srvMaxHosts and srvAllowedHostsSuffix are for mongodb+srv://",
+    "mongodb+srv://a.b.ca/?srvMaxHosts=1&replicaSet=r": "srvMaxHosts can't be together with replicaSet or loadBalanced",
+    "mongodb://a/?minPoolSize=5&maxPoolSize=4": "minPoolSize is more than maxPoolSize",
+    "mongodb://a/?w=0&journal=true": 'mongodb: a write concern of "0" doesn\'t wait for an answer, so it can\'t wait for the journal',
+    "mongodb://a/?w=-1": "mongodb: a write concern waits for 0 members or more, not -1",
+    "mongodb://a/?maxStalenessSeconds=100": 'mongodb: tags and max_staleness_seconds choose among copies: with them, the read preference can\'t be "primary"',
+    "mongodb://a/?readPreference=nearest&maxStalenessSeconds=10": "mongodb: max_staleness_seconds is 90 or more, or -1 for no limit, not 10",
+    "mongodb://a:%00@b": "a user or a password can't have a zero byte",
+    "mongodb://b/?authMechanism=PLAIN": "PLAIN needs a user and a password",
+    "mongodb://a:b@c/?authMechanism=MONGODB-X509": "MONGODB-X509 takes no password: the certificate says who it is",
+    "mongodb://a@c/?authMechanism=MONGODB-X509&authSource=x": "the authSource of MONGODB-X509 is $external",
+    "mongodb://a@c/?authMechanism=MONGODB-AWS": "MONGODB-AWS needs a key and its secret, or none of the two",
+    "mongodb://c/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t": "AWS_SESSION_TOKEN goes with a key and its secret",
+    "mongodb://a:b@c/?authMechanism=MONGODB-AWS&authSource=x": "the authSource of MONGODB-AWS is $external",
+    "mongodb://a:b@c/?authMechanism=MONGODB-OIDC": "MONGODB-OIDC takes no password",
+    "mongodb://c/?authMechanism=MONGODB-OIDC&authSource=x": "the authSource of MONGODB-OIDC is $external",
+    "mongodb://c/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:azure": "ENVIRONMENT:azure needs a TOKEN_RESOURCE",
+    "mongodb://c/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:gcp": "ENVIRONMENT:gcp needs a TOKEN_RESOURCE",
+    "mongodb://a@c/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:gcp,TOKEN_RESOURCE:x": "ENVIRONMENT:gcp takes no user",
+    "mongodb://a@c/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s": "this ENVIRONMENT takes no user",
+  }
+  for address in wrong.keys() {
+    assert_eq("{address} -> {why(parse(address))}", "{address} -> {wrong[address] ?? ""}")
+  }
+  assert_eq(why(parse("mongodb://" + "a".repeat(70_000))), "it's longer than 65536 bytes")
+  assert_eq(why(parse("mongodb://a/?appName=" + "a".repeat(129))), "appName has at most 128 bytes")
+  assert_eq(why(parse("mongodb://a/?" + "a".repeat(100) + "=1")), 'there\'s no option "' + "a".repeat(40) + '..."')
+
+  // A password is never in the words.
+  for address in ["mongodb://ana:s3same:x@h", "mongodb://ana:s3same@h:x", "mongodb://ana:s3same%@h", "mongodb://ana:s3same/@h", "mongodb://ana:s3same@h/?x=1"] {
+    let said = why(parse(address))
+    assert(said != "" and not said.contains("s3same"))
+  }
+}
+
+fn test_settings_made_by_hand() -> ! {
+  var s = Settings()
+  assert_eq(why(checked(s)), "mongodb: the settings have no host")
+  s.hosts = [host("localhost")?]
+  assert_eq(why(checked(s)), "")
+  s.max_connecting = 0
+  assert(why(checked(s)).contains("max_connecting 1 or more"))
+  s.max_connecting = 1
+  s.heartbeat_ms = 1
+  assert(why(checked(s)).contains("heartbeat_ms is 500 or more"))
+  s.heartbeat_ms = 500
+  s.max_message = 1_000
+  assert(why(checked(s)).contains("max_message"))
+  s.max_message = 48_000_000
+  s.write.timeout_ms = -1
+  assert(why(checked(s)).contains("the timeout of a write concern"))
+  assert_eq(settled(s).auth_source, "")
+}
