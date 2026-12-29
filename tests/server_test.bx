@@ -1,0 +1,73 @@
+/*
+  tests/server_test.bx: everything against real servers. test.sh starts them
+  and says so in MONGODB_SERVERS; without them these tests pass over.
+*/
+
+import mongodb.{Document, Id, One}
+import env
+
+let ONE = "mongodb://root:r@127.0.0.1:27100/shop?authSource=admin"
+
+fn there() -> Bool {
+  (env.get("MONGODB_SERVERS") ?? "") == "yes"
+}
+
+#[Document]
+type Address {
+  street: String = ""
+  city: String = "Montreal"
+}
+
+#[Document(collection: "cafes")]
+type Cafe {
+  #[Id]
+  id: String = ""
+  name: String = ""
+  seats: Int = 0
+
+  #[One]
+  address: Address = Address()
+  tags: List[String] = []
+}
+
+fn shop(collection: String) -> mongodb.Collection[Cafe]! {
+  let db = mongodb.connect(ONE)?.default_database()?
+  let c = db.collection_of(collection, Cafe.form())
+  c.drop()?
+  c
+}
+
+fn test_writing_and_finding() -> ! {
+  if not there() {
+    return
+  }
+  let cafes = shop("basic")
+  let id = cafes.insert(Cafe(name: "Olimpico", seats: 40, tags: ["patio"]))
+  assert_eq((id.id() ?? mongodb.ObjectId()).hex.len(), 24)
+  let ids = cafes.insert_all([Cafe(name: "Croissant de Lune", seats: 25), Cafe(name: "Paquebot", seats: 30, address: Address(city: "Laval"))])
+  assert_eq(ids.len(), 2)
+
+  let back = cafes.get(id)
+  assert_eq(back.name, "Olimpico")
+  assert_eq(back.tags, ["patio"])
+  assert_eq(cafes.count(mongodb.all()), 3)
+  assert_eq(cafes.estimated_count(), 3)
+
+  let many = cafes.find(mongodb.all().at_least("seats", 30)).sort_down("seats").all()
+  assert_eq(many.len(), 2)
+  assert_eq(many[0].name, "Olimpico")
+  assert_eq(cafes.find(mongodb.equals("address.city", "Laval")).one()?.name, "Paquebot")
+  let missing = cafes.find(mongodb.equals("name", "nobody")).one() catch NotFound(e) {
+    assert_eq(e.message, "mongodb: shop.basic has no such document")
+    Cafe()
+  }
+  assert_eq(missing.name, "")
+
+  let done = cafes.update(mongodb.equals("_id", id), mongodb.set("seats", 45).push("tags", "wifi"))
+  assert_eq(done.matched, 1)
+  assert_eq(done.modified, 1)
+  assert_eq(cafes.get(id)?.tags, ["patio", "wifi"])
+  assert_eq(cafes.update_all(mongodb.all(), mongodb.change().add("seats", 1))?.modified, 3)
+  assert_eq(cafes.delete(mongodb.equals("_id", id)), 1)
+  assert_eq(cafes.delete_all(mongodb.all()), 2)
+}

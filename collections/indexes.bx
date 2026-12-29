@@ -1,0 +1,312 @@
+/*
+  collections/indexes.bx: the indexes of a collection. An inner part of the
+  mongodb package: use `import mongodb`.
+*/
+
+import asking.filters.{Filter}
+import bson.values.{Doc, Value}
+import bson.writing.{Out}
+import collections.cursors.{Batches, Cursor, opened}
+import collections.finds.{Collation}
+import collections.places.{Place, command, free_form}
+import collections.writes
+import documents.fields
+
+// How a field is in an index.
+enum IndexKind {
+  Up = "1"
+  Down = "-1"
+
+  // By a hash of the value: for sharding.
+  Hashed = "hashed"
+
+  // The words of a text.
+  Words = "text"
+
+  // Places on the Earth, and on a flat map.
+  Sphere = "2dsphere"
+  Flat = "2d"
+
+  // Every field that begins like this: "$**" or "address.$**".
+  Wildcard = "wildcard"
+}
+
+/*
+  An index to make. `mongodb.index("city")` is one of a field, and `and` adds
+  another:
+
+    mongodb.index("city").and("seats", "-1")
+
+    - `name`: "" makes one from its fields: "city_1_seats_-1"
+    - `unique`: no two documents have the same values
+    - `sparse`: only the documents that have the field
+    - `expire_seconds`: a document goes away so long after the date in the field
+    - `only`: only the documents that this filter fits
+    - `hidden`: kept up to date, but no question uses it
+    - `weights`, `language`, `language_field`: for the words of a text
+    - `collation`: how texts are compared
+    - `projection`: the fields of a wildcard index
+    - `bits`, `least`, `most`: for a flat map
+    - `storage`: options of the storage engine
+*/
+type Index {
+  keys: Doc = Doc()
+  name: String = ""
+  unique: Bool = false
+  sparse: Bool = false
+  hidden: Bool = false
+  expire_seconds: Int? = none
+  only: Filter = Filter()
+  collation: Collation? = none
+  weights: Map[String, Int] = {}
+  language: String = ""
+  language_field: String = ""
+  projection: Doc = Doc()
+  bits: Int? = none
+  least: Float? = none
+  most: Float? = none
+  storage: Doc = Doc()
+  version: Int? = none
+  text_version: Int? = none
+  sphere_version: Int? = none
+
+  // How many members must have it before it's used: a number, "majority" or
+  // "votingMembers"; "" for the server's own.
+  commit_quorum: String = ""
+
+  // One more field.
+  fn and(self, field: String, kind: IndexKind) -> Index {
+    var i = self
+    i.keys.put(field, key_value(kind))
+    i
+  }
+
+  // The name MongoDB gives such an index.
+  fn usual_name(self) -> String {
+    var parts: List[String] = []
+    for i in 0..self.keys.names.len() {
+      let v = self.keys.values[i]
+      parts.push("{self.keys.names[i]}_{v.string() ?? "{v.int() ?? 1}"}")
+    }
+    parts.join("_")
+  }
+
+  fn as_doc(self) -> Doc! {
+    if self.keys.len() == 0 {
+      return Invalid("mongodb: an index needs a field: `mongodb.index(\"city\")`")
+    }
+    var d = Doc().with("key", self.keys).with("name", self.name ?: self.usual_name())
+    if self.unique {
+      d.put("unique", true)
+    }
+    if self.sparse {
+      d.put("sparse", true)
+    }
+    if self.hidden {
+      d.put("hidden", true)
+    }
+    match self.expire_seconds {
+      some(n) -> d.put("expireAfterSeconds", n)
+      none -> {}
+    }
+    let only = self.only.doc()?
+    if only.len() > 0 {
+      d.put("partialFilterExpression", only)
+    }
+    match self.collation {
+      some(c) -> d.put("collation", c.as_doc())
+      none -> {}
+    }
+    if self.weights.len() > 0 {
+      var w = Doc()
+      for name in self.weights.keys() {
+        w.put(name, self.weights[name] ?? 1)
+      }
+      d.put("weights", w)
+    }
+    if self.language != "" {
+      d.put("default_language", self.language)
+    }
+    if self.language_field != "" {
+      d.put("language_override", self.language_field)
+    }
+    if self.projection.len() > 0 {
+      d.put("wildcardProjection", self.projection)
+    }
+    d = with_int(d, "bits", self.bits)
+    match self.least {
+      some(x) -> d.put("min", x)
+      none -> {}
+    }
+    match self.most {
+      some(x) -> d.put("max", x)
+      none -> {}
+    }
+    if self.storage.len() > 0 {
+      d.put("storageEngine", self.storage)
+    }
+    d = with_int(d, "v", self.version)
+    d = with_int(d, "textIndexVersion", self.text_version)
+    with_int(d, "2dsphereIndexVersion", self.sphere_version)
+  }
+}
+
+private fn with_int(given: Doc, name: String, n: Int?) -> Doc {
+  match n {
+    some(v) -> given.with(name, v)
+    none -> given
+  }
+}
+
+private fn key_value(kind: IndexKind) -> Value {
+  match kind {
+    Up, Wildcard -> values.Int32(1)
+    Down -> values.Int32(-1)
+    _ -> values.Text(kind.text())
+  }
+}
+
+// An index of one field, from the smallest value.
+fn index(field: String) -> Index {
+  index_of(field, Up)
+}
+
+fn index_of(field: String, kind: IndexKind) -> Index {
+  Index(Doc().with(field, key_value(kind)))
+}
+
+/*
+  An index that is there. `all` has everything the server says about it.
+*/
+type IndexInfo {
+  name: String
+  keys: Doc
+  unique: Bool = false
+  sparse: Bool = false
+  hidden: Bool = false
+  expire_seconds: Int? = none
+  all: Doc = Doc()
+}
+
+// ================================================================ commands
+
+fn create(place: Place, all: List[Index]) -> List[String]! {
+  if all.len() == 0 {
+    return Invalid("mongodb: there's no index to make")
+  }
+  var docs: List[Doc] = []
+  var names: List[String] = []
+  var quorum = ""
+  for i in all {
+    let d = i.as_doc()?
+    docs.push(d)
+    names.push(d.string("name") ?? "")
+    quorum = i.commit_quorum ?: quorum
+  }
+  var w = command("createIndexes", place.collection)
+  w.value("indexes", docs.to_bson())
+  if quorum != "" {
+    match quorum.to_int() {
+      some(n) -> w.int("commitQuorum", n)
+      none -> w.string("commitQuorum", quorum)
+    }
+  }
+  let _ = writes.met(place, place.writing("createIndexes", w)?)?
+  names
+}
+
+// The indexes there are: none for a collection that isn't there.
+fn list(place: Place) -> List[IndexInfo]! {
+  var w = command("listIndexes", place.collection)
+  w.value("cursor", values.Nested(Doc()))
+  var job = place.reading("listIndexes", w)?
+  job.level = ""
+  let source = opened(place, job, Batches()) catch NotFound { return [] }
+  var c = Cursor(source, free_form(place.settings().limits()))
+  var out: List[IndexInfo] = []
+  for d in c.all()? {
+    out.push(
+      IndexInfo(
+        name: d.string("name") ?? "",
+        keys: d.doc("key") ?? Doc(),
+        unique: d.bool("unique") ?? false,
+        sparse: d.bool("sparse") ?? false,
+        hidden: d.bool("hidden") ?? false,
+        expire_seconds: d.int("expireAfterSeconds"),
+        all: d,
+      ),
+    )
+  }
+  out
+}
+
+fn drop(place: Place, name: String) -> ! {
+  if name == "" {
+    return Invalid("mongodb: the index to drop needs a name")
+  }
+  var w = command("dropIndexes", place.collection)
+  w.string("index", name)
+  let _ = writes.met(place, place.writing("dropIndexes", w)?)?
+}
+
+// ================================================================ search indexes (Atlas)
+
+/*
+  A search index to make.
+
+    - `definition`: what it holds, in Atlas's own form
+    - `kind`: "search" or "vectorSearch"
+*/
+type SearchIndex {
+  definition: Doc
+  name: String = ""
+  kind: SearchKind = "search"
+}
+
+enum SearchKind {
+  WordSearch = "search"
+  VectorIndex = "vectorSearch"
+}
+
+// These commands take no write concern.
+private fn run(place: Place, w: Out, name: String) -> List[String]! {
+  var job = place.writing(name, w)?
+  job.write = none
+  let r = place.ask(job)?
+  var names: List[String] = []
+  match r.spot("indexesCreated") {
+    some(s) -> for one in fields.docs(s, "indexesCreated") {
+      names.push(one.string("name") ?? "")
+    }
+    none -> {}
+  }
+  names
+}
+
+fn create_search(place: Place, all: List[SearchIndex]) -> List[String]! {
+  var docs: List[Doc] = []
+  for i in all {
+    var d = Doc().with("definition", i.definition).with("type", i.kind.text())
+    if i.name != "" {
+      d.put("name", i.name)
+    }
+    docs.push(d)
+  }
+  var w = command("createSearchIndexes", place.collection)
+  w.value("indexes", docs.to_bson())
+  run(place, w, "createSearchIndexes")?
+}
+
+fn update_search(place: Place, name: String, definition: Doc) -> ! {
+  var w = command("updateSearchIndex", place.collection)
+  w.string("name", name)
+  w.value("definition", values.Nested(definition))
+  let _ = run(place, w, "updateSearchIndex")?
+}
+
+// (One that isn't there is gone already.)
+fn drop_search(place: Place, name: String) -> ! {
+  var w = command("dropSearchIndex", place.collection)
+  w.string("name", name)
+  let _ = run(place, w, "dropSearchIndex") catch NotFound { return }
+}

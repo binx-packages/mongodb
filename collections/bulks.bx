@@ -1,0 +1,515 @@
+/*
+  collections/bulks.bx: many writes of different kinds in few messages: to one
+  collection, or to several (MongoDB 8.0). An inner part of the mongodb package:
+  use `import mongodb`.
+*/
+
+import asking.filters.{Filter}
+import asking.updates.{Change}
+import bson.reading
+import bson.values.{Doc}
+import bson.writing.{Out}
+import collections.collections.{Collection}
+import collections.cursors.{Batches, opened}
+import collections.places.{Form, Place, command}
+import collections.writes.{
+  Batch,
+  DeleteOptions,
+  Kind,
+  Manner,
+  Sum,
+  UpdateOptions,
+  Written,
+  add_delete,
+  add_update,
+  an_error,
+  checked_replacement,
+  counted,
+  finished,
+  is_silent,
+  most_of,
+  update_rest,
+}
+import connection.messages.{Sequence}
+import connection.replies.{find_in, int_in}
+import documents.fields
+import running.running
+
+/*
+  How a group of writes is done.
+
+    - `ordered`: one after the other, and the first that fails ends it. Without
+      it the server does them in any order, and all that can be done are done
+    - `report`: the result lists the writes that failed in `errors`, in place of
+      a failure
+    - `skip_rules`: documents aren't checked against the collection's rules
+    - `variables`: values that expressions read as "$$name"
+*/
+type BulkOptions {
+  ordered: Bool = true
+  report: Bool = false
+  skip_rules: Bool = false
+  variables: Doc = Doc()
+
+  fn manner(self) -> Manner {
+    Manner(self.ordered, self.skip_rules, self.report, self.variables)
+  }
+}
+
+/*
+  Writes to one collection. Each function adds one to the group, and `run`
+  sends them:
+
+    var group = cafes.bulk()
+    group.insert(cafe)
+    group.update(mongodb.equals("name", "Olimpico"), mongodb.set("seats", 45))
+    group.delete(mongodb.equals("closed", true))
+    let done = group.run()
+*/
+type Bulk[T] {
+  private place: Place
+  private form: Form[T]
+  private options: BulkOptions
+  private batches: List[Batch] = []
+
+  // Writes so far.
+  private count: Int = 0
+  private wrong: String = ""
+
+  // ================================================================ one more write
+
+  var fn insert(self, item: T) {
+    let at = self.batch(writes.Insert)
+    var w = self.lend(at)
+    w.fresh = true
+    w = self.form.write(item, w)
+    self.give(at, w, false)
+  }
+
+  // The first document that the filter fits.
+  var fn update(self, filter: Filter, change: Change) {
+    self.change(filter, change, false, UpdateOptions())
+  }
+
+  var fn update_all(self, filter: Filter, change: Change) {
+    self.change(filter, change, true, UpdateOptions())
+  }
+
+  var fn update_with(self, filter: Filter, change: Change, many: Bool, o: UpdateOptions) {
+    self.change(filter, change, many, o)
+  }
+
+  private var fn change(self, filter: Filter, change: Change, many: Bool, o: UpdateOptions) {
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    let u = change.to_value() catch e {
+      self.refuse(e)
+      return
+    }
+    let at = self.batch(writes.Update)
+    let w = self.lend(at)
+    self.give(at, add_update(w, q, u, change.item_filters(), many, o), many)
+  }
+
+  // A whole document in place of the one that the filter fits.
+  var fn replace(self, filter: Filter, item: T) {
+    self.replace_with(filter, item, UpdateOptions())
+  }
+
+  var fn replace_with(self, filter: Filter, item: T, o: UpdateOptions) {
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    let at = self.batch(writes.Update)
+    var w = self.lend(at)
+    let start = w.open()
+    w.value("q", values.Nested(q))
+    w.known(reading.NESTED, "u")
+    let from = w.bytes.len()
+    w = self.form.write(item, w)
+    checked_replacement(w.bytes, from) catch e { self.refuse(e) }
+    w = update_rest(w, [], false, o)
+    w.close(start)
+    self.give(at, w, false)
+  }
+
+  var fn delete(self, filter: Filter) {
+    self.delete_with(filter, false, DeleteOptions())
+  }
+
+  var fn delete_all(self, filter: Filter) {
+    self.delete_with(filter, true, DeleteOptions())
+  }
+
+  var fn delete_with(self, filter: Filter, many: Bool, o: DeleteOptions) {
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    let at = self.batch(writes.Delete)
+    let w = self.lend(at)
+    self.give(at, add_delete(w, q, many, o), many)
+  }
+
+  // How many writes it has.
+  fn len(self) -> Int {
+    self.count
+  }
+
+  // ================================================================ where they're written
+
+  private var fn refuse(self, e: Error) {
+    if self.wrong == "" {
+      self.wrong = "write number {self.count} (from 0): {e.message.replace("mongodb: ", "")}"
+    }
+  }
+
+  // Which batch takes a write of this kind: in order, only the last one.
+  private var fn batch(self, kind: Kind) -> Int {
+    let n = self.batches.len()
+    for i in 0..n {
+      if self.batches[i].kind == kind and (not self.options.ordered or i == n - 1) {
+        return i
+      }
+    }
+    self.batches.push(Batch(kind))
+    n
+  }
+
+  // Its bytes, taken out while one more is written: two holders of a list
+  // would make a copy of it.
+  private var fn lend(self, at: Int) -> Out {
+    let w = self.batches[at].docs
+    self.batches[at].docs = Out()
+    w
+  }
+
+  private var fn give(self, at: Int, w: Out, many: Bool) {
+    let i = self.count
+    self.count += 1
+    self.batches[at].ends.push(w.bytes.len())
+    self.batches[at].places.push(i)
+    if many {
+      self.batches[at].many = true
+    }
+    self.batches[at].docs = w
+  }
+
+  // ================================================================ sending
+
+  // Sends them. A write that fails is a failure that says which one, unless
+  // `report` asks for the list.
+  fn run(self) -> Written! {
+    if self.wrong != "" {
+      return Invalid("mongodb: {self.wrong}")
+    }
+    if self.count == 0 {
+      return Invalid("mongodb: the group has no writes")
+    }
+    let manner = self.options.manner()
+    var sum = Sum()
+    for b in self.batches {
+      sum = writes.send(self.place, b, manner, sum)?
+      match b.kind {
+        Insert -> for v in writes.ids_of(b.docs) {
+          sum.written.ids.push(v)
+        }
+        _ -> {}
+      }
+      if self.options.ordered and sum.written.errors.len() > 0 {
+        break
+      }
+    }
+    finished(sum, self.count, self.options.report)
+  }
+}
+
+// ================================================================ several collections
+
+/*
+  Writes to any collections of the servers, in one message where they fit
+  (MongoDB 8.0). Each function says which collection first:
+
+    var group = client.bulk()
+    group.insert(orders, order)
+    group.update(cafes, mongodb.equals("_id", cafe), mongodb.set("busy", true))
+    let done = group.run()
+*/
+type ClientBulk {
+  private place: Place
+  private options: BulkOptions
+  private ops: Out = Out()
+  private ends: List[Int] = []
+
+  // The collections, each once: the writes say its number.
+  private names: List[String] = []
+  private many: Bool = false
+  private wrong: String = ""
+
+  var fn insert[T](self, into: Collection[T], item: T) {
+    let number = self.number(into.place)
+    var w = self.ops
+    self.ops = Out()
+    let at = w.open()
+    w.int("insert", number)
+    w.known(reading.NESTED, "document")
+    w.fresh = true
+    w = into.form.write(item, w)
+    w.fresh = false
+    w.close(at)
+    self.ops = w
+    self.ends.push(self.ops.bytes.len())
+  }
+
+  var fn update[T](self, of: Collection[T], filter: Filter, change: Change) {
+    self.change(self.known(of.place), filter, change, false, UpdateOptions())
+  }
+
+  var fn update_all[T](self, of: Collection[T], filter: Filter, change: Change) {
+    self.change(self.known(of.place), filter, change, true, UpdateOptions())
+  }
+
+  var fn update_with[T](self, of: Collection[T], filter: Filter, change: Change, many: Bool, o: UpdateOptions) {
+    self.change(self.known(of.place), filter, change, many, o)
+  }
+
+  private var fn change(self, name: String, filter: Filter, change: Change, many: Bool, o: UpdateOptions) {
+    let number = self.numbered(name)
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    let u = change.to_value() catch e {
+      self.refuse(e)
+      return
+    }
+    var w = self.ops
+    self.ops = Out()
+    let at = w.open()
+    w.int("update", number)
+    w.value("filter", values.Nested(q))
+    w.value("updateMods", u)
+    w = update_rest(w, change.item_filters(), many, o)
+    w.close(at)
+    self.ops = w
+    self.ends.push(self.ops.bytes.len())
+    self.many = self.many or many
+  }
+
+  var fn replace[T](self, of: Collection[T], filter: Filter, item: T) {
+    self.replace_with(of, filter, item, UpdateOptions())
+  }
+
+  var fn replace_with[T](self, of: Collection[T], filter: Filter, item: T, o: UpdateOptions) {
+    let number = self.number(of.place)
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    var w = self.ops
+    self.ops = Out()
+    let at = w.open()
+    w.int("update", number)
+    w.value("filter", values.Nested(q))
+    w.known(reading.NESTED, "updateMods")
+    let from = w.bytes.len()
+    w = of.form.write(item, w)
+    checked_replacement(w.bytes, from) catch e { self.refuse(e) }
+    w = update_rest(w, [], false, o)
+    w.close(at)
+    self.ops = w
+    self.ends.push(self.ops.bytes.len())
+  }
+
+  var fn delete[T](self, from: Collection[T], filter: Filter) {
+    self.remove(self.known(from.place), filter, false, DeleteOptions())
+  }
+
+  var fn delete_all[T](self, from: Collection[T], filter: Filter) {
+    self.remove(self.known(from.place), filter, true, DeleteOptions())
+  }
+
+  var fn delete_with[T](self, from: Collection[T], filter: Filter, many: Bool, o: DeleteOptions) {
+    self.remove(self.known(from.place), filter, many, o)
+  }
+
+  private var fn remove(self, name: String, filter: Filter, many: Bool, o: DeleteOptions) {
+    let number = self.numbered(name)
+    let q = filter.doc() catch e {
+      self.refuse(e)
+      return
+    }
+    var w = self.ops
+    self.ops = Out()
+    let at = w.open()
+    w.int("delete", number)
+    w.value("filter", values.Nested(q))
+    w.bool("multi", many)
+    match o.hint {
+      some(h) -> w.value("hint", h)
+      none -> {}
+    }
+    match o.collation {
+      some(c) -> w.value("collation", values.Nested(c.as_doc()))
+      none -> {}
+    }
+    w.close(at)
+    self.ops = w
+    self.ends.push(self.ops.bytes.len())
+    self.many = self.many or many
+  }
+
+  fn len(self) -> Int {
+    self.ends.len()
+  }
+
+  private fn known(self, p: Place) -> String {
+    p.name()
+  }
+
+  private var fn number(self, p: Place) -> Int {
+    self.numbered(p.name())
+  }
+
+  private var fn numbered(self, name: String) -> Int {
+    match self.names.find(name) {
+      some(i) -> i
+      none -> {
+        self.names.push(name)
+        self.names.len() - 1
+      }
+    }
+  }
+
+  private var fn refuse(self, e: Error) {
+    if self.wrong == "" {
+      self.wrong = "write number {self.ends.len()} (from 0): {e.message.replace("mongodb: ", "")}"
+    }
+  }
+
+  // ================================================================ sending
+
+  fn run(self) -> Written! {
+    let wrong = self.wrong ?: self.ops.wrong
+    if wrong != "" {
+      return Invalid("mongodb: {wrong}")
+    }
+    let n = self.ends.len()
+    if n == 0 {
+      return Invalid("mongodb: the group has no writes")
+    }
+    let silent = is_silent(self.place)
+    if silent and self.options.ordered {
+      return Invalid("mongodb: writes that wait for no answer can't be in order: use BulkOptions(ordered: false)")
+    }
+
+    // The names of the collections go with every message.
+    var names = Out()
+    for name in self.names {
+      let at = names.open()
+      names.string("ns", name)
+      names.close(at)
+    }
+    let m = most_of(self.place)
+    let room = m.message - 16_384 - names.bytes.len()
+
+    var sum = Sum()
+    var first = 0
+    var from = 0
+    while first < n {
+      var last = first
+      while last < n and last - first < m.count and (last == first or self.ends[last] - from <= room) {
+        last += 1
+      }
+      let end = self.ends[last - 1]
+      sum = self.send(first == 0 and last == n ? self.ops.bytes : self.ops.bytes.slice(from, end), names.bytes, first, sum) catch e {
+        return counted(e, sum.written)
+      }
+      if sum.written.errors.len() > 0 and self.options.ordered {
+        break
+      }
+      first = last
+      from = end
+    }
+    sum.written.ids = writes.ids_of(self.ops)
+    sum.written.answered = not silent
+    finished(sum, n, self.options.report)
+  }
+
+  private fn send(self, ops: List[Byte], names: List[Byte], first: Int, given: Sum) -> Sum! {
+    var sum = given
+    let silent = is_silent(self.place)
+    var w = command("bulkWrite", "")
+    w.bool("errorsOnly", true)
+    w.bool("ordered", self.options.ordered)
+    if self.options.skip_rules {
+      w.bool("bypassDocumentValidation", true)
+    }
+    if self.options.variables.len() > 0 {
+      w.value("let", values.Nested(self.options.variables))
+    }
+    var place = self.place
+    place.database = "admin"
+    place.collection = ""
+    var job = place.writing("bulkWrite", w)?
+    job.more = [Sequence("ops", ops), Sequence("nsInfo", names)]
+    job.retry = not self.many
+    if silent {
+      let _ = place.engine.run(job)?
+      return sum
+    }
+
+    // The answer is a cursor with what the numbers don't say.
+    var s = opened(place, job, Batches())?
+    let r = s.reply ?? running.silence()
+    sum.written.inserted += r.int("nInserted") ?? 0
+    sum.written.matched += r.int("nMatched") ?? 0
+    sum.written.modified += r.int("nModified") ?? 0
+    sum.written.upserted += r.int("nUpserted") ?? 0
+    sum.written.deleted += r.int("nDeleted") ?? 0
+    match r.spot("writeConcernError") {
+      some(c) -> {
+        let e = replies.raised(c, s.address)
+        sum.concern = e
+        sum.written.concern = e.fields["message"] ?? ""
+      }
+      none -> {}
+    }
+    while s.has() or s.id != 0 {
+      if not s.has() {
+        s.more()?
+      } else {
+        let at = s.take()?
+        let one = fields.whole(s.b, at)
+        let i = first + (int_in(one, "idx") ?? 0)
+        if (int_in(one, "ok") ?? 0) != 1 {
+          sum.written.errors.push(an_error(one, i))
+          match sum.first {
+            some(_) -> {}
+            none -> sum.first = replies.raised(one, s.address)
+          }
+        } else {
+          match find_in(one, "upserted") {
+            some(u) -> match find_in(u, "_id") {
+              some(id) -> sum.written.upserts[i] = fields.value(id, "_id")
+              none -> {}
+            }
+            none -> {}
+          }
+        }
+      }
+    }
+    sum
+  }
+}
+
+fn client_bulk(place: Place, o: BulkOptions) -> ClientBulk {
+  ClientBulk(place, o)
+}
+
+fn bulk[T](place: Place, form: Form[T], o: BulkOptions) -> Bulk[T] {
+  Bulk(place, form, o)
+}

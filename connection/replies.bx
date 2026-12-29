@@ -187,8 +187,19 @@ fn raised(d: fields.Spot, address: String) -> Error {
   let code = int_in(d, "code") ?? 0
   let text = string_in(d, "errmsg")
   let name = string_in(d, "codeName")
-  let e = of_code(code, name, text == "" ? "the server gave no reason" : text, address)
-  var out = e
+  var out = of_code(code, name, text == "" ? "the server gave no reason" : without_key(text), address)
+  // Which index was in the way of a duplicate, and its fields.
+  match find_in(d, "keyPattern") {
+    some(s) -> {
+      let names = fields.doc(s, "keyPattern") catch _ { Doc() }
+      out = with_field(out, "keys", names.names.join(","))
+      match text.find("index: ") {
+        some(i) -> out = with_field(out, "index", text.slice(i + 7, text.find(" dup key") ?? text.len()))
+        none -> {}
+      }
+    }
+    none -> {}
+  }
   let labels = labels_in(d)
   if labels != "" {
     out = with_field(out, "labels", labels)
@@ -200,6 +211,15 @@ fn raised(d: fields.Spot, address: String) -> Error {
     none -> {}
   }
   out
+}
+
+// The words about a duplicate end with the value that was there already, an
+// email maybe: that's not for a message that people see and logs keep.
+private fn without_key(text: String) -> String {
+  match text.find(" dup key: ") {
+    some(at) -> text.slice(0, at)
+    none -> text
+  }
 }
 
 fn of_code(code: Int, name: String, text: String, address: String) -> Error {

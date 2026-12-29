@@ -1,0 +1,419 @@
+/*
+  collections/collections.bx: a collection: finding, writing, counting. An inner
+  part of the mongodb package: use `import mongodb`.
+*/
+
+import asking.filters.{Filter, equals}
+import asking.pipelines.{Pipeline}
+import asking.updates.{Change}
+import bson.reading
+import bson.values.{Doc, Value, Valued}
+import bson.writing.{Out}
+import collections.bulks.{Bulk, BulkOptions}
+import collections.finds.{Aggregate, Asked, Collation, Find}
+import collections.indexes.{Index, IndexInfo, SearchIndex}
+import collections.places.{Form, Place, command}
+import collections.watches.{Changes, WatchOptions}
+import collections.writes.{Batch, DeleteOptions, Manner, Sum, UpdateOptions, Updated, Written, finished, ids_of, send}
+import connection.options.{ReadLevel, ReadPreference, WriteConcern}
+import running.sessions.{Session}
+
+/*
+  What `find_and_update` and its sisters do besides.
+
+    - `new`: gives the document as it is after the change, not as it was
+    - `upsert`: makes a document when none fits
+    - `sort`: which one, when several fit: the first in this order
+    - `fields`: only these fields come back: \{"name": 1}
+*/
+type FindAndOptions {
+  new: Bool = false
+  upsert: Bool = false
+  sort: Doc = Doc()
+  fields: Doc = Doc()
+  hint: Value? = none
+  collation: Collation? = none
+  variables: Doc = Doc()
+  skip_rules: Bool = false
+}
+
+// How `insert_all` works: the options of a bulk write.
+type Collection[T] {
+  place: Place
+  form: Form[T]
+
+  fn name(self) -> String {
+    self.place.collection
+  }
+
+  // ================================================================ how its operations run
+
+  // Each gives a new handle to the same collection.
+
+  // Which servers reads may go to.
+  fn prefers(self, read: ReadPreference) -> Collection[T] {
+    var c = self
+    c.place.read = read
+    c
+  }
+
+  // How sure a read is of what it gives.
+  fn reads_at(self, level: ReadLevel) -> Collection[T] {
+    var c = self
+    c.place.level = level
+    c
+  }
+
+  // When a write counts as done.
+  fn writes_with(self, write: WriteConcern) -> Collection[T] {
+    var c = self
+    c.place.write = write
+    c
+  }
+
+  // How long each operation may take, everything included; 0 for no limit.
+  fn within(self, ms: Int) -> Collection[T] {
+    var c = self
+    c.place.timeout_ms = ms
+    c
+  }
+
+  fn in_session(self, s: Session) -> Collection[T] {
+    var c = self
+    c.place.session = s
+    c
+  }
+
+  // Kept in the server's logs with each operation.
+  fn comment(self, text: Valued) -> Collection[T] {
+    var c = self
+    c.place.comment = text.to_bson()
+    c
+  }
+
+  // The same collection with documents of another type:
+  // `cafes.reading(mongodb.raw_form())`.
+  fn reading[U](self, form: Form[U]) -> Collection[U] {
+    Collection(self.place, form)
+  }
+
+  // ================================================================ inserting
+
+  // Adds a document, and gives its `_id`: a new one when it had none. Conflict
+  // when the id, or another field that must be unique, is taken.
+  fn insert(self, item: T) -> Value! {
+    let done = self.insert_with([item], BulkOptions())?
+    done.ids.first() ?? values.Null
+  }
+
+  // Adds documents in order, and gives their ids. The first that fails ends it.
+  fn insert_all(self, items: List[T]) -> List[Value]! {
+    self.insert_with(items, BulkOptions())?.ids
+  }
+
+  fn insert_with(self, items: List[T], o: BulkOptions) -> Written! {
+    let n = items.len()
+    if n == 0 {
+      return Invalid("mongodb: there's nothing to insert")
+    }
+    var b = Batch(writes.Insert)
+    var w = Out()
+    for i in 0..n {
+      w.fresh = true
+      w = self.form.write(items[i], w)
+      b.ends.push(w.bytes.len())
+      b.places.push(i)
+    }
+    b.docs = w
+    let manner = o.manner()
+    var sum = send(self.place, b, manner, Sum())?
+    sum.written.ids = ids_of(w)
+    finished(sum, n, o.report)
+  }
+
+  // ================================================================ finding
+
+  // A question: `sort`, `limit` and other choices, then `all`, `first`, `one`,
+  // `each`, `cursor`, `count` or `distinct`.
+  fn find(self, filter: Filter) -> Find[T] {
+    Find(self.place, self.form, Asked(filter))
+  }
+
+  // The document with this `_id`; NotFound when there's none. A text of 24 hex
+  // digits is a text here: `mongodb.id(text)` makes an ObjectId of it.
+  fn get(self, id: Valued) -> T! {
+    self.find(equals("_id", id)).one()?
+  }
+
+  fn count(self, filter: Filter) -> Int! {
+    self.find(filter).count()?
+  }
+
+  // About how many documents there are, without looking at them.
+  fn estimated_count(self) -> Int! {
+    let w = command("count", self.place.collection)
+    // (A view may not be there: then it's 0.)
+    let r = self.place.ask(self.place.reading("count", w)?) catch NotFound { return 0 }
+    r.int("n") ?? 0
+  }
+
+  // The different values of a field, in the documents that the filter fits.
+  fn distinct(self, field: String, filter: Filter) -> List[Value]! {
+    self.find(filter).distinct(field)?
+  }
+
+  fn aggregate(self, p: Pipeline) -> Aggregate[Doc] {
+    Aggregate(self.place, places.free_form(self.place.settings().limits()), p, Asked(Filter()))
+  }
+
+  // ================================================================ changing
+
+  // Changes the first document that the filter fits.
+  fn update(self, filter: Filter, change: Change) -> Updated! {
+    self.updated(filter, change, false, UpdateOptions())?
+  }
+
+  // Changes every one.
+  fn update_all(self, filter: Filter, change: Change) -> Updated! {
+    self.updated(filter, change, true, UpdateOptions())?
+  }
+
+  fn update_with(self, filter: Filter, change: Change, o: UpdateOptions) -> Updated! {
+    self.updated(filter, change, false, o)?
+  }
+
+  fn update_all_with(self, filter: Filter, change: Change, o: UpdateOptions) -> Updated! {
+    self.updated(filter, change, true, o)?
+  }
+
+  private fn updated(self, filter: Filter, change: Change, many: Bool, o: UpdateOptions) -> Updated! {
+    var b = Batch(writes.Update, many: many)
+    b.docs = writes.add_update(Out(), filter.doc()?, change.to_value()?, change.item_filters(), many, o)
+    self.one(b, o)?
+  }
+
+  // Puts a whole document in place of the first one that the filter fits. Its
+  // `_id` stays.
+  fn replace(self, filter: Filter, item: T) -> Updated! {
+    self.replace_with(filter, item, UpdateOptions())?
+  }
+
+  fn replace_with(self, filter: Filter, item: T, o: UpdateOptions) -> Updated! {
+    var w = Out()
+    let at = w.open()
+    w.value("q", values.Nested(filter.doc()?))
+    w.known(reading.NESTED, "u")
+    let from = w.bytes.len()
+    w = self.form.write(item, w)
+    writes.checked_replacement(w.bytes, from)?
+    w = writes.update_rest(w, [], false, o)
+    w.close(at)
+    self.one(Batch(writes.Update, w), o)?
+  }
+
+  private fn one(self, given: Batch, o: UpdateOptions) -> Updated! {
+    var b = given
+    b.ends = [b.docs.bytes.len()]
+    b.places = [0]
+    let sum = send(self.place, b, Manner(skip_rules: o.skip_rules, variables: o.variables), Sum())?
+    let done = finished(sum, 1, false)?
+    Updated(done.matched, done.modified, done.upserts[0], done.answered)
+  }
+
+  // Deletes the first document that the filter fits, and says how many went.
+  fn delete(self, filter: Filter) -> Int! {
+    self.deleted(filter, false, DeleteOptions())?
+  }
+
+  fn delete_all(self, filter: Filter) -> Int! {
+    self.deleted(filter, true, DeleteOptions())?
+  }
+
+  fn delete_with(self, filter: Filter, o: DeleteOptions) -> Int! {
+    self.deleted(filter, false, o)?
+  }
+
+  fn delete_all_with(self, filter: Filter, o: DeleteOptions) -> Int! {
+    self.deleted(filter, true, o)?
+  }
+
+  private fn deleted(self, filter: Filter, many: Bool, o: DeleteOptions) -> Int! {
+    let w = writes.add_delete(Out(), filter.doc()?, many, o)
+    let b = Batch(writes.Delete, w, [w.bytes.len()], [0], many)
+    let sum = send(self.place, b, Manner(variables: o.variables), Sum())?
+    finished(sum, 1, false)?.deleted
+  }
+
+  // ================================================================ finding and changing in one step
+
+  // Changes the first document that the filter fits, and gives it as it was
+  // (or as it is after, with `new`); none when there's none.
+  fn find_and_update(self, filter: Filter, change: Change) -> T?! {
+    self.find_and_update_with(filter, change, FindAndOptions())?
+  }
+
+  fn find_and_update_with(self, filter: Filter, change: Change, o: FindAndOptions) -> T?! {
+    var w = command("findAndModify", self.place.collection)
+    w.value("query", values.Nested(filter.doc()?))
+    w.value("update", change.to_value()?)
+    if change.item_filters().len() > 0 {
+      w.value("arrayFilters", change.item_filters().to_bson())
+    }
+    self.found_and(w, o)?
+  }
+
+  fn find_and_replace(self, filter: Filter, item: T) -> T?! {
+    self.find_and_replace_with(filter, item, FindAndOptions())?
+  }
+
+  fn find_and_replace_with(self, filter: Filter, item: T, o: FindAndOptions) -> T?! {
+    var w = command("findAndModify", self.place.collection)
+    w.value("query", values.Nested(filter.doc()?))
+    w.known(reading.NESTED, "update")
+    let from = w.bytes.len()
+    w = self.form.write(item, w)
+    writes.checked_replacement(w.bytes, from)?
+    self.found_and(w, o)?
+  }
+
+  // Deletes the first one, and gives it.
+  fn find_and_delete(self, filter: Filter) -> T?! {
+    self.find_and_delete_with(filter, FindAndOptions())?
+  }
+
+  fn find_and_delete_with(self, filter: Filter, o: FindAndOptions) -> T?! {
+    if o.new or o.upsert {
+      return Invalid("mongodb: a document that's deleted has no `new` and no `upsert`")
+    }
+    var w = command("findAndModify", self.place.collection)
+    w.value("query", values.Nested(filter.doc()?))
+    w.bool("remove", true)
+    self.found_and(w, o)?
+  }
+
+  private fn found_and(self, given: Out, o: FindAndOptions) -> T?! {
+    var w = given
+    if o.new {
+      w.bool("new", true)
+    }
+    if o.upsert {
+      w.bool("upsert", true)
+    }
+    if o.sort.len() > 0 {
+      w.value("sort", values.Nested(o.sort))
+    }
+    if o.fields.len() > 0 {
+      w.value("fields", values.Nested(o.fields))
+    }
+    if o.skip_rules {
+      w.bool("bypassDocumentValidation", true)
+    }
+    w = Asked(Filter(), hint: o.hint, collation: o.collation, variables: o.variables).shared(w)
+    var job = self.place.writing("findAndModify", w)?
+    job.retry = true
+    let r = writes.met(self.place, job)?
+    match r.spot("value") {
+      some(s) -> {
+        if s.kind != reading.NESTED {
+          return none
+        }
+        self.form.read(s.b, s.at)?
+      }
+      none -> none
+    }
+  }
+
+  // ================================================================ many writes
+
+  // A group of writes of any kinds, for one message.
+  fn bulk(self) -> Bulk[T] {
+    self.bulk_with(BulkOptions())
+  }
+
+  fn bulk_with(self, o: BulkOptions) -> Bulk[T] {
+    bulks.bulk(self.place, self.form, o)
+  }
+
+  // ================================================================ changes as they happen
+
+  fn watch(self) -> Changes[T]! {
+    self.watch_with(Pipeline(), WatchOptions())?
+  }
+
+  // The pipeline chooses among the changes:
+  // `mongodb.pipeline().matching(mongodb.equals("operationType", "insert"))`.
+  fn watch_with(self, p: Pipeline, o: WatchOptions) -> Changes[T]! {
+    watches.started(self.place, self.form, p, o)?
+  }
+
+  // ================================================================ indexes
+
+  // Makes an index, if it isn't there, and gives its name.
+  fn create_index(self, index: Index) -> String! {
+    indexes.create(self.place, [index])?.first() ?? ""
+  }
+
+  fn create_indexes(self, all: List[Index]) -> List[String]! {
+    indexes.create(self.place, all)?
+  }
+
+  fn indexes(self) -> List[IndexInfo]! {
+    indexes.list(self.place)?
+  }
+
+  fn drop_index(self, name: String) -> ! {
+    indexes.drop(self.place, name)?
+  }
+
+  // All but the one of `_id`.
+  fn drop_indexes(self) -> ! {
+    indexes.drop(self.place, "*")?
+  }
+
+  // Search indexes are Atlas's: the server makes them after it has answered.
+  fn create_search_index(self, index: SearchIndex) -> String! {
+    indexes.create_search(self.place, [index])?.first() ?? ""
+  }
+
+  fn create_search_indexes(self, all: List[SearchIndex]) -> List[String]! {
+    indexes.create_search(self.place, all)?
+  }
+
+  // All of them, or the one with this name.
+  fn search_indexes(self, name: String) -> List[Doc]! {
+    let about = name == "" ? Doc() : Doc().with("name", name)
+    let w = Aggregate(self.place, places.free_form(self.place.settings().limits()), Pipeline().stage("$listSearchIndexes", about), Asked(Filter()))
+    w.all()?
+  }
+
+  fn update_search_index(self, name: String, definition: Doc) -> ! {
+    indexes.update_search(self.place, name, definition)?
+  }
+
+  fn drop_search_index(self, name: String) -> ! {
+    indexes.drop_search(self.place, name)?
+  }
+
+  // ================================================================ the collection itself
+
+  // Deletes it with everything in it. One that isn't there is no failure.
+  fn drop(self) -> ! {
+    let job = self.place.writing("drop", command("drop", self.place.collection))?
+    let _ = writes.met(self.place, job) catch NotFound { return }
+  }
+
+  // Another name for it. Conflict when there is one with that name, unless
+  // `over` says to delete it.
+  fn rename(self, to: String, over: Bool) -> Collection[T]! {
+    places.checked_name("collection", to)?
+    var admin = self.place
+    admin.database = "admin"
+    var w = command("renameCollection", self.place.name())
+    w.string("to", "{self.place.database}.{to}")
+    w.bool("dropTarget", over)
+    let _ = writes.met(self.place, admin.writing("renameCollection", w)?)?
+    var c = self
+    c.place.collection = to
+    c
+  }
+}

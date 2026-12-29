@@ -1,0 +1,247 @@
+/*
+  running/transactions.bx: many operations that all happen, or none. An inner
+  part of the mongodb package: use `import mongodb`.
+*/
+
+import math
+import time
+import bson.writing.{Out}
+import connection.links.{after}
+import connection.options
+import connection.replies.{has_label, with_field}
+import running.jobs.{Job}
+import running.running
+import running.sessions.{Session, TransactionOptions}
+
+extend Session {
+  // Begins a transaction with the session's own options. The operations after
+  // it with `in_session` are part of it, one at a time.
+  fn start(self) -> ! {
+    self.start_with(self.settings.transactions)?
+  }
+
+  fn start_with(self, o: TransactionOptions) -> ! {
+    let _ = self.state()?
+    if self.settings.snapshot {
+      return Invalid("mongodb: a snapshot session has no transactions")
+    }
+    if self.in_transaction() {
+      return Invalid("mongodb: the session is in a transaction already")
+    }
+    if not o.write.answered() {
+      return Invalid("mongodb: a transaction can't use a write concern of \"0\"")
+    }
+    if o.read.mode != options.Primary {
+      return Invalid("mongodb: a transaction reads from the primary")
+    }
+    self.unpin()
+    self.change(
+      fn(old) {
+        var now = old
+        now.stage = sessions.Starting
+        now.options = o
+        now.server.number += 1
+        now.recovery = none
+        now.commits = 0
+        now
+      },
+    )
+  }
+
+  // Keeps everything the transaction did. After a failure with the label
+  // "UnknownTransactionCommitResult" it may be called again.
+  fn commit(self) -> ! {
+    self.commit_until(0)?
+  }
+
+  fn commit_until(self, deadline: Int) -> ! {
+    let state = self.state()?
+    match state.stage {
+      NoTransaction -> return Invalid("mongodb: there's no transaction to commit")
+      Aborted -> return Invalid("mongodb: the transaction was given up: it can't be committed")
+      // Nothing was asked of any server.
+      Starting -> {
+        self.be(sessions.Committed)
+        return
+      }
+      Committed -> if state.commits == 0 {
+        return
+      }
+      InProgress -> {}
+    }
+    self.change(
+      fn(old) {
+        var now = old
+        now.stage = sessions.Committed
+        now.commits += 1
+        now
+      },
+    )
+
+    var w = Out()
+    w.int("commitTransaction", 1)
+    match state.recovery {
+      some(t) -> w.value("recoveryToken", t)
+      none -> {}
+    }
+    if state.options.max_commit_ms > 0 and deadline == 0 {
+      w.int("maxTimeMS", state.options.max_commit_ms)
+    }
+    var write = state.options.write
+    if state.commits > 0 {
+      // The commit may have been done: this one waits until most members know.
+      write.w = "majority"
+      write.timeout_ms = write.timeout_ms == 0 ? 10_000 : write.timeout_ms
+    }
+    let _ = self.engine.run(
+      Job(name: "commitTransaction", database: "admin", front: w.bytes, write: write, retry: true, session: self, deadline: deadline),
+    )?
+  }
+
+  // Forgets everything the transaction did.
+  fn abort(self) -> ! {
+    self.abort_until(0)?
+  }
+
+  fn abort_until(self, deadline: Int) -> ! {
+    let state = self.state()?
+    match state.stage {
+      NoTransaction -> return Invalid("mongodb: there's no transaction to give up")
+      Committed -> return Invalid("mongodb: the transaction was committed: it can't be given up")
+      Aborted -> return Invalid("mongodb: the transaction was given up already")
+      Starting -> {
+        self.be(sessions.Aborted)
+        return
+      }
+      InProgress -> self.be(sessions.Aborted)
+    }
+
+    var w = Out()
+    w.int("abortTransaction", 1)
+    match state.recovery {
+      some(t) -> w.value("recoveryToken", t)
+      none -> {}
+    }
+    // (A server that doesn't hear it gives the transaction up by itself.)
+    let _ = self.engine.run(
+      Job(name: "abortTransaction", database: "admin", front: w.bytes, write: state.options.write, retry: true, session: self, deadline: deadline),
+    ) catch _ {
+      self.unpin()
+      return
+    }
+    self.unpin()
+  }
+
+  private fn be(self, stage: sessions.Stage) {
+    self.change(
+      fn(old) {
+        var now = old
+        now.stage = stage
+        now
+      },
+    )
+  }
+
+  /*
+    Runs `work` in a transaction and commits it. When another transaction was in
+    the way, or a server went away, it all begins again: so `work` may run more
+    than once, and whatever it does besides (an email, a file) may happen more
+    than once too. It gives up after `limit_ms`.
+  */
+  fn run[R](self, o: TransactionOptions, limit_ms: Int, work: fn(Session) -> R!) -> R! {
+    let deadline = after(limit_ms)
+    var attempt = 0
+    while true {
+      self.start_with(o)?
+      attempt += 1
+      let failed = match work(self) {
+        ok(result) -> match self.end_well(deadline) {
+          none -> return result
+          some(e) -> e
+        }
+        err(e) -> {
+          if self.in_transaction() {
+            self.abort() catch _ {}
+          }
+          e
+        }
+      }
+      if not has_label(failed, "TransientTransactionError") {
+        return failed
+      }
+
+      // Half a second at most, and longer each time.
+      var most = 5.0
+      for _ in 0..attempt {
+        most = most * 1.5 > 500.0 ? 500.0 : most * 1.5
+      }
+      let wait = math.random_int(0, (most.to_int() ?? 0) + 1)
+      if time.now_ms() + wait >= deadline {
+        return with_field(failed, "timeout", "yes")
+      }
+      time.sleep(wait)
+    }
+  }
+
+  // Commits, again and again while nobody knows whether it was done.
+  private fn end_well(self, deadline: Int) -> Error? {
+    if not self.in_transaction() {
+      // The work ended it by itself.
+      return none
+    }
+    while true {
+      self.commit() catch e {
+        let code = e.fields["code"] ?? ""
+        if not has_label(e, "UnknownTransactionCommitResult") or code == "50" {
+          return e
+        }
+        if jobs.is_over(deadline) {
+          return with_field(e, "timeout", "yes")
+        }
+        continue
+      }
+      return none
+    }
+  }
+
+  // Ends the session, and a transaction that is open. Its number may be used by
+  // others then.
+  fn close(self) {
+    let state = self.state() catch _ { return }
+    if self.in_transaction() {
+      self.abort() catch _ {}
+    }
+    self.unpin()
+    self.change(
+      fn(old) {
+        var now = old
+        now.ended = true
+        now
+      },
+    )
+    let _ = state
+    self.engine.return_session((self.kept.peek(0) ?? state).server)
+  }
+
+  // ================================================================ what it knows
+
+  // The time of its last operation, to go on from it in another session with
+  // `advance`; 0 when there was none.
+  fn last_time(self) -> Int {
+    let state = self.state() catch _ { return 0 }
+    state.last_time
+  }
+
+  // The reads after this see at least what was there at that time.
+  fn advance(self, last_time: Int) {
+    self.change(
+      fn(old) {
+        var now = old
+        if last_time > now.last_time {
+          now.last_time = last_time
+        }
+        now
+      },
+    )
+  }
+}

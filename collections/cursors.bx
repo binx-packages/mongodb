@@ -1,0 +1,330 @@
+/*
+  collections/cursors.bx: results that arrive in batches. An inner part of the
+  mongodb package: use `import mongodb`.
+*/
+
+import bson.bits.{no_bytes}
+import bson.reading.{after_zero}
+import bson.values.{Value}
+import bson.writing.{Out}
+import collections.places.{Form, Place}
+import connection.replies.{Reply, find_in, int_in, string_in}
+import documents.fields
+import running.running
+import running.jobs.{Answer, Job, is_over, out_of_time}
+import running.sessions.{Pin, ServerSession}
+
+// What a cursor's limit of time (`within`) counts.
+enum TimeFor {
+  // Everything, from the question to the last document.
+  WholeCursor
+
+  // Each batch by itself: for a cursor that stays open.
+  EachBatch
+}
+
+// How the next batches are asked for.
+type Batches {
+  // Documents in each; 0 leaves it to the server.
+  size: Int = 0
+
+  // At most so many documents in all; 0 for no limit.
+  limit: Int = 0
+
+  // How long the server waits for a new document before it answers without one;
+  // 0 for its own time, a second.
+  wait_ms: Int = 0
+  time: TimeFor = WholeCursor
+
+  // The cursor stays open after the last document, for new ones.
+  tailable: Bool = false
+}
+
+// The part of a cursor that doesn't know the type of its documents.
+type Source {
+  place: Place
+  batches: Batches
+  collection: String = ""
+  id: Int = 0
+
+  // The batch: where its next item is and where they end.
+  b: Bytes
+  at: Int = 0
+  end: Int = 0
+  taken: Int = 0
+
+  // Whose cursor it is.
+  address: String = ""
+  held: ServerSession? = none
+  pin: Pin? = none
+  deadline: Int = 0
+  closed: Bool = false
+
+  // What the last answer said besides documents.
+  reply: Reply? = none
+
+  // ================================================================ the next document
+
+  // Whether a document is there now, without asking the server.
+  fn has(self) -> Bool {
+    self.at < self.end - 1 and not self.closed
+  }
+
+  // Where the next document begins in `b`, and moves on to the one after it.
+  var fn take(self) -> Int! {
+    let start = after_zero(self.b, self.at + 1, self.end)
+    if start < 0 or start + 5 > self.end {
+      return fields.broken(self.at)
+    }
+    let size = self.b.int32_le(start)
+    if size < 5 or start + size > self.end {
+      return fields.broken(self.at)
+    }
+    self.at = start + size
+    self.taken += 1
+    start
+  }
+
+  // One more batch, if there can be one: it may be empty.
+  var fn more(self) -> ! {
+    if self.closed or self.id == 0 {
+      return
+    }
+    if is_over(self.deadline) {
+      self.close()
+      return out_of_time("reading the cursor")
+    }
+
+    var w = Out()
+    w.long("getMore", self.id)
+    w.string("collection", self.collection)
+    let size = self.next_size()
+    if size > 0 {
+      w.int("batchSize", size)
+    }
+    if self.batches.wait_ms > 0 {
+      w.int("maxTimeMS", self.batches.wait_ms)
+    }
+    var job = self.place.reading("getMore", w)?
+    job.collection = self.collection
+    job.level = ""
+    job.retry = false
+    job.at = self.address
+    job.held = self.held
+    job.pin = self.pin
+    job.hold = true
+    job.tell_time = false
+    if self.batches.time == WholeCursor {
+      job.deadline = self.deadline
+    }
+
+    let answer = self.place.engine.run(job) catch e {
+      if (e.fields["network"] ?? "") == "yes" {
+        // The connection is gone, and what it held with it.
+        self.pin = none
+        self.held = none
+        self.id = 0
+      }
+      match e.kind {
+        // The server doesn't know the cursor any more.
+        NotFound -> self.id = 0
+        _ -> {}
+      }
+      self.close()
+      return e
+    }
+    self.fill(answer, "nextBatch")?
+  }
+
+  // Never more than the limit still allows.
+  private fn next_size(self) -> Int {
+    let size = self.batches.size
+    if self.batches.limit > 0 {
+      let left = self.batches.limit - self.taken
+      if size == 0 or left < size {
+        return left
+      }
+    }
+    size
+  }
+
+  // Takes a batch out of an answer.
+  var fn fill(self, answer: Answer, name: String) -> ! {
+    let r = answer.reply
+    let c = r.spot("cursor") ?? return_empty()
+    if c.kind != reading.NESTED {
+      return Failed("mongodb: the answer has no cursor", {"address": answer.address})
+    }
+    self.id = int_in(c, "id") ?? 0
+    self.reply = r
+    let ns = string_in(c, "ns")
+    match ns.find(".") {
+      some(dot) -> self.collection = ns.slice(dot + 1, ns.len())
+      none -> {}
+    }
+    let batch = find_in(c, name) ?? return_empty()
+    if batch.kind != reading.ARRAY {
+      return Failed("mongodb: the answer has no {name}", {"address": answer.address})
+    }
+    self.b = r.b
+    self.at = batch.at + 4
+    self.end = batch.end
+    self.address = answer.address
+    if self.id == 0 {
+      // The server is done with it: the session went back with the answer.
+      self.held = none
+      match self.pin {
+        some(p) -> p.release()
+        none -> {}
+      }
+      self.pin = none
+    } else {
+      match answer.held {
+        some(h) -> self.held = h
+        none -> {}
+      }
+      match answer.pin {
+        some(p) -> self.pin = p
+        none -> {}
+      }
+    }
+  }
+
+  // ================================================================ the end
+
+  // Tells the server to forget it. A second time does nothing.
+  var fn close(self) {
+    if self.closed {
+      return
+    }
+    self.closed = true
+    let id = self.id
+    self.id = 0
+    if id != 0 {
+      // (The session goes back with its answer.)
+      self.kill(id) catch _ {}
+      self.held = none
+    }
+    match self.held {
+      some(h) -> self.place.engine.return_session(h)
+      none -> {}
+    }
+    self.held = none
+    match self.pin {
+      some(p) -> p.release()
+      none -> {}
+    }
+    self.pin = none
+  }
+
+  private fn kill(self, id: Int) -> ! {
+    var w = Out()
+    w.string("killCursors", self.collection)
+    let ids: List[Value] = [values.Int64(id)]
+    w.value("cursors", ids.to_bson())
+    var place = self.place
+    place.comment = none
+    if place.timeout_ms == 0 {
+      // An answer that nobody waits for long.
+      place.timeout_ms = 10_000
+    }
+    var job = place.reading("killCursors", w)?
+    job.level = ""
+    job.retry = false
+    job.at = self.address
+    job.held = self.held
+    job.pin = self.pin
+    let _ = self.place.engine.run(job)?
+  }
+}
+
+private fn return_empty() -> fields.Spot {
+  fields.Spot(no_bytes(), 0, 0, 0)
+}
+
+// Runs a command whose answer has a cursor.
+fn opened(place: Place, given: Job, batches: Batches) -> Source! {
+  var job = given
+  job.hold = true
+  var s = Source(place, batches, b: no_bytes(), collection: given.collection, deadline: given.deadline)
+  let answer = place.engine.run(job)?
+  s.fill(answer, "firstBatch")?
+  s
+}
+
+// ================================================================ a cursor of yours
+
+/*
+  Documents one by one, while they arrive:
+
+    var c = cafes.find(mongodb.all()).cursor()
+    while true {
+      match c.next() {
+        some(cafe) -> print(cafe.name)
+        none -> break
+      }
+    }
+
+  `close` it when you stop before the end: the server keeps it for ten minutes.
+  A copy of a cursor isn't a second one: keep it in one variable.
+*/
+type Cursor[T] {
+  source: Source
+  form: Form[T]
+
+  // The next document; none after the last one. One of a tailable cursor waits
+  // for a new document.
+  var fn next(self) -> T?! {
+    while true {
+      if self.source.has() {
+        if self.source.batches.limit > 0 and self.source.taken >= self.source.batches.limit {
+          self.source.close()
+          return none
+        }
+        let at = self.source.take()?
+        return self.form.read(self.source.b, at)?
+      }
+      if self.source.id == 0 or self.source.closed {
+        return none
+      }
+      self.source.more()?
+    }
+  }
+
+  // The next document if there's one now, after asking the server once at most:
+  // for a cursor that stays open.
+  var fn next_now(self) -> T?! {
+    if not self.source.has() {
+      self.source.more()?
+    }
+    if not self.source.has() {
+      return none
+    }
+    let at = self.source.take()?
+    self.form.read(self.source.b, at)?
+  }
+
+  // Whether more can come.
+  fn is_open(self) -> Bool {
+    self.source.has() or self.source.id != 0 and not self.source.closed
+  }
+
+  // Everything that's left.
+  var fn all(self) -> List[T]! {
+    var out: List[T] = []
+    while true {
+      match self.next() {
+        ok(some(item)) -> out.push(item)
+        ok(none) -> return out
+        err(e) -> {
+          self.close()
+          return e
+        }
+      }
+    }
+  }
+
+  var fn close(self) {
+    self.source.close()
+  }
+}

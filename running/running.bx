@@ -48,7 +48,7 @@ extend Engine {
   fn run(self, given: Job) -> Answer! {
     var job = given
     let s = self.cluster.base.settings
-    let answered = match job.write {
+    var answered = match job.write {
       some(w) -> w.answered()
       none -> true
     }
@@ -61,8 +61,12 @@ extend Engine {
         }
         if session.in_transaction() {
           job = inside(job, state)?
+          answered = true
         } else if session.settings.snapshot and not job.reads {
           return Invalid("mongodb: a snapshot session only reads")
+        } else if state.stage != sessions.NoTransaction and job.name != "commitTransaction" and job.name != "abortTransaction" {
+          // The last transaction is over, and any server will do again.
+          session.leave()
         }
       }
       none -> {}

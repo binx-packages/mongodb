@@ -1,0 +1,190 @@
+/*
+  collections/places.bx: where an operation runs and how: what a client, a
+  database and a collection have in common. An inner part of the mongodb
+  package.
+*/
+
+import bson.reading.{Limits, decode_at}
+import bson.values.{Doc, Value}
+import bson.writing.{Out}
+import connection.links.{after}
+import connection.options.{ReadLevel, ReadPreference, Settings, WriteConcern}
+import connection.replies.{Reply}
+import documents.fields
+import running.jobs.{Job}
+import running.running
+import running.sessions.{Engine, Session}
+
+type Place {
+  engine: Engine
+  database: String = ""
+  collection: String = ""
+  read: ReadPreference
+  level: ReadLevel
+  write: WriteConcern
+  timeout_ms: Int
+  session: Session? = none
+  comment: Value? = none
+
+  fn settings(self) -> Settings {
+    self.engine.cluster.base.settings
+  }
+
+  // When an operation that begins now must be over.
+  fn deadline(self) -> Int {
+    after(self.timeout_ms)
+  }
+
+  // "shop.cafes", for messages.
+  fn name(self) -> String {
+    self.collection == "" ? self.database : "{self.database}.{self.collection}"
+  }
+
+  // ================================================================ commands
+
+  // A command that reads. `front` has its fields, the first one first.
+  fn reading(self, name: String, front: Out) -> Job! {
+    Job(
+      name: name,
+      database: self.database,
+      collection: self.collection,
+      front: self.ended(front)?,
+      reads: true,
+      read: self.read,
+      level: self.level == options.ServerDefault ? self.settings().read_level_named : self.level.text(),
+      retry: true,
+      session: self.session,
+      deadline: self.deadline(),
+    )
+  }
+
+  // One that writes, or changes what there is.
+  fn writing(self, name: String, front: Out) -> Job! {
+    Job(
+      name: name,
+      database: self.database,
+      collection: self.collection,
+      front: self.ended(front)?,
+      write: self.write,
+      session: self.session,
+      deadline: self.deadline(),
+    )
+  }
+
+  private fn ended(self, given: Out) -> List[Byte]! {
+    var w = given
+    match self.comment {
+      some(c) -> w.value("comment", c)
+      none -> {}
+    }
+    if w.wrong != "" {
+      return Invalid("mongodb: {w.wrong}")
+    }
+    w.bytes
+  }
+
+  // Runs it for its answer only.
+  fn ask(self, job: Job) -> Reply! {
+    self.engine.run(job)?.reply
+  }
+}
+
+// The beginning of a command: its name, with the collection or a 1.
+fn command(name: String, about: String) -> Out {
+  var w = Out()
+  if about == "" {
+    w.int(name, 1)
+  } else {
+    w.string(name, about)
+  }
+  w
+}
+
+// A name that can't be one is refused here: a zero byte would cut it, and a $
+// means something else.
+fn checked_name(what: String, name: String) -> ! {
+  if name == "" or name.contains("\0") or name.len() > 255 {
+    return Invalid("mongodb: \"{name.replace("\0", "\\0")}\" can't be the name of a {what}")
+  }
+  if what == "database" and name != "$external" {
+    for bad in [".", " ", "/", "\\", "\"", "$"] {
+      if name.contains(bad) {
+        return Invalid("mongodb: \"{name}\" can't be the name of a database")
+      }
+    }
+  }
+}
+
+// ================================================================ how documents are read and written
+
+/*
+  How the documents of a collection become values of a type, and back.
+  `Cafe.form()` gives a type's own.
+*/
+type Form[T] {
+  write: fn(T, Out) -> Out
+  read: fn(Bytes, Int) -> T!
+}
+
+// Documents as `Doc`s, that can have any field.
+fn free_form(limits: Limits) -> Form[Doc] {
+  Form(write_free, fn(b, at) => decode_at(b, at, limits))
+}
+
+private fn write_free(d: Doc, given: Out) -> Out {
+  var w = given
+  let fresh = w.fresh
+  w.fresh = false
+  let start = w.open()
+  if fresh {
+    match d.get("_id") {
+      some(id) -> {
+        w.noted_id(true)
+        w.value("_id", id)
+      }
+      none -> w.new_id()
+    }
+  }
+  for i in 0..d.names.len() {
+    if not fresh or d.names[i] != "_id" {
+      w.value(d.names[i], d.values[i])
+    }
+  }
+  w.close(start)
+  w
+}
+
+/*
+  A document as the bytes that the server sent, not read yet: to copy it as it
+  is, or to read it later.
+*/
+type Raw {
+  bytes: Bytes
+
+  fn doc(self) -> Doc! {
+    decode_at(self.bytes, 0, Limits())
+  }
+}
+
+// Documents as `Raw`s.
+fn raw_form() -> Form[Raw] {
+  Form(write_raw, read_raw)
+}
+
+private fn write_raw(d: Raw, given: Out) -> Out {
+  var w = given
+  if d.bytes.len() < 5 or d.bytes.int32_le(0) != d.bytes.len() or d.bytes.byte(d.bytes.len() - 1) != 0 {
+    w.refuse("the bytes of a Raw aren't one whole document")
+    return w
+  }
+  // (An id that isn't there is the server's to give.)
+  let id = fields.find(d.bytes, 4, d.bytes.len() - 1, "_id")
+  w.ids.push(id < 0 ? -1 : w.bytes.len() + id)
+  w.fresh = false
+  w.bytes.append(d.bytes)
+  w
+}
+
+private fn read_raw(b: Bytes, at: Int) -> Raw! {
+  Raw(b.slice(at, at + b.int32_le(at)))
+}

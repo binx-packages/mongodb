@@ -1,0 +1,377 @@
+/*
+  asking/pipelines.bx: the steps that documents go through on the server. An
+  inner part of the mongodb package: use `import mongodb`.
+*/
+
+import asking.expressions.{Expression, Total}
+import asking.filters.{Filter}
+import bson.extended
+import bson.values.{Doc, Value}
+
+// What `merge` does with a document that the other collection has already.
+enum Matched {
+  Merge = "merge"
+  Replace = "replace"
+  KeepExisting = "keepExisting"
+  FailMatched = "fail"
+}
+
+// What `merge` does with one that it hasn't.
+enum NotMatched {
+  Insert = "insert"
+  Discard = "discard"
+  FailNotMatched = "fail"
+}
+
+/*
+  Where the results of a pipeline are kept.
+
+    - `database`: "" for the pipeline's own
+    - `on`: the fields that say which document is the same one; none for `_id`
+*/
+type MergeOptions {
+  database: String = ""
+  on: List[String] = []
+  matched: Matched = "merge"
+  not_matched: NotMatched = "insert"
+}
+
+/*
+  A search for the documents whose vectors are nearest (Atlas).
+
+    - `index`: the search index
+    - `path`: the field with the vector
+    - `query`: the vector to compare with
+    - `limit`: how many documents
+    - `candidates`: how many are compared: 10 to 20 times the limit is usual. 0
+      with `exact`, which compares all of them
+*/
+type VectorSearch {
+  index: String
+  path: String
+  query: List[Float]
+  limit: Int = 10
+  candidates: Int = 0
+  exact: Bool = false
+  filter: Filter = Filter()
+}
+
+/*
+  Steps, one after the other. Each function gives a new Pipeline with one more:
+
+    mongodb.pipeline()
+      .matching(mongodb.equals("city", "Montreal"))
+      .group("borough", [mongodb.how_many("cafes"), mongodb.sum("seats", mongodb.field("seats"))])
+      .sort_down("seats")
+*/
+type Pipeline {
+  private steps: List[Doc] = []
+  private wrong: String = ""
+
+  private fn with(self, step: Doc) -> Pipeline {
+    var p = self
+    p.steps.push(step)
+    p
+  }
+
+  private fn refused(self, why: String) -> Pipeline {
+    var p = self
+    if p.wrong == "" {
+      p.wrong = why.replace("mongodb: ", "")
+    }
+    p
+  }
+
+  // A step whose value may be one that can't be sent.
+  private fn worked(self, name: String, value: Expression) -> Pipeline {
+    let v = value.to_value() catch e { return self.refused(e.message) }
+    self.with(Doc().with(name, v))
+  }
+
+  // ---------------------------------------------------------------- which documents
+
+  // Only those that the filter fits. First of all, an index can help.
+  fn matching(self, filter: Filter) -> Pipeline {
+    let d = filter.doc() catch e { return self.refused(e.message) }
+    self.with(Doc().with("$match", d))
+  }
+
+  fn limit(self, n: Int) -> Pipeline {
+    self.with(Doc().with("$limit", n))
+  }
+
+  fn skip(self, n: Int) -> Pipeline {
+    self.with(Doc().with("$skip", n))
+  }
+
+  // `n` documents by chance.
+  fn sample(self, n: Int) -> Pipeline {
+    self.with(Doc().with("$sample", Doc().with("size", n)))
+  }
+
+  // ---------------------------------------------------------------- order
+
+  // From the smallest; a second field after it decides between equal ones.
+  fn sort(self, field: String) -> Pipeline {
+    self.sorted(field, 1)
+  }
+
+  // From the largest.
+  fn sort_down(self, field: String) -> Pipeline {
+    self.sorted(field, -1)
+  }
+
+  private fn sorted(self, field: String, way: Int) -> Pipeline {
+    let last = self.steps.last() ?? Doc()
+    match last.doc("$sort") {
+      some(d) -> {
+        var p = self
+        p.steps[p.steps.len() - 1] = Doc().with("$sort", d.with(field, way))
+        p
+      }
+      none -> self.with(Doc().with("$sort", Doc().with(field, way)))
+    }
+  }
+
+  // ---------------------------------------------------------------- their fields
+
+  // Only these fields, and `_id`.
+  fn only(self, fields: List[String]) -> Pipeline {
+    self.project(fields, 1)
+  }
+
+  // All but these.
+  fn without(self, fields: List[String]) -> Pipeline {
+    self.project(fields, 0)
+  }
+
+  private fn project(self, fields: List[String], on: Int) -> Pipeline {
+    var d = Doc()
+    for f in fields {
+      if f.starts_with("$") {
+        return self.refused("a field's name can't begin with $: \"{f}\"")
+      }
+      d.put(f, on)
+    }
+    self.with(Doc().with("$project", d))
+  }
+
+  // One more field, or another value for one:
+  // `put("cents", mongodb.field("price").times(mongodb.literal(100)))`.
+  fn put(self, field: String, value: Expression) -> Pipeline {
+    let v = value.to_value() catch e { return self.refused(e.message) }
+    if field == "" or field.starts_with("$") {
+      return self.refused("a field to put needs a name that doesn't begin with $: \"{field}\"")
+    }
+    self.with(Doc().with("$set", Doc().with(field, v)))
+  }
+
+  // The document that is in a field, in place of the whole one.
+  fn replace_with(self, value: Expression) -> Pipeline {
+    self.worked("$replaceWith", value)
+  }
+
+  // One document for each item of a list.
+  fn unwind(self, field: String) -> Pipeline {
+    self.with(Doc().with("$unwind", "$" + field))
+  }
+
+  // The same: the item's number goes to the field `index` ("" for none), and
+  // `keep_empty` keeps a document whose list is empty.
+  fn unwind_with(self, field: String, index: String, keep_empty: Bool) -> Pipeline {
+    var d = Doc().with("path", "$" + field)
+    if index != "" {
+      d.put("includeArrayIndex", index)
+    }
+    self.with(Doc().with("$unwind", d.with("preserveNullAndEmptyArrays", keep_empty)))
+  }
+
+  // ---------------------------------------------------------------- groups
+
+  // One document for each value of `field`, which is its `_id`, with these
+  // totals. "" makes one group of all the documents.
+  fn group(self, field: String, totals: List[Total]) -> Pipeline {
+    if field == "" {
+      return self.group_by(expressions.literal(values.Null), totals)
+    }
+    self.group_by(expressions.field(field), totals)
+  }
+
+  fn group_by(self, by: Expression, totals: List[Total]) -> Pipeline {
+    let id = by.to_value() catch e { return self.refused(e.message) }
+    self.totalled("$group", Doc().with("_id", id), totals)
+  }
+
+  private fn totalled(self, step: String, given: Doc, totals: List[Total]) -> Pipeline {
+    var d = given
+    for t in totals {
+      let v = t.of.to_value() catch e { return self.refused(e.message) }
+      if t.name == "_id" or t.name.contains(".") or t.name.starts_with("$") {
+        return self.refused("a total can't be called \"{t.name}\"")
+      }
+      d.put(t.name, Doc().with(t.operator, v))
+    }
+    self.with(Doc().with(step, d))
+  }
+
+  // Groups by where a value lies between `limits`, from small to large. What's
+  // outside goes to the group `other`.
+  fn bucket(self, by: Expression, limits: List[Value], other: Value, totals: List[Total]) -> Pipeline {
+    let v = by.to_value() catch e { return self.refused(e.message) }
+    self.buckets("$bucket", Doc().with("groupBy", v).with("boundaries", limits).with("default", other), totals)
+  }
+
+  // The same, with `n` groups of about the same size.
+  fn bucket_evenly(self, by: Expression, n: Int, totals: List[Total]) -> Pipeline {
+    let v = by.to_value() catch e { return self.refused(e.message) }
+    self.buckets("$bucketAuto", Doc().with("groupBy", v).with("buckets", n), totals)
+  }
+
+  private fn buckets(self, step: String, d: Doc, totals: List[Total]) -> Pipeline {
+    if totals.len() == 0 {
+      return self.with(Doc().with(step, d))
+    }
+    let p = Pipeline().totalled("out", Doc(), totals)
+    if p.wrong != "" {
+      return self.refused(p.wrong)
+    }
+    self.with(Doc().with(step, d.with("output", p.steps[0].doc("out") ?? Doc())))
+  }
+
+  // How many documents of each value, the most common first.
+  fn count_by(self, field: String) -> Pipeline {
+    self.worked("$sortByCount", expressions.field(field))
+  }
+
+  // One document with how many there are, in the field `name`.
+  fn count(self, name: String) -> Pipeline {
+    self.with(Doc().with("$count", name))
+  }
+
+  // One document with the result of each pipeline in a field of its own.
+  fn facet(self, parts: Map[String, Pipeline]) -> Pipeline {
+    var d = Doc()
+    for name in parts.keys() {
+      let part = parts[name] ?? Pipeline()
+      if part.wrong != "" {
+        return self.refused(part.wrong)
+      }
+      d.put(name, part.steps)
+    }
+    self.with(Doc().with("$facet", d))
+  }
+
+  // ---------------------------------------------------------------- other collections
+
+  // The documents of `from` whose field `foreign` is this one's `local`, as the
+  // list `name`.
+  fn lookup(self, from: String, local: String, foreign: String, name: String) -> Pipeline {
+    self.with(Doc().with("$lookup", Doc().with("from", from).with("localField", local).with("foreignField", foreign).with("as", name)))
+  }
+
+  // The same, and those documents go through steps of their own.
+  fn lookup_with(self, from: String, local: String, foreign: String, name: String, steps: Pipeline) -> Pipeline {
+    if steps.wrong != "" {
+      return self.refused(steps.wrong)
+    }
+    let d = Doc().with("from", from).with("localField", local).with("foreignField", foreign)
+    self.with(Doc().with("$lookup", d.with("pipeline", steps.steps).with("as", name)))
+  }
+
+  // The documents of another collection after these, through steps of their
+  // own.
+  fn union(self, collection: String, steps: Pipeline) -> Pipeline {
+    if steps.wrong != "" {
+      return self.refused(steps.wrong)
+    }
+    self.with(Doc().with("$unionWith", Doc().with("coll", collection).with("pipeline", steps.steps)))
+  }
+
+  // The results become the collection `name`: what it had is gone.
+  fn out(self, name: String) -> Pipeline {
+    self.with(Doc().with("$out", name))
+  }
+
+  // The results go into a collection, beside what it has.
+  fn merge(self, into: String, o: MergeOptions) -> Pipeline {
+    var d = Doc()
+    if o.database == "" {
+      d.put("into", into)
+    } else {
+      d.put("into", Doc().with("db", o.database).with("coll", into))
+    }
+    if o.on.len() > 0 {
+      d.put("on", o.on)
+    }
+    self.with(Doc().with("$merge", d.with("whenMatched", o.matched.text()).with("whenNotMatched", o.not_matched.text())))
+  }
+
+  // ---------------------------------------------------------------- searching (Atlas)
+
+  // Must be the first step.
+  fn vector_search(self, v: VectorSearch) -> Pipeline {
+    var d = Doc().with("index", v.index).with("path", v.path).with("queryVector", v.query).with("limit", v.limit)
+    if v.exact {
+      d.put("exact", true)
+    } else {
+      d.put("numCandidates", v.candidates == 0 ? v.limit * 20 : v.candidates)
+    }
+    let f = v.filter.doc() catch e { return self.refused(e.message) }
+    if f.len() > 0 {
+      d.put("filter", f)
+    }
+    self.with(Doc().with("$vectorSearch", d))
+  }
+
+  // ---------------------------------------------------------------- anything else
+
+  // A step that has no function here: `stage("$densify", ...)`. A document in
+  // it is obeyed as it is.
+  @code(name)
+  fn stage(self, name: String, value: Doc) -> Pipeline {
+    self.with(Doc().with(name, value))
+  }
+
+  // ================================================================ as documents
+
+  fn docs(self) -> List[Doc]! {
+    if self.wrong != "" {
+      return Invalid("mongodb: {self.wrong}")
+    }
+    self.steps
+  }
+
+  // Whether it keeps its results on the server: that's a write.
+  fn writes(self) -> Bool {
+    let last = self.steps.last() ?? Doc()
+    last.has("$out") or last.has("$merge")
+  }
+}
+
+// No step yet.
+fn pipeline() -> Pipeline {
+  Pipeline()
+}
+
+/*
+  Steps in MongoDB's own language, in a JSON list that your program wrote:
+
+    mongodb.pipeline_from('[\{"$match": \{"seats": \{"$gte": 30}}}]')
+*/
+@code(json)
+fn pipeline_from(json: String) -> Pipeline! {
+  let d = extended.read_doc('\{"steps": ' + json + "}")?
+  match d.list("steps") {
+    some(steps) -> {
+      var all: List[Doc] = []
+      for v in steps {
+        match v {
+          Nested(one) -> all.push(one)
+          _ -> return Invalid("mongodb: each step of a pipeline is a document")
+        }
+      }
+      Pipeline(all)
+    }
+    none -> Invalid("mongodb: a pipeline is a list of documents")
+  }
+}

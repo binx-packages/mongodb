@@ -1,0 +1,534 @@
+/*
+  collections/databases.bx: a database, and the client that all begins with. An
+  inner part of the mongodb package: use `import mongodb`.
+*/
+
+import shared
+import asking.filters.{Filter}
+import asking.pipelines.{Pipeline}
+import bson.values.{Doc, Value, Valued}
+import bson.writing.{Out}
+import collections.bulks.{BulkOptions, ClientBulk}
+import collections.collections.{Collection}
+import collections.cursors.{Batches, Cursor, opened}
+import collections.finds.{Aggregate, Asked, Collation}
+import collections.places.{Form, Place, checked_name, command, free_form}
+import collections.watches.{Changes, WatchOptions}
+import collections.writes
+import connection.address
+import connection.options.{ReadLevel, ReadPreference, Settings, WriteConcern}
+import connection.replies.{Reply}
+import gridfs.buckets.{Bucket, BucketOptions}
+import running.sessions.{Engine, Session, SessionOptions, TransactionOptions, session}
+import running.transactions
+import topology.clusters.{cluster}
+import topology.topologies.{Topology}
+
+// Whether documents are looked at when they're written, and what happens to one
+// that breaks a rule.
+enum Validation {
+  NoValidation = "off"
+  Strict = "strict"
+
+  // Documents that broke a rule before may go on breaking it.
+  Moderate = "moderate"
+}
+
+enum OnBreak {
+  Refuse = "error"
+  WarnOnly = "warn"
+  RefuseAndLog = "errorAndLog"
+}
+
+// How often a time series is written: how its documents are kept together.
+enum Granularity {
+  Seconds = "seconds"
+  Minutes = "minutes"
+  Hours = "hours"
+}
+
+/*
+  Measurements over time.
+
+    - `time`: the field with the date
+    - `about`: the field that says what was measured; "" for none
+*/
+type TimeSeries {
+  time: String
+  about: String = ""
+  granularity: Granularity = "seconds"
+
+  // In place of `granularity`, both the same number.
+  bucket_seconds: Int = 0
+}
+
+/*
+  How a collection is made.
+
+    - `capped_bytes`: a size that it never goes over: the oldest documents make
+      room for new ones; `capped_documents` too
+    - `rules`: what every document must be, a filter or a `$jsonSchema`
+    - `time_series`: for measurements
+    - `expire_seconds`: when documents go away, of a time series or a clustered
+      collection
+    - `clustered`: kept in the order of `_id`, without an index for it
+    - `keep_images`: changes can bring the document as it was, and as it became
+    - `view_on` and `steps`: a view, the results of a pipeline on another
+      collection
+*/
+type CollectionOptions {
+  capped_bytes: Int = 0
+  capped_documents: Int = 0
+  rules: Doc = Doc()
+  validation: Validation = "strict"
+  on_break: OnBreak = "error"
+  time_series: TimeSeries? = none
+  expire_seconds: Int? = none
+  clustered: Bool = false
+  clustered_name: String = ""
+  keep_images: Bool = false
+  view_on: String = ""
+  steps: Pipeline = Pipeline()
+  collation: Collation? = none
+  storage: Doc = Doc()
+  index_storage: Doc = Doc()
+
+  // For the package.
+  fn write(self, given: Out) -> Out! {
+    var w = given
+    if self.capped_bytes > 0 {
+      w.bool("capped", true)
+      w.int("size", self.capped_bytes)
+      if self.capped_documents > 0 {
+        w.int("max", self.capped_documents)
+      }
+    }
+    if self.rules.len() > 0 {
+      w.value("validator", values.Nested(self.rules))
+      w.string("validationLevel", self.validation.text())
+      w.string("validationAction", self.on_break.text())
+    }
+    match self.time_series {
+      some(t) -> {
+        var d = Doc().with("timeField", t.time)
+        if t.about != "" {
+          d.put("metaField", t.about)
+        }
+        if t.bucket_seconds > 0 {
+          d.put("bucketMaxSpanSeconds", t.bucket_seconds)
+          d.put("bucketRoundingSeconds", t.bucket_seconds)
+        } else {
+          d.put("granularity", t.granularity.text())
+        }
+        w.value("timeseries", values.Nested(d))
+      }
+      none -> {}
+    }
+    match self.expire_seconds {
+      some(n) -> w.long("expireAfterSeconds", n)
+      none -> {}
+    }
+    if self.clustered {
+      var d = Doc().with("key", Doc().with("_id", 1)).with("unique", true)
+      if self.clustered_name != "" {
+        d.put("name", self.clustered_name)
+      }
+      w.value("clusteredIndex", values.Nested(d))
+    }
+    if self.keep_images {
+      w.value("changeStreamPreAndPostImages", values.Nested(Doc().with("enabled", true)))
+    }
+    if self.view_on != "" {
+      w.string("viewOn", self.view_on)
+      w.value("pipeline", self.steps.docs()?.to_bson())
+    }
+    match self.collation {
+      some(c) -> w.value("collation", values.Nested(c.as_doc()))
+      none -> {}
+    }
+    if self.storage.len() > 0 {
+      w.value("storageEngine", values.Nested(self.storage))
+    }
+    if self.index_storage.len() > 0 {
+      w.value("indexOptionDefaults", values.Nested(Doc().with("storageEngine", self.index_storage)))
+    }
+    w
+  }
+}
+
+// A collection that is there: `kind` is "collection", "view" or "timeseries".
+type CollectionInfo {
+  name: String
+  kind: String
+  options: Doc
+  read_only: Bool = false
+}
+
+// A database that is there.
+type DatabaseInfo {
+  name: String
+  bytes: Int = 0
+  empty: Bool = false
+}
+
+// ================================================================ a database
+
+type Database {
+  place: Place
+
+  fn name(self) -> String {
+    self.place.database
+  }
+
+  // A collection whose documents are `Doc`s. Nothing is asked of the server.
+  // `Cafe.on(db)` gives one with a type of yours.
+  fn collection(self, name: String) -> Collection[Doc] {
+    self.collection_of(name, free_form(self.place.settings().limits()))
+  }
+
+  fn collection_of[T](self, name: String, form: Form[T]) -> Collection[T] {
+    var p = self.place
+    p.collection = name
+    Collection(p, form)
+  }
+
+  // ---------------------------------------------------------------- how its operations run
+
+  // Each gives a new handle to the same database, and its collections begin
+  // with the same choices.
+  fn prefers(self, read: ReadPreference) -> Database {
+    var d = self
+    d.place.read = read
+    d
+  }
+
+  fn reads_at(self, level: ReadLevel) -> Database {
+    var d = self
+    d.place.level = level
+    d
+  }
+
+  fn writes_with(self, write: WriteConcern) -> Database {
+    var d = self
+    d.place.write = write
+    d
+  }
+
+  fn within(self, ms: Int) -> Database {
+    var d = self
+    d.place.timeout_ms = ms
+    d
+  }
+
+  fn in_session(self, s: Session) -> Database {
+    var d = self
+    d.place.session = s
+    d
+  }
+
+  fn comment(self, text: Valued) -> Database {
+    var d = self
+    d.place.comment = text.to_bson()
+    d
+  }
+
+  // ---------------------------------------------------------------- all or nothing
+
+  /*
+    Runs `work` in a transaction: everything done with the database it gets
+    happens together, or not at all when `work` fails.
+
+      let left = shop.transaction(fn(tx) => pay(tx, order))
+
+    When another transaction was in the way it begins again, so `work` may run
+    more than once: what it does besides the database may happen twice.
+  */
+  fn transaction[R](self, work: fn(Database) -> R!) -> R! {
+    self.transaction_with(TransactionOptions(), work)?
+  }
+
+  fn transaction_with[R](self, o: TransactionOptions, work: fn(Database) -> R!) -> R! {
+    let s = session(self.place.engine, SessionOptions())?
+    let limit = self.place.timeout_ms > 0 ? self.place.timeout_ms : self.place.settings().transaction_ms
+    let result = s.run(o, limit, fn(now) => work(self.in_session(now))) catch e {
+      s.close()
+      return e
+    }
+    s.close()
+    result
+  }
+
+  // ---------------------------------------------------------------- commands
+
+  // Any command, for its answer. A document in it is obeyed: never give it one
+  // that came from somebody else. It goes to the primary, unless `prefers` says
+  // something else.
+  fn run(self, d: Doc) -> Doc! {
+    self.ran(d)?.doc()?
+  }
+
+  private fn ran(self, d: Doc) -> Reply! {
+    if d.len() == 0 {
+      return Invalid("mongodb: the command is empty")
+    }
+    var w = Out()
+    w.fields(d)
+    var job = self.place.reading(d.names[0], w)?
+    job.yours = true
+    job.retry = false
+    job.reads = self.place.read.mode != options.Primary
+    job.level = d.has("readConcern") ? "" : job.level
+    self.place.ask(job)?
+  }
+
+  // A command whose answer has a cursor.
+  fn run_cursor(self, d: Doc, batches: Batches) -> Cursor[Doc]! {
+    if d.len() == 0 {
+      return Invalid("mongodb: the command is empty")
+    }
+    var w = Out()
+    w.fields(d)
+    var job = self.place.reading(d.names[0], w)?
+    job.yours = true
+    job.retry = false
+    job.reads = self.place.read.mode != options.Primary
+    Cursor(opened(self.place, job, batches)?, free_form(self.place.settings().limits()))
+  }
+
+  // A pipeline that begins with a step of its own, `stage("$documents", ...)`.
+  fn aggregate(self, p: Pipeline) -> Aggregate[Doc] {
+    var place = self.place
+    place.collection = ""
+    Aggregate(place, free_form(place.settings().limits()), p, Asked(Filter()))
+  }
+
+  // Changes in every collection of the database.
+  fn watch(self) -> Changes[Doc]! {
+    self.watch_with(Pipeline(), WatchOptions())?
+  }
+
+  fn watch_with(self, p: Pipeline, o: WatchOptions) -> Changes[Doc]! {
+    watches.started(self.place, free_form(self.place.settings().limits()), p, o)?
+  }
+
+  // ---------------------------------------------------------------- collections
+
+  // Makes a collection. One that isn't made is there by itself after its first
+  // document. Conflict when it's there already.
+  fn create_collection(self, name: String, o: CollectionOptions) -> Collection[Doc]! {
+    checked_name("collection", name)?
+    let w = o.write(command("create", name))?
+    let _ = writes.met(self.place, self.place.writing("create", w)?)?
+    self.collection(name)
+  }
+
+  // The collections that are there, and those that a filter fits:
+  // `mongodb.equals("type", "view")`.
+  fn collections(self) -> List[CollectionInfo]! {
+    self.collections_with(Filter())?
+  }
+
+  fn collections_with(self, filter: Filter) -> List[CollectionInfo]! {
+    var out: List[CollectionInfo] = []
+    for d in self.listed(filter, false)? {
+      out.push(
+        CollectionInfo(
+          name: d.string("name") ?? "",
+          kind: d.string("type") ?? "collection",
+          options: d.doc("options") ?? Doc(),
+          read_only: (d.doc("info") ?? Doc()).bool("readOnly") ?? false,
+        ),
+      )
+    }
+    out
+  }
+
+  fn collection_names(self) -> List[String]! {
+    var out: List[String] = []
+    for d in self.listed(Filter(), true)? {
+      out.push(d.string("name") ?? "")
+    }
+    out
+  }
+
+  private fn listed(self, filter: Filter, only_names: Bool) -> List[Doc]! {
+    var w = command("listCollections", "")
+    w.value("filter", values.Nested(filter.doc()?))
+    w.value("cursor", values.Nested(Doc()))
+    if only_names {
+      w.bool("nameOnly", true)
+    }
+    var place = self.place
+    place.read = ReadPreference()
+    var job = place.reading("listCollections", w)?
+    job.level = ""
+    var c = Cursor(opened(place, job, Batches())?, free_form(place.settings().limits()))
+    c.all()?
+  }
+
+  // Deletes the database with everything in it.
+  fn drop(self) -> ! {
+    let _ = writes.met(self.place, self.place.writing("dropDatabase", command("dropDatabase", ""))?)?
+  }
+
+  // Files of any size, in two collections.
+  fn files(self) -> Bucket {
+    self.files_with(BucketOptions())
+  }
+
+  fn files_with(self, o: BucketOptions) -> Bucket {
+    Bucket(self, o)
+  }
+}
+
+// ================================================================ the client
+
+/*
+  The servers, for the whole program: make one at the start and share it.
+
+    let client = mongodb.connect("mongodb://127.0.0.1:27017/shop")
+    let cafes = client.database("shop").collection("cafes")
+
+  It finds the servers by itself, watches them, and keeps connections open to
+  them for every process.
+*/
+type Client {
+  place: Place
+
+  fn settings(self) -> Settings {
+    self.place.settings()
+  }
+
+  fn database(self, name: String) -> Database! {
+    checked_name("database", name)?
+    var p = self.place
+    p.database = name
+    Database(p)
+  }
+
+  // The database that the address names; Invalid when it names none.
+  fn default_database(self) -> Database! {
+    let name = self.settings().database
+    if name == "" {
+      return Invalid("mongodb: the address names no database: mongodb://host/shop")
+    }
+    self.database(name)?
+  }
+
+  // Asks a server whether it's there and knows us.
+  fn ping(self) -> ! {
+    let _ = self.database("admin")?.run(Doc().with("ping", 1))?
+  }
+
+  fn databases(self) -> List[DatabaseInfo]! {
+    var w = command("listDatabases", "")
+    var place = self.place
+    place.database = "admin"
+    place.read = ReadPreference()
+    w.bool("authorizedDatabases", true)
+    var job = place.reading("listDatabases", w)?
+    job.level = ""
+    let d = place.ask(job)?.doc()?
+    var out: List[DatabaseInfo] = []
+    for v in d.list("databases") ?? [] {
+      let one = v.doc() ?? Doc()
+      out.push(DatabaseInfo(one.string("name") ?? "", one.int("sizeOnDisk") ?? 0, one.bool("empty") ?? false))
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- how its operations run
+
+  fn prefers(self, read: ReadPreference) -> Client {
+    var c = self
+    c.place.read = read
+    c
+  }
+
+  fn reads_at(self, level: ReadLevel) -> Client {
+    var c = self
+    c.place.level = level
+    c
+  }
+
+  fn writes_with(self, write: WriteConcern) -> Client {
+    var c = self
+    c.place.write = write
+    c
+  }
+
+  fn within(self, ms: Int) -> Client {
+    var c = self
+    c.place.timeout_ms = ms
+    c
+  }
+
+  fn in_session(self, s: Session) -> Client {
+    var c = self
+    c.place.session = s
+    c
+  }
+
+  // ---------------------------------------------------------------- more
+
+  // A chain of operations that see each other's results on any member. `close`
+  // it at the end.
+  fn session(self) -> Session! {
+    session(self.place.engine, SessionOptions())?
+  }
+
+  fn session_with(self, o: SessionOptions) -> Session! {
+    session(self.place.engine, o)?
+  }
+
+  // A group of writes to any collections (MongoDB 8.0).
+  fn bulk(self) -> ClientBulk {
+    self.bulk_with(BulkOptions())
+  }
+
+  fn bulk_with(self, o: BulkOptions) -> ClientBulk {
+    bulks.client_bulk(self.place, o)
+  }
+
+  // Changes in every collection of every database.
+  fn watch(self) -> Changes[Doc]! {
+    self.watch_with(Pipeline(), WatchOptions())?
+  }
+
+  fn watch_with(self, p: Pipeline, o: WatchOptions) -> Changes[Doc]! {
+    var place = self.place
+    place.database = "admin"
+    watches.started(place, free_form(place.settings().limits()), p, o)?
+  }
+
+  // What is known of the servers now.
+  fn servers(self) -> Topology {
+    self.place.engine.cluster.topology()
+  }
+
+  // Closes every connection. Operations after it fail.
+  fn close(self) {
+    self.place.engine.end_sessions()
+    self.place.engine.cluster.close()
+  }
+}
+
+// A client for the servers in this address:
+// "mongodb://user:password@host1,host2/shop?replicaSet=rs0" or
+// "mongodb+srv://cluster.example.com/". It fails when the address is wrong; use
+// `ping` to know whether a server is there.
+fn connect(uri: String) -> Client! {
+  connect_with(address.parse(uri)?)?
+}
+
+// The same, with settings: `var s = mongodb.settings("mongodb://...")`, and
+// then `s.max_pool_size = 20`.
+fn connect_with(s: Settings) -> Client! {
+  let engine = Engine(cluster(s)?, channel(), shared.table())
+  Client(Place(engine, read: s.read, level: s.read_level, write: s.write, timeout_ms: s.timeout_ms))
+}
+
+// The settings that an address asks for.
+fn settings(uri: String) -> Settings! {
+  address.parse(uri)?
+}

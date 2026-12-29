@@ -6,15 +6,26 @@
   on the way: the fields go to and from the bytes that the server sends.
 */
 
-import json
 import bson.reading.{ARRAY, NESTED, decode_at, Limits}
 import bson.values.{Doc}
 import bson.writing.{Out}
 import documents.fields
 import documents.texts
-import mongodb.{Document, Field, Id, Many, One}
+import mongodb.{Collection, Database, Document, Field, Form, Id, Many, One}
 
 extend #[Document] {
+  // The collection of these documents in a database: `Cafe.on(shop)`.
+  fn on(db: Database) -> Collection[Self] {
+    db.collection_of(Self.collection == "" ? texts.snake(Self.type_name) : Self.collection, Self.form())
+  }
+
+  // How this type is read and written, for a collection with another name:
+  // `shop.collection_of("old_cafes", Cafe.form())`, or for what a pipeline
+  // gives: `cafes.aggregate(p).reading(Sale.form())`.
+  fn form() -> Form[Self] {
+    Form(fn(v: Self, w: Out) => v.bson_into(w), fn(b: Bytes, at: Int) => Self.bson_at(b, at))
+  }
+
   // The value as a document: Invalid when it can't be one (an id that isn't
   // an id).
   fn to_doc(self) -> Doc! {
@@ -173,12 +184,12 @@ extend #[Document] {
                 w.known(NESTED, _name)
                 w = v.bson_into(w)
               } else {
-                w = fields.write_json(w, _name, f.type, json.encode_with_secrets(v))
+                w = fields.write_other(w, _name, f.type, v)
               }
             }
           }
         } else {
-          w = fields.write_json(w, _name, f.type, json.encode_with_secrets(f.value))
+          w = fields.write_other(w, _name, f.type, f.value)
         }
 
         if Self.omit_empty {

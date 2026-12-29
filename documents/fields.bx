@@ -363,6 +363,10 @@ fn decoded_or_none[T](s: Spot, name: String, _like: T?) -> T?! {
   }
 }
 
+fn write_other[T](given: Out, name: String, kind: String, value: T) -> Out {
+  write_json(given, name, kind, json.encode_with_secrets(value))
+}
+
 /*
   Writes a value that went through JSON: an enum's text, a Map, a list of
   lists. A type with fields must say so, with #[One] or #[Many]: its dates

@@ -1,0 +1,405 @@
+/*
+  collections/watches.bx: changes as they happen: change streams, that go on by
+  themselves after a connection is lost. An inner part of the mongodb package:
+  use `import mongodb`.
+*/
+
+import asking.pipelines.{Pipeline}
+import bson.reading.{decode_at}
+import bson.values.{Doc, Value}
+import collections.cursors.{Batches, Source, opened}
+import collections.finds.{Collation}
+import collections.places.{Form, Place, command}
+import connection.replies.{find_in, has_label}
+import connection.watching
+import documents.fields
+import running.jobs
+
+// What happened.
+enum ChangeKind {
+  Inserted = "insert"
+  Changed = "update"
+  Replaced = "replace"
+  Deleted = "delete"
+  Dropped = "drop"
+  Renamed = "rename"
+  DatabaseDropped = "dropDatabase"
+
+  // The stream ends: its collection is gone.
+  Invalidated = "invalidate"
+
+  // Only with `expanded`.
+  Created = "create"
+  Modified = "modify"
+  IndexesCreated = "createIndexes"
+  IndexesDropped = "dropIndexes"
+  CollectionSharded = "shardCollection"
+  CollectionResharded = "reshardCollection"
+  ShardKeyRefined = "refineCollectionShardKey"
+
+  // Something newer than this package: `all` says what.
+  OtherChange = ""
+}
+
+// Whether an update brings the whole document too.
+enum FullDocument {
+  // Only what changed.
+  OnlyChanges = ""
+
+  // As it is when the change is read: it may have changed again.
+  UpdateLookup = "updateLookup"
+
+  // As it was right after the change, when the collection keeps that
+  // (`changeStreamPreAndPostImages`); and a failure when it doesn't.
+  WhenAvailable = "whenAvailable"
+  Required = "required"
+}
+
+// Whether a change brings the document as it was before.
+enum BeforeDocument {
+  NotBefore = ""
+  BeforeWhenAvailable = "whenAvailable"
+  BeforeRequired = "required"
+}
+
+/*
+  How to watch.
+
+    - `after`: the changes after this point: the `token` of a change
+    - `after_invalidated`: the same, also after a change that ended a stream
+    - `since`: the changes from this moment on, in the cluster's own time (a
+      `Value.Timestamp`)
+    - `wait_ms`: how long the server waits before it says that nothing happened
+    - `expanded`: also indexes, new collections, and more details
+*/
+type WatchOptions {
+  full: FullDocument = ""
+  before: BeforeDocument = ""
+  after: Doc? = none
+  after_invalidated: Doc? = none
+  since: Value? = none
+  wait_ms: Int = 0
+  batch_size: Int = 0
+  collation: Collation? = none
+  expanded: Bool = false
+}
+
+/*
+  One change.
+
+    - `id`: the `_id` of the document; `key` has the shard key too
+    - `document`: the whole document: always there for one that was inserted or
+      replaced, and with `full` for one that was updated
+    - `before`: as it was, with `WatchOptions.before`
+    - `updated` and `removed`: the fields that an update set, and those it took
+      away
+    - `token`: where to go on after this change
+    - `all`: everything the server said
+*/
+type ChangeEvent[T] {
+  kind: ChangeKind
+  id: Value = values.Null
+  key: Doc = Doc()
+  document: T? = none
+  before: T? = none
+  updated: Doc = Doc()
+  removed: List[String] = []
+  database: String = ""
+  collection: String = ""
+  token: Doc = Doc()
+  all: Doc = Doc()
+}
+
+/*
+  Changes as they happen:
+
+    var changes = orders.watch()
+    while true {
+      let change = changes.next()
+      print("\{change.kind}: \{change.id.text()}")
+    }
+
+  A lost connection or a new primary goes unnoticed: the stream goes on after
+  the last change it gave.
+*/
+type Changes[T] {
+  source: Source
+  form: Form[T]
+  private place: Place
+  private pipeline: Pipeline
+  private options: WatchOptions
+  private token: Doc? = none
+  private since: Value? = none
+  private given: Bool = false
+
+  // The next change. It waits as long as it takes, or until the time limit of
+  // the collection.
+  var fn next(self) -> ChangeEvent[T]! {
+    let until = self.place.deadline()
+    while true {
+      match self.next_now()? {
+        some(event) -> return event
+        none -> {}
+      }
+      if self.source.closed {
+        return NotFound("mongodb: the stream of changes is closed")
+      }
+      if jobs.is_over(until) {
+        return jobs.out_of_time("waiting for a change")
+      }
+    }
+  }
+
+  // The next change if there's one now, after asking the server once.
+  var fn next_now(self) -> ChangeEvent[T]?! {
+    if not self.source.has() {
+      self.ask()?
+      if not self.source.has() {
+        match self.batch_token() {
+          some(t) -> self.token = t
+          none -> {}
+        }
+        return none
+      }
+    }
+    let at = self.source.take()?
+    let s = fields.whole(self.source.b, at)?
+    let event = self.event(s)?
+    self.given = true
+    self.token = event.token
+    if not self.source.has() {
+      match self.batch_token() {
+        some(t) -> self.token = t
+        none -> {}
+      }
+    }
+    if event.kind == Invalidated {
+      self.source.close()
+    }
+    event
+  }
+
+  // Where to go on later, with `WatchOptions(after: token)`: after the last
+  // change that was given, and later still when the server said that nothing
+  // else happened. Keep it now and then, also when no change comes.
+  fn resume_token(self) -> Doc? {
+    self.token
+  }
+
+  var fn close(self) {
+    self.source.close()
+  }
+
+  // ================================================================ asking, and going on
+
+  private var fn ask(self) -> ! {
+    if self.source.closed {
+      return
+    }
+    self.source.deadline = self.place.deadline()
+    let address = self.source.address
+    self.source.more() catch e {
+      if not can_resume(e, self.wire_of(address)) {
+        return e
+      }
+      self.go_on(e)?
+    }
+  }
+
+  private var fn go_on(self, e: Error) -> ! {
+    self.place.settings().hooks.said(watching.LogInfo, "the stream of {self.place.name()} goes on after: {e.message.replace("mongodb: ", "")}")
+    self.source.close()
+    self.source = begin(self.place, self.pipeline, self.resumed())?
+  }
+
+  private fn wire_of(self, address: String) -> Int {
+    match self.place.engine.cluster.topology().server(address) {
+      some(s) -> s.max_wire
+      none -> 0
+    }
+  }
+
+  // The options that go on where this stream was.
+  private fn resumed(self) -> WatchOptions {
+    var o = self.options
+    let from = o.after_invalidated
+    match self.token {
+      some(t) -> {
+        o.after = none
+        o.after_invalidated = none
+        o.since = none
+        match from {
+          some(_) -> if not self.given {
+            o.after_invalidated = t
+            return o
+          }
+          none -> {}
+        }
+        o.after = t
+      }
+      none -> match self.since {
+        some(v) -> o.since = v
+        none -> {}
+      }
+    }
+    o
+  }
+
+  private fn batch_token(self) -> Doc? {
+    match self.source.reply {
+      some(r) -> token_in(r.spot("cursor"))
+      none -> none
+    }
+  }
+
+  // ================================================================ one change
+
+  private fn event(self, s: fields.Spot) -> ChangeEvent[T]! {
+    let all = decode_at(s.b, s.at, self.place.settings().limits())?
+    if not all.has("_id") {
+      return Invalid("mongodb: a change without its _id can't be followed: the pipeline must leave it in")
+    }
+    let token = all.doc("_id") ?? Doc()
+    var made: ChangeEvent[T] = ChangeEvent(kind: ChangeKind.from(all.string("operationType") ?? "") catch _ { OtherChange }, token: token, all: all)
+    made.key = all.doc("documentKey") ?? Doc()
+    made.id = made.key.get("_id") ?? values.Null
+    match all.doc("ns") {
+      some(ns) -> {
+        made.database = ns.string("db") ?? ""
+        made.collection = ns.string("coll") ?? ""
+      }
+      none -> {}
+    }
+    match all.doc("updateDescription") {
+      some(d) -> {
+        made.updated = d.doc("updatedFields") ?? Doc()
+        made.removed = d.strings("removedFields") ?? []
+      }
+      none -> {}
+    }
+    made.document = self.document(s, "fullDocument")?
+    made.before = self.document(s, "fullDocumentBeforeChange")?
+    made
+  }
+
+  private fn document(self, s: fields.Spot, name: String) -> T?! {
+    match find_in(s, name) {
+      some(d) -> {
+        if d.kind != reading.NESTED {
+          return none
+        }
+        self.form.read(d.b, d.at)?
+      }
+      none -> none
+    }
+  }
+}
+
+private fn token_in(cursor: fields.Spot?) -> Doc? {
+  match cursor {
+    some(c) -> match find_in(c, "postBatchResumeToken") {
+      some(t) -> {
+        let d = fields.doc(t, "postBatchResumeToken") catch _ { return none }
+        d
+      }
+      none -> none
+    }
+    none -> none
+  }
+}
+
+// Whether a stream can go on after this failure.
+fn can_resume(e: Error, wire: Int) -> Bool {
+  if (e.fields["code"] ?? "") == "" {
+    // Not the server's: a connection or a limit of time.
+    return (e.fields["network"] ?? "") == "yes" or (e.fields["timeout"] ?? "") == "yes" or (e.fields["selection"] ?? "") == "yes"
+  }
+  let code = (e.fields["code"] ?? "").to_int() ?? 0
+  if code == 43 {
+    return true
+  }
+  if wire >= 9 {
+    return has_label(e, "ResumableChangeStreamError")
+  }
+  match code {
+    6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436, 63, 150, 13388, 234, 133 -> true
+    _ -> false
+  }
+}
+
+// ================================================================ beginning
+
+private fn begin(place: Place, pipeline: Pipeline, o: WatchOptions) -> Source! {
+  var stage = Doc()
+  if o.full != OnlyChanges {
+    stage.put("fullDocument", o.full.text())
+  }
+  if o.before != NotBefore {
+    stage.put("fullDocumentBeforeChange", o.before.text())
+  }
+  match o.after {
+    some(t) -> stage.put("resumeAfter", t)
+    none -> {}
+  }
+  match o.after_invalidated {
+    some(t) -> stage.put("startAfter", t)
+    none -> {}
+  }
+  match o.since {
+    some(v) -> stage.put("startAtOperationTime", v)
+    none -> {}
+  }
+  if o.expanded {
+    stage.put("showExpandedEvents", true)
+  }
+  if place.database == "admin" and place.collection == "" {
+    stage.put("allChangesForCluster", true)
+  }
+
+  var steps = [Doc().with("$changeStream", stage)]
+  steps.append(pipeline.docs()?)
+  var w = command("aggregate", place.collection)
+  w.value("pipeline", steps.to_bson())
+  w.value("cursor", values.Nested(o.batch_size > 0 ? Doc().with("batchSize", o.batch_size) : Doc()))
+  match o.collation {
+    some(c) -> w.value("collation", values.Nested(c.as_doc()))
+    none -> {}
+  }
+  opened(
+    place,
+    place.reading("aggregate", w)?,
+    Batches(size: o.batch_size, wait_ms: o.wait_ms, time: cursors.WholeCursor, tailable: true),
+  )?
+}
+
+fn started[T](place: Place, form: Form[T], pipeline: Pipeline, o: WatchOptions) -> Changes[T]! {
+  if place.timeout_ms > 0 and o.wait_ms >= place.timeout_ms {
+    return Invalid("mongodb: the server can't wait longer ({o.wait_ms} ms) than the whole time ({place.timeout_ms} ms)")
+  }
+  let s = begin(place, pipeline, o)?
+  var c = Changes(s, form, place, pipeline, o)
+  match o.after_invalidated {
+    some(t) -> c.token = t
+    none -> c.token = o.after
+  }
+  c.since = o.since
+  match s.reply {
+    some(r) -> {
+      let token = token_in(r.spot("cursor"))
+      if not s.has() {
+        match token {
+          some(t) -> c.token = t
+          none -> match c.token {
+            some(_) -> {}
+            none -> match o.since {
+              some(_) -> {}
+              none -> c.since = r.value("operationTime")
+            }
+          }
+        }
+      }
+    }
+    none -> {}
+  }
+  c
+}

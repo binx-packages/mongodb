@@ -1,0 +1,442 @@
+/*
+  asking/filters.bx: which documents: conditions put together with functions. An
+  inner part of the mongodb package: use `import mongodb`.
+
+  A value stays a value, whatever is in it: a document from a visitor with
+  "$ne" in it is compared, and never obeyed.
+*/
+
+import bson.extended
+import bson.values.{Doc, Value, Valued, list_of}
+
+// The kinds of value a field can be asked for with `of_type`.
+enum BsonType {
+  DoubleType = "double"
+  StringType = "string"
+  ObjectType = "object"
+  ArrayType = "array"
+  BinaryType = "binData"
+  ObjectIdType = "objectId"
+  BoolType = "bool"
+  DateType = "date"
+  NullType = "null"
+  RegexType = "regex"
+  JavascriptType = "javascript"
+  IntType = "int"
+  TimestampType = "timestamp"
+  LongType = "long"
+  DecimalType = "decimal"
+  MinKeyType = "minKey"
+  MaxKeyType = "maxKey"
+
+  // Any of int, long, double and decimal.
+  NumberType = "number"
+}
+
+// One condition: "seats" "$gte" 30. The field is "" for one about the whole
+// document.
+private type Condition {
+  field: String
+  operator: String
+  value: Value
+}
+
+/*
+  Conditions that must all be true. Each function gives a new Filter with one
+  more:
+
+    mongodb.equals("city", "Montreal").at_least("seats", 30)
+
+  A field inside a document is "address.city", and one of a list's items
+  "lines.0.item". What can't be asked is said when the filter is used.
+*/
+type Filter implements Valued {
+  private conditions: List[Condition] = []
+  private wrong: String = ""
+
+  private fn with(self, field: String, operator: String, value: Value) -> Filter {
+    var f = self
+    if f.wrong == "" and field.starts_with("$") {
+      f.wrong = "a field's name can't begin with $ in a filter: \"{field}\""
+    }
+    f.conditions.push(Condition(field, operator, value))
+    f
+  }
+
+  private fn refused(self, why: String) -> Filter {
+    var f = self
+    if f.wrong == "" {
+      f.wrong = why
+    }
+    f
+  }
+
+  // ---------------------------------------------------------------- comparing
+
+  // The field is this, or is a list that has it.
+  fn equals(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$eq", value.to_bson())
+  }
+
+  fn differs(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$ne", value.to_bson())
+  }
+
+  fn more_than(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$gt", value.to_bson())
+  }
+
+  fn at_least(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$gte", value.to_bson())
+  }
+
+  fn less_than(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$lt", value.to_bson())
+  }
+
+  fn at_most(self, field: String, value: Valued) -> Filter {
+    self.with(field, "$lte", value.to_bson())
+  }
+
+  // Any of these values: a list, `["Laval", "Montreal"]`.
+  fn one_of(self, field: String, values: Valued) -> Filter {
+    self.among(field, "$in", values.to_bson())
+  }
+
+  fn none_of(self, field: String, values: Valued) -> Filter {
+    self.among(field, "$nin", values.to_bson())
+  }
+
+  private fn among(self, field: String, operator: String, given: Value) -> Filter {
+    match given {
+      Array(items) -> {
+        for v in items {
+          match v {
+            // (Inside $in the server would search with it.)
+            Regex(_, _) -> return self.refused("{field}: a pattern goes to `matches`")
+            _ -> {}
+          }
+        }
+        self.with(field, operator, given)
+      }
+      _ -> self.refused("{field}: one_of and none_of take a list")
+    }
+  }
+
+  // ---------------------------------------------------------------- what's there
+
+  // The document has the field, even if it's null.
+  fn exists(self, field: String) -> Filter {
+    self.with(field, "$exists", values.Bool(true))
+  }
+
+  fn missing(self, field: String) -> Filter {
+    self.with(field, "$exists", values.Bool(false))
+  }
+
+  fn of_type(self, field: String, kind: BsonType) -> Filter {
+    self.with(field, "$type", values.Text(kind.text()))
+  }
+
+  // ---------------------------------------------------------------- texts
+
+  // Exactly this text at the beginning, letter by letter. An index on the field
+  // helps.
+  fn starts_with(self, field: String, text: String) -> Filter {
+    self.with(field, "$regex", values.Regex("^" + escaped(text), ""))
+  }
+
+  // This text anywhere in it. No index helps: every document is looked at.
+  fn has_text(self, field: String, text: String) -> Filter {
+    self.with(field, "$regex", values.Regex(escaped(text), ""))
+  }
+
+  fn has_text_ignoring_case(self, field: String, text: String) -> Filter {
+    self.with(field, "$regex", values.Regex(escaped(text), "i"))
+  }
+
+  // A regular expression (PCRE2) that your program wrote. `options`: "i" ignores
+  // capitals, "m" and "s" change what ^, $ and . mean, "x" allows spaces.
+  @code(pattern)
+  fn matches(self, field: String, pattern: String, options: String) -> Filter {
+    self.with(field, "$regex", values.Regex(pattern, options))
+  }
+
+  // The words of a text index. (One per filter.)
+  fn text(self, words: String) -> Filter {
+    self.with("", "$text", values.Nested(Doc().with("$search", words)))
+  }
+
+  // The same with a language ("french"), and whether capitals and accents count.
+  fn text_with(self, words: String, language: String, capitals: Bool, accents: Bool) -> Filter {
+    var d = Doc().with("$search", words)
+    if language != "" {
+      d.put("$language", language)
+    }
+    self.with("", "$text", values.Nested(d.with("$caseSensitive", capitals).with("$diacriticSensitive", accents)))
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  fn has_all(self, field: String, values: Valued) -> Filter {
+    self.among(field, "$all", values.to_bson())
+  }
+
+  fn count_is(self, field: String, items: Int) -> Filter {
+    self.with(field, "$size", values.Int64(items))
+  }
+
+  // One item, a document, for which all of `conditions` are true.
+  fn has_item(self, field: String, conditions: Filter) -> Filter {
+    self.inside(field, "$elemMatch", conditions)
+  }
+
+  private fn inside(self, field: String, operator: String, other: Filter) -> Filter {
+    let f = other.wrong == "" ? self : self.refused(other.wrong)
+    f.with(field, operator, values.Nested(other.built()))
+  }
+
+  // ---------------------------------------------------------------- numbers
+
+  // What's left after dividing by `by` is `rest`.
+  fn remainder(self, field: String, by: Int, rest: Int) -> Filter {
+    self.with(field, "$mod", values.Array([values.Int64(by), values.Int64(rest)]))
+  }
+
+  // All the bits of `mask` are 1, or all are 0, or one of them is.
+  fn bits_set(self, field: String, mask: Int) -> Filter {
+    self.with(field, "$bitsAllSet", values.Int64(mask))
+  }
+
+  fn bits_clear(self, field: String, mask: Int) -> Filter {
+    self.with(field, "$bitsAllClear", values.Int64(mask))
+  }
+
+  fn any_bit_set(self, field: String, mask: Int) -> Filter {
+    self.with(field, "$bitsAnySet", values.Int64(mask))
+  }
+
+  fn any_bit_clear(self, field: String, mask: Int) -> Filter {
+    self.with(field, "$bitsAnyClear", values.Int64(mask))
+  }
+
+  // ---------------------------------------------------------------- places (GeoJSON, with a 2dsphere index)
+
+  // From near to far, at most `meters` away: 0 for no limit.
+  fn near(self, field: String, longitude: Float, latitude: Float, meters: Float) -> Filter {
+    var d = Doc().with("$geometry", point(longitude, latitude))
+    if meters > 0.0 {
+      d.put("$maxDistance", meters)
+    }
+    self.with(field, "$nearSphere", values.Nested(d))
+  }
+
+  // Inside a circle, in no order.
+  fn around(self, field: String, longitude: Float, latitude: Float, meters: Float) -> Filter {
+    // (The server takes the radius as an angle; the Earth's is 6,378.1 km.)
+    let circle: List[Value] = [list_of([longitude, latitude]), values.Double(meters / 6_378_100.0)]
+    self.with(field, "$geoWithin", values.Nested(Doc().with("$centerSphere", circle)))
+  }
+
+  // Inside a shape in GeoJSON: {"type": "Polygon", "coordinates": [...]}
+  fn within(self, field: String, shape: Doc) -> Filter {
+    self.with(field, "$geoWithin", values.Nested(Doc().with("$geometry", shape)))
+  }
+
+  fn crosses(self, field: String, shape: Doc) -> Filter {
+    self.with(field, "$geoIntersects", values.Nested(Doc().with("$geometry", shape)))
+  }
+
+  // ---------------------------------------------------------------- filters together
+
+  // At least one of them is true.
+  fn either(self, filters: List[Filter]) -> Filter {
+    self.several("$or", filters)
+  }
+
+  // None of them is true.
+  fn neither(self, filters: List[Filter]) -> Filter {
+    self.several("$nor", filters)
+  }
+
+  // Both this and `other`.
+  fn also(self, other: Filter) -> Filter {
+    var f = other.wrong == "" ? self : self.refused(other.wrong)
+    f.conditions.append(other.conditions)
+    f
+  }
+
+  private fn several(self, operator: String, filters: List[Filter]) -> Filter {
+    if filters.len() == 0 {
+      return self.refused("either and neither take one filter or more")
+    }
+    var f = self
+    var all: List[Value] = []
+    for one in filters {
+      if one.wrong != "" {
+        f = f.refused(one.wrong)
+      }
+      all.push(values.Nested(one.built()))
+    }
+    f.with("", operator, values.Array(all))
+  }
+
+  // ---------------------------------------------------------------- anything else
+
+  // A condition with an operator that has no function here. The operator is
+  // your program's text; a document in `value` is obeyed as it is.
+  @code(operator)
+  fn with_operator(self, field: String, operator: String, value: Valued) -> Filter {
+    self.with(field, operator, value.to_bson())
+  }
+
+  // An expression ($expr) that compares fields of one document with each other.
+  fn expression(self, e: Doc) -> Filter {
+    self.with("", "$expr", values.Nested(e))
+  }
+
+  // ================================================================ as a document
+
+  // What the server gets.
+  fn doc(self) -> Doc! {
+    if self.wrong != "" {
+      return Invalid("mongodb: {self.wrong}")
+    }
+    self.built()
+  }
+
+  // (For a filter inside another: `wrong` was looked at.)
+  fn to_bson(self) -> Value {
+    values.Nested(self.built())
+  }
+
+  private fn built(self) -> Doc {
+    var d = Doc()
+    var more: List[Value] = []
+    for c in self.conditions {
+      if c.operator == "" {
+        // A whole filter that the program wrote.
+        match c.value {
+          Nested(given) -> {
+            if d.len() == 0 {
+              d = given
+            } else {
+              more.push(c.value)
+            }
+          }
+          _ -> {}
+        }
+      } else if c.field == "" {
+        if d.has(c.operator) {
+          more.push(values.Nested(Doc().with(c.operator, c.value)))
+        } else {
+          d.put(c.operator, c.value)
+        }
+      } else if not d.has(c.field) {
+        d.put(c.field, plain(c))
+      } else {
+        // Two conditions on one field: together when their operators differ.
+        match joined(d.get(c.field) ?? values.Null, c) {
+          some(both) -> d.put(c.field, both)
+          none -> more.push(values.Nested(Doc().with(c.field, plain(c))))
+        }
+      }
+    }
+    if more.len() > 0 {
+      match d.list("$and") {
+        some(old) -> {
+          var all = old
+          all.append(more)
+          d.put("$and", all)
+        }
+        none -> d.put("$and", more)
+      }
+    }
+    d
+  }
+}
+
+// A plain value stands alone; whatever the server could read as more than a
+// value goes under $eq.
+private fn plain(c: Condition) -> Value {
+  if c.operator == "$eq" {
+    match c.value {
+      Nested(_), Regex(_, _), Undefined -> {}
+      _ -> return c.value
+    }
+  }
+  if c.operator == "$regex" {
+    return c.value
+  }
+  values.Nested(Doc().with(c.operator, c.value))
+}
+
+private fn joined(old: Value, c: Condition) -> Value? {
+  match old {
+    Nested(d) -> {
+      if c.operator == "$regex" or d.has(c.operator) or d.len() == 0 or not d.names[0].starts_with("$") {
+        return none
+      }
+      values.Nested(d.with(c.operator, c.value))
+    }
+    _ -> none
+  }
+}
+
+private fn point(longitude: Float, latitude: Float) -> Doc {
+  Doc().with("type", "Point").with("coordinates", [longitude, latitude])
+}
+
+// A text whose signs mean themselves in a regular expression.
+fn escaped(text: String) -> String {
+  var out: List[Byte] = []
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let plain = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128 or b == 32
+    if b == 0 {
+      out.append("\\x00".to_bytes())
+    } else {
+      if not plain {
+        out.push(92)
+      }
+      out.push(b)
+    }
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+// ================================================================ the first one
+
+// Documents whose field is this value.
+fn equals(field: String, value: Valued) -> Filter {
+  Filter().equals(field, value)
+}
+
+// Every document; or the beginning of a filter: `mongodb.all().at_least("seats", 30)`.
+fn all() -> Filter {
+  Filter()
+}
+
+// Documents for which one of the filters is true.
+fn either(filters: List[Filter]) -> Filter {
+  Filter().either(filters)
+}
+
+/*
+  A filter as MongoDB's own language writes it, in JSON that your program wrote:
+
+    mongodb.filter('\{"seats": \{"$gte": 30}}')
+
+  Only for text of your program: values of people go to the functions above, or
+  after it: `mongodb.filter('...').equals("city", city)`.
+*/
+@code(json)
+fn filter(json: String) -> Filter! {
+  raw_filter(extended.read_doc(json)?)
+}
+
+// A document as a filter. Every operator in it is obeyed: never give it a
+// document that came from somebody else.
+fn raw_filter(d: Doc) -> Filter {
+  Filter([Condition("", "", values.Nested(d))])
+}

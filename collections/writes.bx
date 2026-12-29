@@ -1,0 +1,405 @@
+/*
+  collections/writes.bx: inserts, updates and deletes, sent in as few messages
+  as the server takes, and what came of them. An inner part of the mongodb
+  package.
+*/
+
+import bson.reading
+import bson.values.{Doc, Value}
+import bson.writing.{Out}
+import collections.finds.{Collation}
+import collections.places.{Place, command}
+import connection.messages.{Sequence}
+import connection.replies.{Reply, find_in, int_in, with_field}
+import documents.fields
+import running.jobs.{Answer, Job}
+import running.running
+
+// ================================================================ what came of them
+
+// One write that failed, in a group.
+type WriteError {
+  // Which one, counted from 0.
+  index: Int
+  code: Int
+  message: String
+
+  // The index in the way and its fields, for a duplicate.
+  key_index: String = ""
+  keys: List[String] = []
+}
+
+/*
+  What a group of writes did.
+
+    - `errors`: the writes that failed; only when it was asked to report them
+    - `concern`: why the write concern wasn't met, though the writes were done;
+      "" when it was. Also only when asked
+    - `answered`: false for writes that wait for no answer: nothing here is
+      known then
+*/
+type Written {
+  inserted: Int = 0
+  matched: Int = 0
+  modified: Int = 0
+  deleted: Int = 0
+  upserted: Int = 0
+
+  // The new ids: of the inserts in order, and of the updates that made a
+  // document, by their place in the group.
+  ids: List[Value] = []
+  upserts: Map[Int, Value] = {}
+  errors: List[WriteError] = []
+  concern: String = ""
+  answered: Bool = true
+}
+
+// What an update or a replacement did.
+type Updated {
+  // Documents that the filter fit, and those that really changed.
+  matched: Int = 0
+  modified: Int = 0
+
+  // The id of the document that was made because none fit (`upsert`).
+  upserted: Value? = none
+  answered: Bool = true
+}
+
+// ================================================================ the statements
+
+// One kind of write in one command.
+enum Kind {
+  Insert = "insert"
+  Update = "update"
+  Delete = "delete"
+}
+
+/*
+  Statements for one command, written one after the other. `ends[i]` is where
+  statement i ends, `places[i]` its place among all the writes.
+*/
+type Batch {
+  kind: Kind
+  docs: Out = Out()
+  ends: List[Int] = []
+  places: List[Int] = []
+
+  // One that may change many documents can't be sent twice.
+  many: Bool = false
+}
+
+// How a group of writes is done.
+type Manner {
+  ordered: Bool = true
+  skip_rules: Bool = false
+  report: Bool = false
+  variables: Doc = Doc()
+}
+
+// The sum so far, and the first failure as one that can be given.
+type Sum {
+  written: Written = Written()
+  first: Error? = none
+  concern: Error? = none
+}
+
+// The settings of one update.
+type UpdateOptions {
+  // Makes a document from the filter and the change when none fits.
+  upsert: Bool = false
+
+  // Which one, when several fit (MongoDB 8.0): the first in this order.
+  sort: Doc = Doc()
+  hint: Value? = none
+  collation: Collation? = none
+
+  // Values that expressions read as "$$name".
+  variables: Doc = Doc()
+
+  // Not checked against the rules of the collection.
+  skip_rules: Bool = false
+}
+
+type DeleteOptions {
+  hint: Value? = none
+  collation: Collation? = none
+  variables: Doc = Doc()
+}
+
+// One update as the server wants it.
+fn add_update(given: Out, filter: Doc, change: Value, items: List[Doc], many: Bool, o: UpdateOptions) -> Out {
+  var w = given
+  let at = w.open()
+  w.value("q", values.Nested(filter))
+  w.value("u", change)
+  w = update_rest(w, items, many, o)
+  w.close(at)
+  w
+}
+
+fn update_rest(given: Out, items: List[Doc], many: Bool, o: UpdateOptions) -> Out {
+  var w = given
+  if many {
+    w.bool("multi", true)
+  }
+  if o.upsert {
+    w.bool("upsert", true)
+  }
+  if items.len() > 0 {
+    w.value("arrayFilters", items.to_bson())
+  }
+  if o.sort.len() > 0 {
+    w.value("sort", values.Nested(o.sort))
+  }
+  match o.hint {
+    some(h) -> w.value("hint", h)
+    none -> {}
+  }
+  match o.collation {
+    some(c) -> w.value("collation", values.Nested(c.as_doc()))
+    none -> {}
+  }
+  w
+}
+
+fn add_delete(given: Out, filter: Doc, many: Bool, o: DeleteOptions) -> Out {
+  var w = given
+  let at = w.open()
+  w.value("q", values.Nested(filter))
+  w.int("limit", many ? 0 : 1)
+  match o.hint {
+    some(h) -> w.value("hint", h)
+    none -> {}
+  }
+  match o.collation {
+    some(c) -> w.value("collation", values.Nested(c.as_doc()))
+    none -> {}
+  }
+  w.close(at)
+  w
+}
+
+// A document that replaces another can't have operators in it.
+fn checked_replacement(bytes: List[Byte], from: Int) -> ! {
+  if from + 5 < bytes.len() and bytes[from + 5] == 36 {
+    return Invalid("mongodb: the fields of a whole document can't begin with $: to change some fields use `update`")
+  }
+}
+
+// ================================================================ sending
+
+// The most a server takes: documents in a command, bytes in a message and in a
+// document. Every server since MongoDB 3.6 says these.
+type Most {
+  count: Int = 100_000
+  message: Int = 48_000_000
+  document: Int = 16_777_216
+}
+
+fn most_of(place: Place) -> Most {
+  var m = Most()
+  for s in place.engine.cluster.topology().servers {
+    if s.has_data() {
+      m.count = s.max_batch < m.count ? s.max_batch : m.count
+      m.message = s.max_message < m.message ? s.max_message : m.message
+      m.document = s.max_document < m.document ? s.max_document : m.document
+    }
+  }
+  m
+}
+
+// Whether nobody answers these writes.
+fn is_silent(place: Place) -> Bool {
+  match place.session {
+    some(s) -> if s.in_transaction() {
+      return false
+    }
+    none -> {}
+  }
+  not place.write.answered()
+}
+
+// Sends the statements of a batch, in several messages when there are many, and
+// adds what came of them.
+fn send(place: Place, b: Batch, manner: Manner, given: Sum) -> Sum! {
+  var sum = given
+  if b.docs.wrong != "" {
+    return Invalid("mongodb: {b.docs.wrong}")
+  }
+  let m = most_of(place)
+  let n = b.ends.len()
+  var first = 0
+  var from = 0
+  while first < n {
+    var last = first
+    while last < n and last - first < m.count {
+      let size = b.ends[last] - (last == 0 ? 0 : b.ends[last - 1])
+      if size > m.document + 16_384 {
+        return counted(Invalid("mongodb: a document has {size} bytes, and the server takes {m.document} at most", {"index": "{b.places[last]}"}), sum.written)
+      }
+      if b.ends[last] - from > m.message - 16_384 and last > first {
+        break
+      }
+      last += 1
+    }
+
+    let end = b.ends[last - 1]
+    let whole = first == 0 and last == n
+    let docs = whole ? b.docs.bytes : b.docs.bytes.slice(from, end)
+    let r = run_batch(place, b, docs, manner) catch e { return counted(e, sum.written) }
+    if is_silent(place) {
+      sum.written.answered = false
+    } else {
+      sum = added(sum, r, b, first, last - first)?
+    }
+    if sum.written.errors.len() > 0 and manner.ordered {
+      return sum
+    }
+    first = last
+    from = end
+  }
+  sum
+}
+
+// A failure that also says what was done before it.
+fn counted(e: Error, w: Written) -> Error {
+  var out = e
+  for pair in [["inserted", "{w.inserted}"], ["matched", "{w.matched}"], ["modified", "{w.modified}"], ["deleted", "{w.deleted}"], ["upserted", "{w.upserted}"]] {
+    if pair[1] != "0" {
+      out = with_field(out, pair[0], pair[1])
+    }
+  }
+  out
+}
+
+// The result, or the failure that it is when nobody asked for a report.
+fn finished(sum: Sum, count: Int, report: Bool) -> Written! {
+  if report {
+    return sum.written
+  }
+  match sum.first {
+    some(e) -> {
+      let failures = sum.written.errors.len()
+      if count == 1 {
+        return e
+      }
+      let first = sum.written.errors[0]
+      let what = "{failures} of {count} writes failed: the first is number {first.index} (from 0)"
+      let why = e.message.replace("mongodb: ", "")
+      let whole = with_field(replies.made(e.kind, "mongodb: {what}: {why}", e.fields), "failures", "{failures}")
+      return counted(with_field(whole, "at", "{first.index}"), sum.written)
+    }
+    none -> {}
+  }
+  match sum.concern {
+    some(e) -> return counted(with_field(e, "written", "yes"), sum.written)
+    none -> {}
+  }
+  sum.written
+}
+
+private fn run_batch(place: Place, b: Batch, docs: List[Byte], manner: Manner) -> Answer! {
+  var w = command(b.kind.text(), place.collection)
+  if not manner.ordered {
+    w.bool("ordered", false)
+  }
+  if manner.skip_rules and b.kind != Delete {
+    w.bool("bypassDocumentValidation", true)
+  }
+  if manner.variables.len() > 0 {
+    w.value("let", values.Nested(manner.variables))
+  }
+  let name = match b.kind {
+    Insert -> "documents"
+    Update -> "updates"
+    Delete -> "deletes"
+  }
+  var job = place.writing(b.kind.text(), w)?
+  job.more = [Sequence(name, docs)]
+  job.retry = not b.many
+  place.engine.run(job)?
+}
+
+// What one answer adds to the sum.
+private fn added(given: Sum, a: Answer, b: Batch, first: Int, count: Int) -> Sum! {
+  var sum = given
+  let r = a.reply
+  let n = r.int("n") ?? 0
+  match b.kind {
+    Insert -> sum.written.inserted += n
+    Delete -> sum.written.deleted += n
+    Update -> {
+      var made = 0
+      match r.spot("upserted") {
+        some(s) -> for one in fields.items(s, "upserted") {
+          let id = find_in(one, "_id") ?? one
+          let i = int_in(one, "index") ?? 0
+          sum.written.upserts[i >= 0 and i < count ? b.places[first + i] : i] = fields.value(id, "_id")
+          made += 1
+        }
+        none -> {}
+      }
+      sum.written.upserted += made
+      sum.written.matched += n - made
+      sum.written.modified += r.int("nModified") ?? 0
+    }
+  }
+  match r.spot("writeErrors") {
+    some(s) -> for one in fields.items(s, "writeErrors") {
+      let i = int_in(one, "index") ?? 0
+      sum.written.errors.push(an_error(one, i >= 0 and i < count ? b.places[first + i] : i))
+      match sum.first {
+        some(_) -> {}
+        none -> sum.first = replies.raised(one, a.address)
+      }
+    }
+    none -> {}
+  }
+  match r.spot("writeConcernError") {
+    some(s) -> {
+      let e = replies.raised(s, a.address)
+      sum.concern = e
+      sum.written.concern = e.fields["message"] ?? ""
+    }
+    none -> {}
+  }
+  sum
+}
+
+fn an_error(d: fields.Spot, index: Int) -> WriteError {
+  let e = replies.raised(d, "")
+  let keys = e.fields["keys"] ?? ""
+  WriteError(
+    index: index,
+    code: int_in(d, "code") ?? 0,
+    message: e.fields["message"] ?? "",
+    key_index: e.fields["index"] ?? "",
+    keys: keys == "" ? [] : keys.split(","),
+  )
+}
+
+
+// The ids of the documents that were written to insert.
+fn ids_of(w: Out) -> List[Value] {
+  let b = w.bytes.to_bytes()
+  var out: List[Value] = []
+  for at in w.ids {
+    if at < 0 {
+      out.push(values.Null)
+    } else {
+      let s = fields.spot(b, at, 3, b.len()) catch _ { fields.Spot(b, reading.NULL, 0, 0) }
+      out.push(fields.value(s, "_id") catch _ { values.Null })
+    }
+  }
+  out
+}
+
+// Runs a command that changes something; a write concern that wasn't met is a
+// failure.
+fn met(place: Place, job: Job) -> Reply! {
+  let a = place.engine.run(job)?
+  match a.reply.spot("writeConcernError") {
+    some(s) -> return with_field(replies.raised(s, a.address), "written", "yes")
+    none -> a.reply
+  }
+}

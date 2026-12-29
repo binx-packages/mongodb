@@ -1,0 +1,139 @@
+/*
+  asking/expressions.bx: values that the server works out: the field of a
+  document, a number of your program, or something made of both. An inner part
+  of the mongodb package: use `import mongodb`.
+
+  In a pipeline the server reads a text that begins with "$" as the name of a
+  field. So a value of yours goes in with `literal`, and is never read that way.
+*/
+
+import bson.extended
+import bson.values.{Doc, Value, Valued}
+
+// What a pipeline puts in a field, or adds up.
+type Expression {
+  private value: Value = values.Null
+  private wrong: String = ""
+
+  fn plus(self, other: Expression) -> Expression {
+    self.two("$add", other)
+  }
+
+  fn minus(self, other: Expression) -> Expression {
+    self.two("$subtract", other)
+  }
+
+  fn times(self, other: Expression) -> Expression {
+    self.two("$multiply", other)
+  }
+
+  fn divided_by(self, other: Expression) -> Expression {
+    self.two("$divide", other)
+  }
+
+  // Another value when this one is null or isn't there.
+  fn or_else(self, other: Expression) -> Expression {
+    self.two("$ifNull", other)
+  }
+
+  // A date's part: "2027-03" with "%Y-%m", in a time zone like
+  // "America/Montreal".
+  fn date_text(self, format: String, zone: String) -> Expression {
+    let d = Doc().with("date", self.value).with("format", literal(format).value).with("timezone", literal(zone).value)
+    Expression(values.Nested(Doc().with("$dateToString", d)), self.wrong)
+  }
+
+  private fn two(self, operator: String, other: Expression) -> Expression {
+    let both: List[Value] = [self.value, other.value]
+    Expression(values.Nested(Doc().with(operator, both)), self.wrong ?: other.wrong)
+  }
+
+  // What the server gets.
+  fn to_value(self) -> Value! {
+    if self.wrong != "" {
+      return Invalid("mongodb: {self.wrong}")
+    }
+    self.value
+  }
+}
+
+// The value of a field of the document: "seats", "address.city".
+fn field(name: String) -> Expression {
+  if name == "" or name.starts_with("$") {
+    return Expression(values.Null, "a field's name isn't empty and doesn't begin with $: \"{name}\"")
+  }
+  Expression(values.Text("$" + name))
+}
+
+// A value of your program, whatever is in it.
+fn literal(value: Valued) -> Expression {
+  let v = value.to_bson()
+  match v {
+    Double(_), Int32(_), Int64(_), Exact(_), Bool(_), Moment(_), Oid(_), Null -> Expression(v)
+    _ -> Expression(values.Nested(Doc().with("$literal", v)))
+  }
+}
+
+/*
+  An expression in MongoDB's own language, in JSON that your program wrote:
+
+    mongodb.expression('\{"$cond": ["$open", "yes", "no"]}')
+*/
+@code(json)
+fn expression(json: String) -> Expression! {
+  Expression(values.Nested(extended.read_doc(json)?))
+}
+
+// ================================================================ totals of a group
+
+// One field of what `group` gives.
+type Total {
+  name: String
+  operator: String
+  of: Expression
+}
+
+fn sum(name: String, of: Expression) -> Total {
+  Total(name, "$sum", of)
+}
+
+// How many documents.
+fn how_many(name: String) -> Total {
+  Total(name, "$sum", Expression(values.Int32(1)))
+}
+
+fn average(name: String, of: Expression) -> Total {
+  Total(name, "$avg", of)
+}
+
+fn lowest(name: String, of: Expression) -> Total {
+  Total(name, "$min", of)
+}
+
+fn highest(name: String, of: Expression) -> Total {
+  Total(name, "$max", of)
+}
+
+// The value of the group's first document, or its last: sort them before.
+fn first_of(name: String, of: Expression) -> Total {
+  Total(name, "$first", of)
+}
+
+fn last_of(name: String, of: Expression) -> Total {
+  Total(name, "$last", of)
+}
+
+// A list with the value of each document, and one without repeated values.
+fn collected(name: String, of: Expression) -> Total {
+  Total(name, "$push", of)
+}
+
+fn collected_once(name: String, of: Expression) -> Total {
+  Total(name, "$addToSet", of)
+}
+
+// A total with an operator that has no function here ("$stdDevPop").
+@code(operator)
+fn total(name: String, operator: String, of: Expression) -> Total {
+  Total(name, operator, of)
+}

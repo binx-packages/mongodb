@@ -67,8 +67,12 @@ fn open(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
 
 // A login that failed is marked: the connections to the server are fine, and
 // nobody should try again by himself.
-private fn told(e: Error) -> Error {
-  with_field(e, "login", "yes")
+private fn told(e: Error, s: Settings) -> Error {
+  let marked = with_field(e, "login", "yes")
+  match e.kind {
+    Unauthorized -> replies.made(e.kind, "{e.message} (users are looked for in the database \"{s.auth_source}\": `authSource` names another)", marked.fields)
+    _ -> marked
+  }
 }
 
 private fn login(wire: Wire, met: Met, scram: Scram, s: Settings, ring: Keyring, deadline: Int) -> ! {

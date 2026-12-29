@@ -1,0 +1,337 @@
+/*
+  asking/updates.bx: what changes in a document. An inner part of the mongodb
+  package: use `import mongodb`.
+*/
+
+import asking.filters.{Filter}
+import asking.pipelines.{Pipeline}
+import bson.extended
+import bson.values.{Doc, Value, Valued}
+
+/*
+  How new items go into a list, for `push_with`.
+
+    - `at`: before this position; none puts them at the end
+    - `keep`: how many items stay after it: 10 keeps the first ten, -10 the last
+    - `sort_by`: the list is put in order by this field of its items, or by the
+      items themselves with "."; "" leaves the order
+    - `down`: from the largest to the smallest
+*/
+type PushOptions {
+  at: Int? = none
+  keep: Int? = none
+  sort_by: String = ""
+  down: Bool = false
+}
+
+private type Step {
+  operator: String
+  field: String
+  value: Value
+}
+
+/*
+  Changes to make together. Each function gives a new Change with one more:
+
+    mongodb.set("city", "Laval").add("visits", 1).push("tags", "patio")
+
+  Texts and documents are stored as they are: nothing in a value is obeyed.
+  "address.city" is a field inside a document, "lines.0.item" one of a list's
+  first item, "lines.$.item" of the item that the filter found, and
+  "lines.$[big].item" of the items that `only_items("big", ...)` describes.
+*/
+type Change {
+  private steps: List[Step] = []
+  private items: List[Doc] = []
+
+  // Steps of a pipeline, for a change that's worked out from the document.
+  private stages: List[Doc] = []
+  private wrong: String = ""
+
+  private fn with(self, operator: String, field: String, value: Value) -> Change {
+    var c = self
+    if c.wrong == "" and (field == "" or field.starts_with("$")) {
+      c.wrong = "a field to change needs a name that doesn't begin with $: \"{field}\""
+    }
+    for s in self.steps {
+      if s.field == field and c.wrong == "" {
+        c.wrong = "\"{field}\" is changed twice"
+      }
+    }
+    c.steps.push(Step(operator, field, value))
+    c
+  }
+
+  private fn refused(self, why: String) -> Change {
+    var c = self
+    if c.wrong == "" {
+      c.wrong = why
+    }
+    c
+  }
+
+  // ---------------------------------------------------------------- one value
+
+  fn set(self, field: String, value: Valued) -> Change {
+    self.with("$set", field, value.to_bson())
+  }
+
+  // Every field of a document: `set_all(visit.to_doc())`.
+  fn set_all(self, fields: Doc) -> Change {
+    var c = self
+    for i in 0..fields.names.len() {
+      c = c.with("$set", fields.names[i], fields.values[i])
+    }
+    c
+  }
+
+  // Only when the document is made by this very change (`upsert`).
+  fn set_when_new(self, field: String, value: Valued) -> Change {
+    self.with("$setOnInsert", field, value.to_bson())
+  }
+
+  // The field goes away.
+  fn unset(self, field: String) -> Change {
+    self.with("$unset", field, values.Text(""))
+  }
+
+  fn rename(self, field: String, to: String) -> Change {
+    let c = to == "" or to.starts_with("$") ? self.refused("a field can't be renamed to \"{to}\"") : self
+    c.with("$rename", field, values.Text(to))
+  }
+
+  // More, or less with a negative number.
+  fn add(self, field: String, amount: Valued) -> Change {
+    self.with("$inc", field, amount.to_bson())
+  }
+
+  fn multiply(self, field: String, by: Valued) -> Change {
+    self.with("$mul", field, by.to_bson())
+  }
+
+  // This value, if the one that's there is larger.
+  fn at_most(self, field: String, value: Valued) -> Change {
+    self.with("$min", field, value.to_bson())
+  }
+
+  // This value, if the one that's there is smaller.
+  fn at_least(self, field: String, value: Valued) -> Change {
+    self.with("$max", field, value.to_bson())
+  }
+
+  // The server's date and time.
+  fn set_now(self, field: String) -> Change {
+    self.with("$currentDate", field, values.Bool(true))
+  }
+
+  // The bits of a whole number, with those of `mask`.
+  fn bits_and(self, field: String, mask: Int) -> Change {
+    self.with("$bit", field, values.Nested(Doc().with("and", mask)))
+  }
+
+  fn bits_or(self, field: String, mask: Int) -> Change {
+    self.with("$bit", field, values.Nested(Doc().with("or", mask)))
+  }
+
+  fn bits_xor(self, field: String, mask: Int) -> Change {
+    self.with("$bit", field, values.Nested(Doc().with("xor", mask)))
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  // One more item at the end.
+  fn push(self, field: String, item: Valued) -> Change {
+    self.with("$push", field, each([item.to_bson()]))
+  }
+
+  // Every item of a list.
+  fn push_all(self, field: String, items: Valued) -> Change {
+    self.push_with(field, items, PushOptions())
+  }
+
+  fn push_with(self, field: String, items: Valued, o: PushOptions) -> Change {
+    var d = Doc()
+    match items.to_bson() {
+      Array(many) -> d.put("$each", many)
+      _ -> return self.refused("{field}: push_all and push_with take a list")
+    }
+    match o.at {
+      some(n) -> d.put("$position", n)
+      none -> {}
+    }
+    match o.keep {
+      some(n) -> d.put("$slice", n)
+      none -> {}
+    }
+    let way = o.down ? -1 : 1
+    if o.sort_by == "." {
+      d.put("$sort", way)
+    } else if o.sort_by != "" {
+      d.put("$sort", Doc().with(o.sort_by, way))
+    }
+    self.with("$push", field, values.Nested(d))
+  }
+
+  // One more item, unless the list has it.
+  fn push_new(self, field: String, item: Valued) -> Change {
+    self.with("$addToSet", field, each([item.to_bson()]))
+  }
+
+  // Every item of a list that isn't there yet.
+  fn push_all_new(self, field: String, items: Valued) -> Change {
+    match items.to_bson() {
+      Array(many) -> self.with("$addToSet", field, each(many))
+      _ -> self.refused("{field}: push_all_new takes a list")
+    }
+  }
+
+  fn drop_first(self, field: String) -> Change {
+    self.with("$pop", field, values.Int32(-1))
+  }
+
+  fn drop_last(self, field: String) -> Change {
+    self.with("$pop", field, values.Int32(1))
+  }
+
+  // Every item that is this value.
+  fn pull(self, field: String, item: Valued) -> Change {
+    self.with("$pullAll", field, values.Array([item.to_bson()]))
+  }
+
+  // Every item that is one of these.
+  fn pull_all(self, field: String, items: Valued) -> Change {
+    match items.to_bson() {
+      Array(_) -> self.with("$pullAll", field, items.to_bson())
+      _ -> self.refused("{field}: pull_all takes a list")
+    }
+  }
+
+  // Every item, a document, that the filter fits:
+  // `pull_where("lines", mongodb.at_least("cents", 500))`.
+  fn pull_where(self, field: String, filter: Filter) -> Change {
+    let d = filter.doc() catch e { return self.refused(short(e)) }
+    self.with("$pull", field, values.Nested(d))
+  }
+
+  // Which items "lines.$[big]" means. The filter's fields begin with the
+  // name: `only_items("big", mongodb.at_least("big.cents", 500))`.
+  fn only_items(self, name: String, filter: Filter) -> Change {
+    let d = filter.doc() catch e { return self.refused(short(e)) }
+    for field in d.names {
+      if field != name and not field.starts_with(name + ".") and not field.starts_with("$") {
+        return self.refused("the fields of only_items(\"{name}\") begin with \"{name}.\": {field}")
+      }
+    }
+    var c = self
+    c.items.push(d)
+    c
+  }
+
+  // ---------------------------------------------------------------- anything else
+
+  // An operator that has no function here. A document in `value` is obeyed as
+  // it is.
+  @code(operator)
+  fn with_operator(self, operator: String, field: String, value: Valued) -> Change {
+    self.with(operator, field, value.to_bson())
+  }
+
+  // ================================================================ as documents
+
+  // What the server gets: a document, or the list of a pipeline.
+  fn to_value(self) -> Value! {
+    if self.stages.len() > 0 {
+      if self.steps.len() > 0 {
+        return Invalid("mongodb: a computed change is all in its pipeline")
+      }
+      return self.stages.to_bson()
+    }
+    values.Nested(self.doc()?)
+  }
+
+  fn doc(self) -> Doc! {
+    if self.wrong != "" {
+      return Invalid("mongodb: {self.wrong}")
+    }
+    if self.steps.len() == 0 {
+      return Invalid("mongodb: there's nothing to change")
+    }
+    var d = Doc()
+    for s in self.steps {
+      if s.operator == "" {
+        match s.value {
+          Nested(given) -> d = given
+          _ -> {}
+        }
+      } else {
+        d.put(s.operator, (d.doc(s.operator) ?? Doc()).with(s.field, s.value))
+      }
+    }
+    d
+  }
+
+  // The filters of `only_items`.
+  fn item_filters(self) -> List[Doc] {
+    self.items
+  }
+}
+
+private fn each(items: List[Value]) -> Value {
+  values.Nested(Doc().with("$each", items))
+}
+
+private fn short(e: Error) -> String {
+  e.message.replace("mongodb: ", "")
+}
+
+// ================================================================ the first one
+
+// The first of some changes.
+fn set(field: String, value: Valued) -> Change {
+  Change().set(field, value)
+}
+
+// No change yet: `mongodb.change().add("visits", 1)`.
+fn change() -> Change {
+  Change()
+}
+
+/*
+  A change that the server works out from the document itself, with the steps
+  `put`, `only`, `without` and `replace_with` of a pipeline:
+
+    mongodb.computed(mongodb.pipeline()
+      .put("total", mongodb.field("price").times(mongodb.field("count"))))
+*/
+fn computed(steps: Pipeline) -> Change! {
+  let all = steps.docs()?
+  if all.len() == 0 {
+    return Invalid("mongodb: there's nothing to change")
+  }
+  Change([], [], all)
+}
+
+/*
+  Changes as MongoDB's own language writes them, in JSON that your program
+  wrote:
+
+    mongodb.change_from('\{"$inc": \{"visits": 1}}')
+*/
+@code(json)
+fn change_from(json: String) -> Change! {
+  raw_change(extended.read_doc(json)?)
+}
+
+// A document of operators as changes. It's obeyed: never give it one that came
+// from somebody else.
+fn raw_change(d: Doc) -> Change! {
+  if d.len() == 0 {
+    return Invalid("mongodb: there's nothing to change")
+  }
+  for name in d.names {
+    if not name.starts_with("$") {
+      return Invalid("mongodb: \"{name}\" isn't an operator: to change a field use `set`, and `replace` for a whole document")
+    }
+  }
+  Change([Step("", "", values.Nested(d))])
+}

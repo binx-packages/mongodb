@@ -8,7 +8,9 @@ import crypto
 import shared
 import time
 import bson.bits.{no_bytes}
+import bson.reading.{decode}
 import bson.values.{Doc, Value}
+import connection.links.{after}
 import connection.options.{ReadLevel, ReadPreference, WriteConcern}
 import connection.wires.{Wire}
 import topology.clusters.{Cluster}
@@ -52,6 +54,27 @@ type Engine {
         none -> return new_session()
       }
     }
+  }
+
+  // Tells a server that the sessions nobody uses are over.
+  fn end_sessions(self) {
+    var ids: List[Value] = []
+    while ids.len() < 10_000 {
+      match self.free.receive_within(0).value() {
+        some(s) -> ids.push(values.Nested(decode(s.id) catch _ { Doc() }))
+        none -> break
+      }
+    }
+    if ids.len() == 0 {
+      return
+    }
+    let pool = self.cluster.choose(false, ReadPreference("primaryPreferred"), [], after(1)) catch _ { return }
+    let wire = pool.check_out(after(1_000)) catch _ { return }
+    let _ = wire.run("admin", Doc().with("endSessions", ids), after(1_000)) catch _ {
+      pool.check_in(wire, "error")
+      return
+    }
+    pool.check_in(wire, "")
   }
 
   // (One that a lost connection may have left busy isn't used again.)
@@ -221,6 +244,17 @@ type Session {
 
   fn pin(self, p: Pin) {
     self.pins.send(p)
+  }
+
+  fn leave(self) {
+    self.unpin()
+    self.change(
+      fn(s) {
+        var now = s
+        now.stage = NoTransaction
+        now
+      },
+    )
   }
 
   fn unpin(self) {

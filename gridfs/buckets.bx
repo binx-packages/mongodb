@@ -1,0 +1,487 @@
+/*
+  gridfs/buckets.bx: files of any size, kept in two collections: one says what
+  each file is, the other has its bytes in pieces (GridFS). An inner part of the
+  mongodb package: use `import mongodb`.
+*/
+
+import time
+import asking.filters.{Filter, equals}
+import asking.updates.{set}
+import bson.bits.{no_bytes}
+import bson.ids
+import bson.reading.{decode_at}
+import bson.values.{Doc, Value, Valued}
+import bson.writing.{Out}
+import collections.collections.{Collection}
+import collections.cursors.{Cursor}
+import collections.databases.{Database}
+import collections.finds.{Find}
+import collections.indexes.{Index}
+import collections.places.{Form}
+import collections.writes.{is_silent}
+import connection.options.{ReadPreference}
+import connection.replies.{find_in, int_in}
+import documents.fields
+
+/*
+  The settings of a bucket.
+
+    - `name`: its collections are "fs.files" and "fs.chunks" with "fs"
+    - `chunk_bytes`: the size of the pieces of new files: 255 KiB
+*/
+type BucketOptions {
+  name: String = "fs"
+  chunk_bytes: Int = 261_120
+}
+
+/*
+  How one file is kept.
+
+    - `id`: its `_id`; a new ObjectId without one
+    - `metadata`: anything to remember with it
+    - `chunk_bytes`: the size of its pieces; 0 for the bucket's
+*/
+type FileOptions {
+  id: Value? = none
+  metadata: Doc? = none
+  chunk_bytes: Int = 0
+}
+
+// What a file is, without its bytes.
+type StoredFile {
+  id: Value = values.Null
+  name: String = ""
+  length: Int = 0
+  chunk_bytes: Int = 0
+  uploaded: time.Time? = none
+  metadata: Doc = Doc()
+
+  // Everything that's kept about it.
+  all: Doc = Doc()
+}
+
+private type Chunk {
+  file: Value
+  number: Int
+  data: Bytes
+}
+
+private fn write_chunk(c: Chunk, given: Out) -> Out {
+  var w = given
+  w.fresh = false
+  let at = w.open()
+  w.new_id()
+  w.value("files_id", c.file)
+  w.int("n", c.number)
+  w.binary("data", c.data, 0)
+  w.close(at)
+  w
+}
+
+private fn read_chunk(b: Bytes, at: Int) -> Chunk! {
+  let d = fields.whole(b, at)
+  let n = int_in(d, "n") ?? -1
+  match find_in(d, "data") {
+    some(s) -> Chunk(values.Null, n, fields.bytes(s, "data"))
+    none -> return fields.missing("data")
+  }
+}
+
+private fn write_file(f: StoredFile, given: Out) -> Out {
+  var w = given
+  let fresh = w.fresh
+  w.fresh = false
+  let at = w.open()
+  w.noted_id(fresh)
+  w.fields(f.all)
+  w.close(at)
+  w
+}
+
+private fn read_file(b: Bytes, at: Int) -> StoredFile! {
+  let d = decode_at(b, at, reading.Limits())
+  StoredFile(
+    d.get("_id") ?? values.Null,
+    d.string("filename") ?? "",
+    d.int("length") ?? 0,
+    d.int("chunkSize") ?? 0,
+    d.time("uploadDate"),
+    d.doc("metadata") ?? Doc(),
+    d,
+  )
+}
+
+/*
+  Files of any size:
+
+    let files = shop.files()
+    let id = files.upload("menu.pdf", data)
+    let back = files.download(id)
+
+  Several files can have one name: they're its revisions, from the oldest.
+*/
+type Bucket {
+  database: Database
+  options: BucketOptions
+
+  private fn files(self) -> Collection[StoredFile] {
+    self.database.collection_of(self.options.name + ".files", Form(write_file, read_file))
+  }
+
+  private fn chunks(self) -> Collection[Chunk] {
+    self.database.collection_of(self.options.name + ".chunks", Form(write_chunk, read_chunk))
+  }
+
+  // ================================================================ keeping
+
+  // Keeps a file, and gives its id.
+  fn upload(self, name: String, data: Bytes) -> Value! {
+    self.upload_with(name, data, FileOptions())?
+  }
+
+  fn upload_with(self, name: String, data: Bytes, o: FileOptions) -> Value! {
+    var up = self.open_upload(name, o)?
+    up.write(data)?
+    up.finish()?
+  }
+
+  // A file that arrives in parts: `write` each one, then `finish`.
+  fn open_upload(self, name: String, o: FileOptions) -> Upload! {
+    let size = o.chunk_bytes > 0 ? o.chunk_bytes : self.options.chunk_bytes
+    if size < 1 or size > 16_000_000 {
+      return Invalid("mongodb: the pieces of a file have 1 to 16,000,000 bytes, not {size}")
+    }
+    self.ready()?
+    Upload(self.files(), self.chunks(), o.id ?? ids.new_id().to_bson(), name, size, o.metadata)
+  }
+
+  // The two indexes that make reading fast, before the very first file.
+  private fn ready(self) -> ! {
+    let files = self.files().prefers(ReadPreference())
+    match files.find(Filter()).only(["_id"]).first()? {
+      some(_) -> return
+      none -> {}
+    }
+    needed(files, Doc().with("filename", 1).with("uploadDate", 1), false)?
+    needed(self.chunks(), Doc().with("files_id", 1).with("n", 1), true)?
+  }
+
+  // ================================================================ reading
+
+  // A whole file. NotFound when there's no such id.
+  fn download(self, id: Valued) -> Bytes! {
+    var d = self.open_download(id)?
+    d.all()?
+  }
+
+  // A whole file by its name: -1 is the newest revision, -2 the one before it,
+  // 0 the first one, 1 the second.
+  fn download_named(self, name: String, revision: Int) -> Bytes! {
+    var d = self.open_named(name, revision)?
+    d.all()?
+  }
+
+  // Piece by piece, for a file that's too big for the memory.
+  fn open_download(self, id: Valued) -> Download! {
+    self.reading(self.file(id)?, 0, -1)?
+  }
+
+  // Only the bytes from `from`, up to `to` (not itself; -1 for the end).
+  fn open_part(self, id: Valued, from: Int, to: Int) -> Download! {
+    self.reading(self.file(id)?, from, to)?
+  }
+
+  fn open_named(self, name: String, revision: Int) -> Download! {
+    var q = self.files().find(equals("filename", name))
+    if revision < 0 {
+      q = q.sort_down("uploadDate").skip(-revision - 1)
+    } else {
+      q = q.sort("uploadDate").skip(revision)
+    }
+    match q.first()? {
+      some(f) -> self.reading(f, 0, -1)?
+      none -> NotFound("mongodb: {self.options.name} has no revision {revision} of the file \"{name}\"")
+    }
+  }
+
+  private fn reading(self, f: StoredFile, from: Int, to: Int) -> Download! {
+    let end = to < 0 ? f.length : to
+    if from < 0 or from > end or end > f.length {
+      return Invalid("mongodb: the bytes {from} to {end} aren't all in a file of {f.length}")
+    }
+    if f.length > 0 and f.chunk_bytes < 1 {
+      return Failed("mongodb: the file \"{f.name}\" doesn't say how big its pieces are")
+    }
+    if from == end {
+      return Download(f)
+    }
+    let first = from / f.chunk_bytes
+    var filter = equals("files_id", f.id)
+    if first > 0 {
+      filter = filter.at_least("n", first)
+    }
+    if end < f.length {
+      filter = filter.at_most("n", (end - 1) / f.chunk_bytes)
+    }
+    let c = self.chunks().find(filter).sort("n").cursor()?
+    Download(f, c, first, from - first * f.chunk_bytes, end - from)
+  }
+
+  // What a file is. NotFound when there's no such id.
+  fn file(self, id: Valued) -> StoredFile! {
+    match self.files().find(equals("_id", id)).first()? {
+      some(f) -> f
+      none -> NotFound("mongodb: {self.options.name} has no file {id.to_bson().text()}")
+    }
+  }
+
+  // The files that a filter fits: its fields are "filename", "length",
+  // "uploadDate" and "metadata.something".
+  fn find(self, filter: Filter) -> Find[StoredFile] {
+    self.files().find(filter)
+  }
+
+  // ================================================================ changing
+
+  fn rename(self, id: Valued, name: String) -> ! {
+    let done = self.files().update(equals("_id", id), set("filename", name))?
+    if done.answered and done.matched == 0 {
+      return NotFound("mongodb: {self.options.name} has no file {id.to_bson().text()}")
+    }
+  }
+
+  // Every revision of a name.
+  fn rename_all(self, name: String, to: String) -> ! {
+    let done = self.files().update_all(equals("filename", name), set("filename", to))?
+    if done.answered and done.matched == 0 {
+      return NotFound("mongodb: {self.options.name} has no file \"{name}\"")
+    }
+  }
+
+  fn delete(self, id: Valued) -> ! {
+    let gone = self.files().delete(equals("_id", id))?
+    let _ = self.chunks().delete_all(equals("files_id", id))?
+    if gone == 0 and not is_silent(self.database.place) {
+      return NotFound("mongodb: {self.options.name} has no file {id.to_bson().text()}")
+    }
+  }
+
+  // Every revision of a name.
+  fn delete_named(self, name: String) -> ! {
+    var all: List[Value] = []
+    for f in self.files().find(equals("filename", name)).only(["_id"]).all()? {
+      all.push(f.id)
+    }
+    if all.len() == 0 {
+      return NotFound("mongodb: {self.options.name} has no file \"{name}\"")
+    }
+    let _ = self.files().delete_all(Filter().one_of("_id", all))?
+    let _ = self.chunks().delete_all(Filter().one_of("files_id", all))?
+  }
+
+  // Deletes the bucket with every file.
+  fn drop(self) -> ! {
+    self.files().drop()?
+    self.chunks().drop()?
+  }
+}
+
+private fn needed[T](c: Collection[T], keys: Doc, unique: Bool) -> ! {
+  for i in c.indexes()? {
+    if same_keys(i.keys, keys) {
+      return
+    }
+  }
+  let _ = c.create_index(Index(keys, unique: unique))?
+}
+
+// (A shell keeps them as 1.0.)
+private fn same_keys(a: Doc, b: Doc) -> Bool {
+  if a.names != b.names {
+    return false
+  }
+  for name in a.names {
+    if (a.int(name) ?? 0) != (b.int(name) ?? 0) {
+      return false
+    }
+  }
+  true
+}
+
+// ================================================================ a file on its way in
+
+// A file that is being kept. Nobody sees it before `finish`.
+type Upload {
+  private files: Collection[StoredFile]
+  private chunks: Collection[Chunk]
+  id: Value
+  name: String
+  private chunk_bytes: Int
+  private metadata: Doc?
+
+  // Bytes that aren't a whole piece yet.
+  private rest: List[Byte] = []
+  private number: Int = 0
+  private length: Int = 0
+  private over: Bool = false
+
+  // The next bytes, as many as there are.
+  var fn write(self, data: Bytes) -> ! {
+    if self.over {
+      return Invalid("mongodb: the file \"{self.name}\" is finished")
+    }
+    self.length += data.len()
+    var ready: List[Chunk] = []
+    var from = 0
+    var held = 0
+
+    // What was left over goes with the beginning of this.
+    if self.rest.len() > 0 {
+      let need = self.chunk_bytes - self.rest.len()
+      from = need < data.len() ? need : data.len()
+      self.rest.append(data.slice(0, from))
+      if self.rest.len() == self.chunk_bytes {
+        ready.push(Chunk(self.id, self.number, self.rest.to_bytes()))
+        self.number += 1
+        self.rest = []
+      }
+    }
+    while data.len() - from >= self.chunk_bytes {
+      ready.push(Chunk(self.id, self.number, data.slice(from, from + self.chunk_bytes)))
+      self.number += 1
+      from += self.chunk_bytes
+      held += self.chunk_bytes
+      if held >= 16_000_000 {
+        self.send(ready)?
+        ready = []
+        held = 0
+      }
+    }
+    if from < data.len() {
+      self.rest.append(data.slice(from, data.len()))
+    }
+    if ready.len() > 0 {
+      self.send(ready)?
+    }
+  }
+
+  private var fn send(self, ready: List[Chunk]) -> ! {
+    let _ = self.chunks.insert_all(ready) catch e {
+      self.over = true
+      return e
+    }
+  }
+
+  // Keeps the last bytes and what the file is. Gives its id.
+  var fn finish(self) -> Value! {
+    if self.over {
+      return Invalid("mongodb: the file \"{self.name}\" is finished")
+    }
+    if self.rest.len() > 0 {
+      let last = [Chunk(self.id, self.number, self.rest.to_bytes())]
+      self.send(last)?
+    }
+    self.over = true
+    var d = Doc().with("_id", self.id).with("length", values.Int64(self.length)).with("chunkSize", self.chunk_bytes)
+    d = d.with("uploadDate", time.now()).with("filename", self.name)
+    match self.metadata {
+      some(m) -> d.put("metadata", m)
+      none -> {}
+    }
+    let _ = self.files.insert(StoredFile(all: d))?
+    self.id
+  }
+
+  // Gives up: what was kept of it goes away.
+  var fn abort(self) -> ! {
+    if self.over {
+      return Invalid("mongodb: the file \"{self.name}\" is finished")
+    }
+    self.over = true
+    self.rest = []
+    let _ = self.chunks.delete_all(equals("files_id", self.id))?
+  }
+}
+
+// ================================================================ a file on its way out
+
+// A file that is being read, piece by piece.
+type Download {
+  file: StoredFile
+  private cursor: Cursor[Chunk]? = none
+  private number: Int = 0
+
+  // Bytes to pass over in the first piece, and those still to give.
+  private skip: Int = 0
+  private left: Int = 0
+
+  // The next bytes; none after the last ones.
+  var fn next(self) -> Bytes?! {
+    if self.left == 0 {
+      self.close()
+      return none
+    }
+    let piece = self.piece()?
+    let whole = self.file.length - self.number * self.file.chunk_bytes
+    let size = whole < self.file.chunk_bytes ? whole : self.file.chunk_bytes
+    if piece.number != self.number {
+      return self.broken("its piece {self.number} is missing")
+    }
+    if piece.data.len() != size {
+      return self.broken("its piece {self.number} has {piece.data.len()} bytes, not {size}")
+    }
+    self.number += 1
+    let to = self.skip + self.left < size ? self.skip + self.left : size
+    let out = self.skip == 0 and to == size ? piece.data : piece.data.slice(self.skip, to)
+    self.skip = 0
+    self.left -= out.len()
+    out
+  }
+
+  private var fn piece(self) -> Chunk! {
+    match self.cursor {
+      some(c) -> {
+        var from = c
+        self.cursor = none
+        match from.next()? {
+          some(piece) -> {
+            self.cursor = from
+            piece
+          }
+          // (A number that no piece has.)
+          none -> Chunk(values.Null, -1, no_bytes())
+        }
+      }
+      none -> Chunk(values.Null, -1, no_bytes())
+    }
+  }
+
+  private var fn broken(self, why: String) -> Error {
+    self.close()
+    self.left = 0
+    Failed("mongodb: the file \"{self.file.name}\" is broken: {why}")
+  }
+
+  // Everything that's left.
+  var fn all(self) -> Bytes! {
+    var out: List[Byte] = []
+    while true {
+      match self.next()? {
+        some(b) -> out.append(b)
+        none -> return out.to_bytes()
+      }
+    }
+  }
+
+  // Stops before the end.
+  var fn close(self) {
+    match self.cursor {
+      some(c) -> {
+        var last = c
+        last.close()
+      }
+      none -> {}
+    }
+    self.cursor = none
+  }
+}

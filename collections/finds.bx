@@ -1,0 +1,686 @@
+/*
+  collections/finds.bx: questions put together with functions: which documents,
+  in which order, which of their fields. An inner part of the mongodb package:
+  use `import mongodb`.
+*/
+
+import asking.expressions
+import asking.filters.{Filter}
+import asking.pipelines.{Pipeline}
+import bson.reading.{decode_at}
+import bson.values.{Doc, Value, Valued}
+import bson.writing.{Out}
+import collections.cursors.{Batches, Cursor, TimeFor, opened}
+import collections.places.{Form, Place, command}
+import connection.options.{ReadLevel, ReadPreference}
+import running.sessions.{Session}
+
+/*
+  How texts are compared and put in order.
+
+    - `locale`: a language, "fr_CA"; "simple" compares bytes
+    - `strength`: 1 ignores accents and capitals, 2 only capitals, 3 (the usual)
+      nothing
+    - `numbers`: "10" comes after "9"
+*/
+type Collation {
+  locale: String
+  strength: Int = 3
+  case_level: Bool = false
+
+  // "upper" or "lower" first; "off" leaves it to the language.
+  case_first: String = "off"
+  numbers: Bool = false
+
+  // Spaces and punctuation don't count ("shifted"), and "punct" or "space".
+  ignore_punctuation: Bool = false
+  ignored: String = "punct"
+
+  // Accents are compared from the end, as French does.
+  backwards: Bool = false
+
+  fn as_doc(self) -> Doc {
+    var d = Doc().with("locale", self.locale)
+    if self.locale == "simple" {
+      return d
+    }
+    d.put("strength", self.strength)
+    if self.case_level {
+      d.put("caseLevel", true)
+    }
+    if self.case_first != "off" {
+      d.put("caseFirst", self.case_first)
+    }
+    if self.numbers {
+      d.put("numericOrdering", true)
+    }
+    if self.ignore_punctuation {
+      d.put("alternate", "shifted")
+      d.put("maxVariable", self.ignored)
+    }
+    if self.backwards {
+      d.put("backwards", true)
+    }
+    d
+  }
+}
+
+// Whether a cursor stays open at the end of a capped collection.
+enum Tail {
+  // It closes after the last document.
+  NoTail
+
+  // It stays: `next` waits for a new one, asking again and again.
+  Tailable
+
+  // It stays, and the server waits a moment for a new one before it answers.
+  TailableAwait
+}
+
+// What `explain` tells: the plan, or also what happened when it ran.
+enum Explained {
+  Planned = "queryPlanner"
+  Ran = "executionStats"
+  AllPlans = "allPlansExecution"
+}
+
+// Everything about a question but the type of its documents.
+type Asked {
+  filter: Filter
+  sort: Doc = Doc()
+  fields: Doc = Doc()
+  skip: Int = 0
+  hint: Value? = none
+  collation: Collation? = none
+  variables: Doc = Doc()
+  least: Doc = Doc()
+  most: Doc = Doc()
+  allow_disk: Bool? = none
+  no_timeout: Bool = false
+  partial: Bool = false
+  only_keys: Bool = false
+  record_id: Bool = false
+  tail: Tail = NoTail
+  batches: Batches = Batches()
+
+  // Sort, fields, hint and collation, for the commands that share them.
+  fn shared(self, given: Out) -> Out {
+    var w = given
+    match self.hint {
+      some(h) -> w.value("hint", h)
+      none -> {}
+    }
+    match self.collation {
+      some(c) -> w.value("collation", values.Nested(c.as_doc()))
+      none -> {}
+    }
+    if self.variables.len() > 0 {
+      w.value("let", values.Nested(self.variables))
+    }
+    w
+  }
+
+  fn command(self, collection: String, one: Bool) -> Out! {
+    var w = places.command("find", collection)
+    w.value("filter", values.Nested(self.filter.doc()?))
+    if self.sort.len() > 0 {
+      w.value("sort", values.Nested(self.sort))
+    }
+    if self.fields.len() > 0 {
+      w.value("projection", values.Nested(self.fields))
+    }
+    w = self.shared(w)
+    if self.skip > 0 {
+      w.int("skip", self.skip)
+    }
+    let limit = one ? 1 : self.batches.limit
+    if limit > 0 {
+      w.int("limit", limit)
+    }
+    if one {
+      w.bool("singleBatch", true)
+    } else if self.batches.size > 0 {
+      // (With exactly the limit, the server would keep the cursor open.)
+      w.int("batchSize", self.batches.size == limit ? limit + 1 : self.batches.size)
+    }
+    if self.least.len() > 0 {
+      w.value("min", values.Nested(self.least))
+    }
+    if self.most.len() > 0 {
+      w.value("max", values.Nested(self.most))
+    }
+    match self.allow_disk {
+      some(on) -> w.bool("allowDiskUse", on)
+      none -> {}
+    }
+    if self.no_timeout {
+      w.bool("noCursorTimeout", true)
+    }
+    if self.partial {
+      w.bool("allowPartialResults", true)
+    }
+    if self.only_keys {
+      w.bool("returnKey", true)
+    }
+    if self.record_id {
+      w.bool("showRecordId", true)
+    }
+    if self.tail != NoTail {
+      w.bool("tailable", true)
+      if self.tail == TailableAwait {
+        w.bool("awaitData", true)
+      }
+    }
+    w
+  }
+}
+
+/*
+  A question to a collection. Each function gives a new one with a choice more;
+  `all`, `first`, `one`, `each` and `cursor` ask it:
+
+    cafes.find(mongodb.at_least("seats", 30)).sort("name").limit(10).all()
+*/
+type Find[T] {
+  place: Place
+  form: Form[T]
+  asked: Asked
+
+  // ================================================================ order and how many
+
+  // From the smallest; a second field after it decides between equal ones.
+  fn sort(self, field: String) -> Find[T] {
+    self.sorted(field, values.Int32(1))
+  }
+
+  // From the largest.
+  fn sort_down(self, field: String) -> Find[T] {
+    self.sorted(field, values.Int32(-1))
+  }
+
+  // The best matches of a text search first.
+  fn sort_by_score(self) -> Find[T] {
+    self.sorted("score", values.Nested(Doc().with("$meta", "textScore")))
+  }
+
+  private fn sorted(self, field: String, way: Value) -> Find[T] {
+    var f = self
+    f.asked.sort.put(field, way)
+    f
+  }
+
+  fn limit(self, n: Int) -> Find[T] {
+    var f = self
+    f.asked.batches.limit = n
+    f
+  }
+
+  fn skip(self, n: Int) -> Find[T] {
+    var f = self
+    f.asked.skip = n
+    f
+  }
+
+  // ================================================================ which fields
+
+  // Only these fields, and `_id`.
+  fn only(self, fields: List[String]) -> Find[T] {
+    self.shown(fields, 1)
+  }
+
+  // All but these.
+  fn without(self, fields: List[String]) -> Find[T] {
+    self.shown(fields, 0)
+  }
+
+  private fn shown(self, fields: List[String], on: Int) -> Find[T] {
+    var f = self
+    for name in fields {
+      f.asked.fields.put(name, on)
+    }
+    f
+  }
+
+  // Some items of a list: 5 for the first five, -5 for the last.
+  fn some_items(self, field: String, n: Int) -> Find[T] {
+    var f = self
+    f.asked.fields.put(field, Doc().with("$slice", n))
+    f
+  }
+
+  // The score of a text search, in the field `name`.
+  fn with_score(self, name: String) -> Find[T] {
+    var f = self
+    f.asked.fields.put(name, Doc().with("$meta", "textScore"))
+    f
+  }
+
+  // The fields in MongoDB's own way. It's obeyed as it is.
+  fn fields(self, d: Doc) -> Find[T] {
+    var f = self
+    f.asked.fields = d
+    f
+  }
+
+  // ================================================================ how it's done
+
+  // The index to use: its name, or its fields as a Doc.
+  fn hint(self, index: Valued) -> Find[T] {
+    var f = self
+    f.asked.hint = index.to_bson()
+    f
+  }
+
+  fn collation(self, c: Collation) -> Find[T] {
+    var f = self
+    f.asked.collation = c
+    f
+  }
+
+  // Values that expressions read as "$$name".
+  fn variables(self, d: Doc) -> Find[T] {
+    var f = self
+    f.asked.variables = d
+    f
+  }
+
+  // Only the part of an index from here on (`least`), and up to there (`most`,
+  // not itself). Needs a hint.
+  fn least(self, key: Doc) -> Find[T] {
+    var f = self
+    f.asked.least = key
+    f
+  }
+
+  fn most(self, key: Doc) -> Find[T] {
+    var f = self
+    f.asked.most = key
+    f
+  }
+
+  // Documents in each batch.
+  fn batch_size(self, n: Int) -> Find[T] {
+    var f = self
+    f.asked.batches.size = n
+    f
+  }
+
+  // Whether the server may put a large sort on its disk.
+  fn allow_disk(self, on: Bool) -> Find[T] {
+    var f = self
+    f.asked.allow_disk = on
+    f
+  }
+
+  // What's there when some shard doesn't answer.
+  fn allow_partial(self) -> Find[T] {
+    var f = self
+    f.asked.partial = true
+    f
+  }
+
+  // The server keeps the cursor even if nobody asks for ten minutes.
+  fn keep_open(self) -> Find[T] {
+    var f = self
+    f.asked.no_timeout = true
+    f
+  }
+
+  // Only the fields of the index.
+  fn only_keys(self) -> Find[T] {
+    var f = self
+    f.asked.only_keys = true
+    f
+  }
+
+  // The place of each document, as `$recordId`.
+  fn show_record_id(self) -> Find[T] {
+    var f = self
+    f.asked.record_id = true
+    f
+  }
+
+  // For a capped collection: the cursor stays open at the end.
+  fn tail(self, how: Tail) -> Find[T] {
+    var f = self
+    f.asked.tail = how
+    f.asked.batches.tailable = how != NoTail
+    f
+  }
+
+  // How long the server waits for a new document, with TailableAwait.
+  fn wait(self, ms: Int) -> Find[T] {
+    var f = self
+    f.asked.batches.wait_ms = ms
+    f
+  }
+
+  // How long it may all take, and what that counts.
+  fn within(self, ms: Int) -> Find[T] {
+    var f = self
+    f.place.timeout_ms = ms
+    f
+  }
+
+  fn time_for(self, what: TimeFor) -> Find[T] {
+    var f = self
+    f.asked.batches.time = what
+    f
+  }
+
+  // Which servers this one question may go to, and how sure it must be.
+  fn prefers(self, read: ReadPreference) -> Find[T] {
+    var f = self
+    f.place.read = read
+    f
+  }
+
+  fn reads_at(self, level: ReadLevel) -> Find[T] {
+    var f = self
+    f.place.level = level
+    f
+  }
+
+  fn in_session(self, s: Session) -> Find[T] {
+    var f = self
+    f.place.session = s
+    f
+  }
+
+  // Kept in the server's logs with the question.
+  fn comment(self, c: Valued) -> Find[T] {
+    var f = self
+    f.place.comment = c.to_bson()
+    f
+  }
+
+  // The same question, whose documents are read as another type:
+  // `reading(CafeName.form())`.
+  fn reading[U](self, form: Form[U]) -> Find[U] {
+    Find(self.place, form, self.asked)
+  }
+
+  // ================================================================ asking
+
+  fn cursor(self) -> Cursor[T]! {
+    let a = self.asked
+    if a.tail == TailableAwait and self.place.timeout_ms > 0 and a.batches.wait_ms >= self.place.timeout_ms {
+      return Invalid("mongodb: the server can't wait longer ({a.batches.wait_ms} ms) than the whole time ({self.place.timeout_ms} ms)")
+    }
+    var batches = a.batches
+    if batches.tailable {
+      batches.time = cursors.EachBatch
+    }
+    let job = self.place.reading("find", a.command(self.place.collection, false)?)?
+    Cursor(opened(self.place, job, batches)?, self.form)
+  }
+
+  // All the documents, in a list.
+  fn all(self) -> List[T]! {
+    var c = self.cursor()?
+    c.all()?
+  }
+
+  // The first one; none when there's none.
+  fn first(self) -> T?! {
+    let job = self.place.reading("find", self.asked.command(self.place.collection, true)?)?
+    var s = opened(self.place, job, Batches())?
+    if not s.has() {
+      return none
+    }
+    let at = s.take()?
+    self.form.read(s.b, at)?
+  }
+
+  // The first one; NotFound when there's none.
+  fn one(self) -> T! {
+    match self.first()? {
+      some(item) -> item
+      none -> NotFound("mongodb: {self.place.name()} has no such document")
+    }
+  }
+
+  // Gives each document to a function, in order. A failure of the function ends
+  // it.
+  fn each(self, f: fn(T) -> !) -> ! {
+    var c = self.cursor()?
+    while true {
+      match c.next() {
+        ok(some(item)) -> f(item) catch e {
+          c.close()
+          return e
+        }
+        ok(none) -> return
+        err(e) -> {
+          c.close()
+          return e
+        }
+      }
+    }
+  }
+
+  // How many there are, within the limit and after the ones skipped.
+  fn count(self) -> Int! {
+    var p = Pipeline().matching(self.asked.filter)
+    if self.asked.skip > 0 {
+      p = p.skip(self.asked.skip)
+    }
+    if self.asked.batches.limit > 0 {
+      p = p.limit(self.asked.batches.limit)
+    }
+    p = p.group("", [expressions.how_many("n")])
+
+    var w = command("aggregate", self.place.collection)
+    w.value("pipeline", p.docs()?.to_bson())
+    w.value("cursor", values.Nested(Doc()))
+    w = self.asked.shared(w)
+    var s = opened(self.place, self.place.reading("aggregate", w)?, Batches())?
+    if not s.has() {
+      return 0
+    }
+    let at = s.take()?
+    s.close()
+    let d = decode_at(s.b, at, reading.Limits())?
+    d.int("n") ?? 0
+  }
+
+  // The different values of a field.
+  fn distinct(self, field: String) -> List[Value]! {
+    var w = command("distinct", self.place.collection)
+    w.string("key", field)
+    w.value("query", values.Nested(self.asked.filter.doc()?))
+    w = self.asked.shared(w)
+    let r = self.place.ask(self.place.reading("distinct", w)?)?
+    (r.value("values")? ?? values.Null).list() ?? []
+  }
+
+  // How the server finds them.
+  fn explain(self, how: Explained) -> Doc! {
+    let inner = self.asked.command(self.place.collection, false)?
+    explained(self.place, inner, how)?
+  }
+}
+
+fn explained(place: Place, inner: Out, how: Explained) -> Doc! {
+  if inner.wrong != "" {
+    return Invalid("mongodb: {inner.wrong}")
+  }
+  var w = Out()
+  w.known(reading.NESTED, "explain")
+  let at = w.open()
+  w.bytes.append(inner.bytes)
+  w.close(at)
+  w.string("verbosity", how.text())
+  var job = place.reading("explain", w)?
+  job.level = ""
+  place.ask(job)?.doc()?
+}
+
+// ================================================================ pipelines
+
+/*
+  A pipeline to run. Its documents are `Doc`s: `reading(Sale.form())` gives them
+  a type.
+*/
+type Aggregate[T] {
+  place: Place
+  form: Form[T]
+  pipeline: Pipeline
+  asked: Asked
+
+  // Whether the results may skip the rules of the collection they go to
+  // (`out` and `merge`).
+  skips_rules: Bool = false
+
+  fn reading[U](self, form: Form[U]) -> Aggregate[U] {
+    Aggregate(self.place, form, self.pipeline, self.asked, self.skips_rules)
+  }
+
+  fn hint(self, index: Valued) -> Aggregate[T] {
+    var a = self
+    a.asked.hint = index.to_bson()
+    a
+  }
+
+  fn collation(self, c: Collation) -> Aggregate[T] {
+    var a = self
+    a.asked.collation = c
+    a
+  }
+
+  fn variables(self, d: Doc) -> Aggregate[T] {
+    var a = self
+    a.asked.variables = d
+    a
+  }
+
+  fn batch_size(self, n: Int) -> Aggregate[T] {
+    var a = self
+    a.asked.batches.size = n
+    a
+  }
+
+  fn allow_disk(self, on: Bool) -> Aggregate[T] {
+    var a = self
+    a.asked.allow_disk = on
+    a
+  }
+
+  fn skip_rules(self) -> Aggregate[T] {
+    var a = self
+    a.skips_rules = true
+    a
+  }
+
+  fn within(self, ms: Int) -> Aggregate[T] {
+    var a = self
+    a.place.timeout_ms = ms
+    a
+  }
+
+  fn time_for(self, what: TimeFor) -> Aggregate[T] {
+    var a = self
+    a.asked.batches.time = what
+    a
+  }
+
+  fn prefers(self, read: ReadPreference) -> Aggregate[T] {
+    var a = self
+    a.place.read = read
+    a
+  }
+
+  fn reads_at(self, level: ReadLevel) -> Aggregate[T] {
+    var a = self
+    a.place.level = level
+    a
+  }
+
+  fn in_session(self, s: Session) -> Aggregate[T] {
+    var a = self
+    a.place.session = s
+    a
+  }
+
+  fn comment(self, c: Valued) -> Aggregate[T] {
+    var a = self
+    a.place.comment = c.to_bson()
+    a
+  }
+
+  private fn command(self) -> Out! {
+    var w = places.command("aggregate", self.place.collection)
+    w.value("pipeline", self.pipeline.docs()?.to_bson())
+    var cursor = Doc()
+    if self.asked.batches.size > 0 and not self.pipeline.writes() {
+      cursor.put("batchSize", self.asked.batches.size)
+    }
+    w.value("cursor", values.Nested(cursor))
+    w = self.asked.shared(w)
+    match self.asked.allow_disk {
+      some(on) -> w.bool("allowDiskUse", on)
+      none -> {}
+    }
+    if self.skips_rules {
+      w.bool("bypassDocumentValidation", true)
+    }
+    w
+  }
+
+  fn cursor(self) -> Cursor[T]! {
+    var job = self.place.reading("aggregate", self.command()?)?
+    if self.pipeline.writes() {
+      // (The primary writes.)
+      job.read = ReadPreference()
+      job.write = self.place.write
+      job.retry = false
+    }
+    Cursor(opened(self.place, job, self.asked.batches)?, self.form)
+  }
+
+  fn all(self) -> List[T]! {
+    var c = self.cursor()?
+    c.all()?
+  }
+
+  fn first(self) -> T?! {
+    var c = self.cursor()?
+    match c.next() {
+      ok(found) -> {
+        c.close()
+        found
+      }
+      err(e) -> {
+        c.close()
+        return e
+      }
+    }
+  }
+
+  // Runs it, for one that keeps its results on the server (`out`, `merge`).
+  fn run(self) -> ! {
+    var c = self.cursor()?
+    c.close()
+  }
+
+  fn each(self, f: fn(T) -> !) -> ! {
+    var c = self.cursor()?
+    while true {
+      match c.next() {
+        ok(some(item)) -> f(item) catch e {
+          c.close()
+          return e
+        }
+        ok(none) -> return
+        err(e) -> {
+          c.close()
+          return e
+        }
+      }
+    }
+  }
+
+  fn explain(self, how: Explained) -> Doc! {
+    explained(self.place, self.command()?, how)?
+  }
+}

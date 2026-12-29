@@ -3,6 +3,7 @@
   ones. An inner part of the mongodb package: use `import mongodb`.
 */
 
+import bson.reading.{Limits}
 import bson.values.{Doc}
 import connection.watching.{Hooks}
 
@@ -418,6 +419,9 @@ type Settings {
   overload_retries: Int = 2
   overload_other_server: Bool = false
 
+  // How long `transaction` begins again, when there's no other limit.
+  transaction_ms: Int = 120_000
+
   // ---------------------------------------------------------------- through a proxy (SOCKS5)
 
   proxy_host: String = ""
@@ -429,4 +433,9 @@ type Settings {
   // ---------------------------------------------------------------- who is told
 
   hooks: Hooks = Hooks()
+
+  // How far documents from a server are believed.
+  fn limits(self) -> Limits {
+    Limits(self.max_depth, 0, self.max_values)
+  }
 }

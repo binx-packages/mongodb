@@ -2,6 +2,88 @@
   mongodb: a driver for MongoDB.
 */
 
+// ---------------------------------------------------------------- servers and databases
+
+export collections.databases.{
+  Client,
+  CollectionInfo,
+  CollectionOptions,
+  Database,
+  DatabaseInfo,
+  Granularity,
+  OnBreak,
+  TimeSeries,
+  Validation,
+  connect,
+  connect_with,
+  settings,
+}
+export connection.options.{
+  Compressor,
+  Host,
+  Mechanism,
+  ReadLevel,
+  ReadMode,
+  ReadPreference,
+  ServerApi,
+  Settings,
+  Token,
+  TokenAsked,
+  TokenSource,
+  Watching,
+  WriteConcern,
+}
+export connection.watching.{
+  CommandDone,
+  CommandStarted,
+  Hooks,
+  LogLevel,
+  PoolChange,
+  PoolEvent,
+  ServerChange,
+  ServerEvent,
+}
+export running.sessions.{Session, SessionOptions, TransactionOptions}
+export topology.descriptions.{Server, ServerKind}
+export topology.topologies.{Topology, TopologyKind}
+
+// ---------------------------------------------------------------- collections
+
+export collections.collections.{Collection, FindAndOptions}
+export collections.cursors.{Batches, Cursor, TimeFor}
+export collections.finds.{Aggregate, Collation, Explained, Find, Tail}
+export collections.places.{Form, Raw, raw_form}
+export collections.writes.{DeleteOptions, UpdateOptions, Updated, WriteError, Written}
+export collections.bulks.{Bulk, BulkOptions, ClientBulk}
+export collections.indexes.{Index, IndexInfo, IndexKind, SearchIndex, SearchKind, index, index_of}
+export collections.watches.{BeforeDocument, ChangeEvent, ChangeKind, Changes, FullDocument, WatchOptions}
+export gridfs.buckets.{Bucket, BucketOptions, Download, FileOptions, StoredFile, Upload}
+
+// ---------------------------------------------------------------- filters, changes and pipelines
+
+export asking.filters.{BsonType, Filter, all, either, equals, filter, raw_filter}
+export asking.updates.{Change, PushOptions, change, change_from, computed, raw_change, set}
+export asking.expressions.{
+  Expression,
+  Total,
+  average,
+  collected,
+  collected_once,
+  expression,
+  field,
+  first_of,
+  highest,
+  how_many,
+  last_of,
+  literal,
+  lowest,
+  sum,
+  total,
+}
+export asking.pipelines.{Matched, MergeOptions, NotMatched, Pipeline, VectorSearch, pipeline, pipeline_from}
+
+// ---------------------------------------------------------------- documents
+
 export bson.values.{Value, Doc, Valued}
 export bson.ids.{ObjectId, id, new_id}
 export bson.decimals.{Decimal128}
@@ -30,7 +112,7 @@ export documents.documents.{LOADED}
 */
 #[Mark]
 type Document {
-  // The collection's name; "": the type's, as `order_lines` for OrderLine.
+  // The collection's name; "": the type's, as `order_line` for OrderLine.
   collection: String = ""
 
   // Every field must be in the document, but for the optional ones.
