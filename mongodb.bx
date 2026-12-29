@@ -87,8 +87,10 @@ export asking.pipelines.{Matched, MergeOptions, NotMatched, Pipeline, VectorSear
 export bson.values.{Value, Doc, Valued}
 export bson.ids.{ObjectId, id, new_id}
 export bson.decimals.{Decimal128}
+export bson.extended.{parse, parse_value, uuid}
+export bson.vectors.{Vector, bits_vector, floats_vector, small_vector}
 export bson.reading.{Limits, decode, decode_with}
-export documents.kinds.{Kind}
+export documents.kinds.{EPOCH, Kind}
 export documents.documents.{LOADED}
 
 /*

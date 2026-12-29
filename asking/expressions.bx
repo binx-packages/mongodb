@@ -81,7 +81,7 @@ fn literal(value: Valued) -> Expression {
 */
 @code(json)
 fn expression(json: String) -> Expression! {
-  Expression(values.Nested(extended.read_doc(json)?))
+  Expression(values.Nested(extended.parse(json)?))
 }
 
 // ================================================================ totals of a group

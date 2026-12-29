@@ -1,0 +1,579 @@
+/*
+  tests/bson_test.bx: values and their bytes, Extended JSON, decimals, dates,
+  ids and vectors. The bytes in here were written by hand from the format's
+  description (bsonspec.org).
+*/
+
+import mongodb.{Doc, Value}
+import time
+import bson.bits.{bytes_from_hex, no_bytes}
+import bson.dates
+import bson.decimals.{Decimal128}
+import bson.extended
+import bson.plain
+import bson.reading
+import bson.vectors
+
+let ID = "507f1f77bcf86cd799439011"
+
+private fn hex_of(d: Doc) -> String! {
+  d.to_bytes()?.hex()
+}
+
+private fn raw(hex: String) -> Bytes {
+  bytes_from_hex(hex) ?? no_bytes()
+}
+
+// The failure's words, or "" when it went well.
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn empty[T](x: T?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+private fn a(v: Value) -> Doc {
+  Doc().with("a", v)
+}
+
+// Every kind once: its bytes in a document {a: ...}, its relaxed and its
+// canonical text.
+private type Kind {
+  value: Value
+  hex: String
+  relaxed: String
+  canonical: String
+}
+
+private fn kinds() -> List[Kind]! {
+  let id = mongodb.id(ID)
+  let deep = Doc().with("b", 1)
+  [
+    Kind(mongodb.Null, "080000000a610000", "null", "null"),
+    Kind(mongodb.Bool(true), "09000000086100" + "0100", "true", "true"),
+    Kind(mongodb.Bool(false), "090000000861000000", "false", "false"),
+    Kind(mongodb.Int32(-2), "0c0000001061" + "00feffffff00", "-2", '{"$numberInt":"-2"}'),
+    Kind(mongodb.Int64(5_000_000_000), "10000000126100" + "00f2052a01000000" + "00", "5000000000", '{"$numberLong":"5000000000"}'),
+    Kind(mongodb.Double(1.5), "10000000016100" + "000000000000f83f" + "00", "1.5", '{"$numberDouble":"1.5"}'),
+    Kind(mongodb.Text("été"), "12000000026100" + "06000000c3a974c3a900" + "00", '"été"', '"été"'),
+    Kind(mongodb.Nested(deep), "14000000036100" + "0c0000001062000100000000" + "00", '{"b":1}', '{"b":{"$numberInt":"1"}}'),
+    Kind(mongodb.Array([mongodb.Int32(7)]), "14000000046100" + "0c0000001030000700000000" + "00", "[7]", '[{"$numberInt":"7"}]'),
+    Kind(mongodb.Binary(raw("ff00"), 0), "0f000000056100" + "0200000000ff00" + "00", '{"$binary":{"base64":"/wA=","subType":"00"}}', '{"$binary":{"base64":"/wA=","subType":"00"}}'),
+    Kind(mongodb.Binary(raw("ff00"), 2), "13000000056100" + "060000000202000000ff00" + "00", '{"$binary":{"base64":"/wA=","subType":"02"}}', '{"$binary":{"base64":"/wA=","subType":"02"}}'),
+    Kind(mongodb.Undefined, "0800000006610000", '{"$undefined":true}', '{"$undefined":true}'),
+    Kind(mongodb.Oid(id), "14000000076100" + ID + "00", '{"$oid":"THE_ID"}'.replace("THE_ID", ID), '{"$oid":"THE_ID"}'.replace("THE_ID", ID)),
+    Kind(mongodb.Moment(1_000), "10000000096100" + "e803000000000000" + "00", '{"$date":"1970-01-01T00:00:01Z"}', '{"$date":{"$numberLong":"1000"}}'),
+    Kind(mongodb.Moment(-1), "10000000096100" + "ffffffffffffffff" + "00", '{"$date":{"$numberLong":"-1"}}', '{"$date":{"$numberLong":"-1"}}'),
+    Kind(mongodb.Regex("^a", "xi"), "0e0000000b6100" + "5e6100" + "697800" + "00", '{"$regularExpression":{"pattern":"^a","options":"ix"}}', '{"$regularExpression":{"pattern":"^a","options":"ix"}}'),
+    Kind(mongodb.Pointer("b", id), "1a0000000c6100" + "020000006200" + ID + "00", '{"$dbPointer":{"$ref":"b","$id":{"$oid":"THE_ID"}}}'.replace("THE_ID", ID), '{"$dbPointer":{"$ref":"b","$id":{"$oid":"THE_ID"}}}'.replace("THE_ID", ID)),
+    Kind(mongodb.Code("x"), "0e0000000d6100" + "020000007800" + "00", '{"$code":"x"}', '{"$code":"x"}'),
+    Kind(mongodb.Symbol("x"), "0e0000000e6100" + "020000007800" + "00", '{"$symbol":"x"}', '{"$symbol":"x"}'),
+    Kind(mongodb.ScopedCode("x", deep), "1e0000000f6100" + "16000000" + "020000007800" + "0c0000001062000100000000" + "00", '{"$code":"x","$scope":{"b":1}}', '{"$code":"x","$scope":{"b":{"$numberInt":"1"}}}'),
+    Kind(mongodb.Timestamp(4_000_000_000, 2), "10000000116100" + "0200000000286bee" + "00", '{"$timestamp":{"t":4000000000,"i":2}}', '{"$timestamp":{"t":4000000000,"i":2}}'),
+    Kind(mongodb.Exact(Decimal128.from("19.99")), "18000000136100" + "cf070000000000000000000000003c30" + "00", '{"$numberDecimal":"19.99"}', '{"$numberDecimal":"19.99"}'),
+    Kind(mongodb.MinKey, "08000000ff610000", '{"$minKey":1}', '{"$minKey":1}'),
+    Kind(mongodb.MaxKey, "080000007f610000", '{"$maxKey":1}', '{"$maxKey":1}'),
+  ]
+}
+
+fn test_every_kind_there_and_back() -> ! {
+  var names: List[String] = []
+  for k in kinds() {
+    let d = a(k.value)
+    assert_eq(hex_of(d), k.hex)
+    let back = mongodb.decode(raw(k.hex))
+    assert_eq(hex_of(back), k.hex)
+    assert_eq(back.text(), '{"a":' + k.relaxed + "}")
+    assert_eq(back.canonical(), '{"a":' + k.canonical + "}")
+
+    // From either text the same bytes come out, but for numbers whose kind
+    // the relaxed text doesn't say.
+    assert_eq(hex_of(extended.parse(back.canonical())?), k.hex)
+    assert_eq(extended.parse(back.text())?.text(), back.text())
+    names.push(k.value.kind())
+
+    // No byte can be missing.
+    let all = raw(k.hex)
+    for n in 0..all.len() {
+      assert(why(mongodb.decode(all.slice(0, n))) != "")
+    }
+  }
+  assert_eq(
+    names.join(" "),
+    "null bool bool int long double string object array binData binData undefined objectId date date regex dbPointer javascript symbol javascriptWithScope timestamp decimal minKey maxKey",
+  )
+}
+
+// Any one byte changed: a failure or a document, and never a stop.
+fn test_changed_bytes_never_stop_the_program() -> ! {
+  var good = 0
+  for k in kinds() {
+    let whole = raw(k.hex).to_list()
+    for i in 0..whole.len() {
+      for b in [0, 1, 2, 5, 16, 127, 128, 255] {
+        var changed = whole
+        changed[i] = b
+        match mongodb.decode(changed.to_bytes()) {
+          ok(d) -> {
+            good += 1
+            assert(d.text() != "")
+            assert(d.canonical() != "")
+            assert(d.json() != "")
+          }
+          err(e) -> assert(e.message.starts_with("mongodb: this isn't BSON"))
+        }
+      }
+    }
+  }
+  assert(good > 200)
+}
+
+fn test_bytes_that_lie() -> ! {
+  let wrong: Map[String, String] = {
+    // Longer or shorter than they say, and without their end.
+    "0500000000ff": "the document ends here",
+    "0600000000": "must begin with its length",
+    "0500000001": "must begin with its length",
+    "ffffffff00": "must begin with its length",
+
+    // A name without an end, a kind nobody knows, a Bool that is 2.
+    "080000000a616200": "a name without its end",
+    "0800000020610000": "a value of kind 32",
+    "090000000861000200": "a value of kind 8",
+
+    // Texts: no zero at the end, a length below 1, not UTF-8, in a name too.
+    "0e0000000261000200000078ff00": "a value of kind 2",
+    "0e00000002610000000000780000": "a value of kind 2",
+    "0e00000002610002000000ff0000": "isn't UTF-8",
+    "080000000aff0000": "isn't UTF-8",
+
+    // A list with a name without its end.
+    "12000000046100" + "0a0000000a303030300000": "a name without its end",
+    "10000000046100" + "080000000a303000" + "00": "a name without its end",
+
+    // Subtype 2 with two lengths that don't agree, or room for one only.
+    "13000000056100" + "060000000203000000ff00" + "00": "whose two lengths don't agree",
+    "0f000000056100" + "0200000002ff00" + "00": "whose two lengths don't agree",
+    "0d000000056100" + "f000000000" + "00": "a value of kind 5",
+
+    // Code with a scope: too short, a length that isn't its own.
+    "0c0000000f6100" + "0000000000": "a value of kind 15",
+    "1e0000000f6100" + "17000000" + "020000007800" + "0c0000001062000100000000" + "00": "a value of kind 15",
+    "1e0000000f6100" + "03000000" + "020000007800" + "0c0000001062000100000000" + "00": "a value of kind 15",
+  }
+  for hex in wrong.keys() {
+    let said = why(mongodb.decode(raw(hex)))
+    if not said.contains(wrong[hex] ?? "?") {
+      assert_eq("{hex}: {said}", wrong[hex] ?? "")
+    }
+  }
+  assert(why(reading.decode_at(no_bytes(), 5, mongodb.Limits())).contains("no document here"))
+}
+
+fn test_limits() -> ! {
+  // Three inside each other, in documents and in lists.
+  let nested = a(mongodb.Nested(a(mongodb.Nested(a(mongodb.Int32(1))))))
+  let listed = a(mongodb.Array([mongodb.Array([mongodb.Int32(1)])]))
+  for d in [nested, listed] {
+    let b = d.to_bytes()
+    assert_eq(why(mongodb.decode_with(b, mongodb.Limits(max_depth: 3))), "")
+    assert_eq(why(mongodb.decode_with(b, mongodb.Limits(max_depth: 2))), "mongodb: more than 2 documents inside each other")
+  }
+  let b = nested.to_bytes()
+  assert(why(mongodb.decode_with(b, mongodb.Limits(max_size: 10))).contains("more than the limit of 10"))
+  assert_eq(why(mongodb.decode_with(b, mongodb.Limits(max_size: 0))), "")
+  assert_eq(why(mongodb.decode_with(b, mongodb.Limits(max_values: 2))), "mongodb: more than 2 values in one document")
+
+  // Too deep to write, as a document and as a list.
+  var d = mongodb.Nested(Doc())
+  var l = mongodb.Array([])
+  for _ in 0..250 {
+    d = mongodb.Nested(a(d))
+    l = mongodb.Array([l])
+  }
+  assert_eq(why(a(d).to_bytes()), "mongodb: this can't be written: more than 200 documents inside each other")
+  assert_eq(why(a(l).to_bytes()), "mongodb: this can't be written: more than 200 documents inside each other")
+  var deep = "1"
+  for _ in 0..250 {
+    deep = '{"a":' + deep + "}"
+  }
+  assert(why(extended.parse_value(deep)) != "")
+}
+
+fn test_what_cant_be_written() {
+  assert(why(Doc().with("a\0b", 1).to_bytes()).contains("a name can't hold a zero byte"))
+  assert(why(a(mongodb.Regex("a\0", "")).to_bytes()).contains("a pattern can't hold a zero byte"))
+  assert(why(a(mongodb.Regex("a", "\0")).to_bytes()).contains("options can't hold"))
+  assert(why(a(mongodb.Oid(mongodb.ObjectId("12"))).to_bytes()).contains("24 hex digits"))
+  assert(why(a(mongodb.Oid(mongodb.ObjectId("zz7f1f77bcf86cd799439011"))).to_bytes()).contains("24 hex digits"))
+  assert(why(a(mongodb.Int32(1 << 40)).to_bytes()).contains("doesn't fit an Int32"))
+  assert(why(a(mongodb.Binary(no_bytes(), 256)).to_bytes()).contains("subtype"))
+
+  // A zero in a text is fine: its length is written.
+  assert_eq(why(Doc().with("a", "x\0y").to_bytes()), "")
+}
+
+fn test_documents() -> ! {
+  var items: List[Int] = []
+  for i in 0..120 {
+    items.push(i)
+  }
+  let at = time.parse_unix(1_000)
+  let d = Doc().with("name", "Café Olimpico").with("seats", 40).with("rate", 4.5).with("open", true).with("price", 19.99.to_decimal() ?? 0.0).with("photo", raw("ff")).with("since", at).with("id", mongodb.id(ID)?).with("tags", ["a", "b"]).with("address", Doc().with("city", "Montreal").with("lines", items))
+  assert_eq(d.len(), 10)
+  let b = mongodb.decode(d.to_bytes()?)
+  assert_eq(b.text(), d.text())
+
+  assert_eq(b.string("name"), "Café Olimpico")
+  assert_eq(b.int("seats"), 40)
+  assert_eq(b.float("rate"), 4.5)
+  assert_eq(b.bool("open"), true)
+  assert_eq("{b.decimal("price") ?? 0.0}", "19.99")
+  assert_eq((b.bytes("photo") ?? no_bytes()).hex(), "ff")
+  assert_eq((b.time("since") ?? time.now()).unix(), 1_000)
+  assert_eq((b.id("id") ?? mongodb.ObjectId()).text(), ID)
+  assert_eq(b.strings("tags") ?? [], ["a", "b"])
+  assert_eq((b.list("tags") ?? []).len(), 2)
+  assert_eq((b.doc("address") ?? Doc()).string("city"), "Montreal")
+  assert_eq((b.at("address.lines.119") ?? mongodb.Null).int(), 119)
+  for path in ["address.lines.120", "address.lines.x", "address.lines.-1", "name.a", "nobody", "address.lines.0.a"] {
+    assert_eq((b.at(path) ?? mongodb.Text("missing")).shown(), "missing")
+  }
+
+  // Another kind, or not there: none.
+  for name in ["address", "nobody"] {
+    assert(empty(b.string(name)))
+    assert(empty(b.int(name)))
+    assert(empty(b.float(name)))
+    assert(empty(b.decimal(name)))
+    assert(empty(b.bool(name)))
+    assert(empty(b.bytes(name)))
+    assert(empty(b.time(name)))
+    assert(empty(b.id(name)))
+    assert(empty(b.list(name)))
+    assert(empty(b.strings(name)))
+  }
+  assert(empty(b.doc("name")))
+  assert(empty(b.doc("nobody")))
+  assert(empty(a(mongodb.Array([mongodb.Text("a"), mongodb.Null])).strings("a")))
+
+  // Changing copies.
+  let less = d.without("photo").without("nobody")
+  assert_eq(less.len(), 9)
+  assert(d.has("photo"))
+  assert_eq(d.with("seats", 41).int("seats"), 41)
+  assert_eq(d.with("seats", 41).names, d.names)
+  assert_eq(a(mongodb.Int32(1)).merged(Doc().with("a", 2).with("b", 3)).text(), '{"a":2,"b":3}')
+}
+
+fn test_values_as_other_things() -> ! {
+  assert_eq(mongodb.Double(2.0).int(), 2)
+  let zero = 0.0
+  for x in [2.5, 0.0 / zero, 1.0 / zero, 9.3e18] {
+    assert(empty(mongodb.Double(x).int()))
+  }
+  assert_eq(mongodb.Int32(2).float(), 2.0)
+  assert_eq(mongodb.Int64(3).float(), 3.0)
+  assert_eq(mongodb.Exact(Decimal128.from("1.5")?).float(), 1.5)
+  assert_eq("{mongodb.Int32(2).decimal() ?? 0.0} {mongodb.Int64(3).decimal() ?? 0.0}", "2 3")
+  assert_eq(mongodb.Symbol("s").string(), "s")
+  assert(mongodb.Null.is_null())
+  assert(not mongodb.Undefined.is_null())
+  assert(empty(mongodb.Moment(1 << 60).time()))
+  assert(empty(mongodb.Text("a").uuid()))
+  assert(empty(mongodb.Binary(raw("ff"), 4).uuid()))
+  let uuid = "c8edabc3-f738-4ca3-b68d-ab92a91478a3"
+  let v = extended.parse_value('{"$uuid":"c8edabc3-f738-4ca3-b68d-ab92a91478a3"}')
+  assert_eq(v.uuid(), uuid)
+  assert_eq(v.shown(), uuid)
+  assert_eq(mongodb.uuid(uuid.upper())?.uuid(), uuid)
+  assert(why(mongodb.uuid("c8")).contains("a UUID is written like"))
+
+  // Everything that can be a value, in a list too.
+  let at = time.parse_unix(1)
+  let id = mongodb.id(ID)
+  let cents = 1.25.to_decimal() ?? 0.0
+  let d = Doc().with("a", [1, 1 << 40]).with("b", [1.5]).with("c", [true]).with("d", [cents]).with("e", [at]).with("f", [id]).with("g", [Doc()]).with("h", [mongodb.Null]).with("i", Decimal128.of(cents)).with("j", Doc()).with("k", mongodb.MinKey)
+  assert_eq(d.text(), '{"a":[1,1099511627776],"b":[1.5],"c":[true],"d":[{"$numberDecimal":"1.25"}],"e":[{"$date":"1970-01-01T00:00:01Z"}],"f":[{"$oid":"ID"}],"g":[{}],"h":[null],"i":{"$numberDecimal":"1.25"},"j":{},"k":{"$minKey":1}}'.replace("ID", ID))
+}
+
+fn test_plain_json() -> ! {
+  let zero = 0.0
+  let d = Doc().with("a", mongodb.Null).with("b", [1, 1 << 40]).with("c", [1.5, 1.0 / zero]).with("d", true).with("e", mongodb.id(ID)?).with("f", mongodb.Moment(0)).with("g", mongodb.Moment(1 << 60)).with("h", raw("ff")).with("i", mongodb.Regex("a", "i")).with("j", mongodb.Timestamp(5, 6)).with("k", mongodb.Exact(Decimal128.from("1.50")?)).with("l", mongodb.Exact(Decimal128.from("NaN")?)).with("m", mongodb.Exact(Decimal128.from("-inf")?)).with("n", Doc().with("x", 1).with("y", mongodb.MaxKey))
+  assert_eq(d.json(), '{"a":null,"b":[1,1099511627776],"c":[1.5,null],"d":true,"e":"ID","f":"1970-01-01T00:00:00Z","g":"1152921504606846976","h":"/w==","i":"/a/i","j":5,"k":1.50,"l":null,"m":null,"n":{"x":1,"y":null}}'.replace("ID", ID))
+
+  let id = mongodb.id(ID)
+  assert_eq(mongodb.Text("a").shown(), "a")
+  assert_eq(mongodb.Symbol("a").shown(), "a")
+  assert_eq(mongodb.Code("a").shown(), "a")
+  assert_eq(mongodb.ScopedCode("a", Doc()).shown(), "a")
+  assert_eq(mongodb.Pointer("a", id).shown(), ID)
+  assert_eq(mongodb.Exact(Decimal128.from("NaN")?).shown(), "NaN")
+  assert_eq(mongodb.Int32(4).shown(), "4")
+  assert_eq(plain.unquoted(mongodb.Text("a")), "a")
+  assert_eq(plain.unquoted(mongodb.Symbol("b")), "b")
+}
+
+private type Cafe {
+  name: String = ""
+  seats: Int = 0
+}
+
+fn test_a_document_into_a_type() -> ! {
+  let c: Cafe = Doc().with("name", "Olimpico").with("seats", 40).into()
+  assert_eq("{c.name} {c.seats}", "Olimpico 40")
+  let bad: Cafe = Doc().with("name", 5).into() catch e {
+    assert(e.message.contains("name"))
+    Cafe("none")
+  }
+  assert_eq(bad.name, "none")
+}
+
+fn test_extended_json_refuses() -> ! {
+  let wrong = [
+    '{"a":1,"a":2}',
+    '{"a":',
+    '{"$oid":"12"}',
+    '{"$oid":12}',
+    '{"$numberInt":"2147483648"}',
+    '{"$numberInt":"-2147483649"}',
+    '{"$numberInt":"x"}',
+    '{"$numberInt":5}',
+    '{"$numberLong":"9223372036854775808"}',
+    '{"$numberDouble":"x"}',
+    '{"$numberDecimal":"x"}',
+    '{"$symbol":1}',
+    '{"$code":1}',
+    '{"$code":"x","$scope":1}',
+    '{"$code":1,"$scope":{}}',
+    '{"$date":"yesterday"}',
+    '{"$date":{"$numberInt":"5"}}',
+    '{"$date":5}',
+    '{"$uuid":"c8edabc3f7384ca3b68dab92a91478a3"}',
+    '{"$uuid":"zz"}',
+    '{"$binary":{"base64":"/w==","subType":"xyz"}}',
+    '{"$binary":{"base64":"/w==","subType":"0000"}}',
+    '{"$binary":{"base64":"!","subType":"00"}}',
+    '{"$binary":{"base64":"/w=="}}',
+    '{"$binary":{"subType":"00"}}',
+    '{"$binary":{"base64":"/w==","subType":"00","more":1}}',
+    '{"$binary":"/w=="}',
+    '{"$timestamp":{"t":-1,"i":1}}',
+    '{"$timestamp":{"t":"1","i":1}}',
+    '{"$timestamp":{"t":4294967296,"i":1}}',
+    '{"$regularExpression":{"pattern":1,"options":""}}',
+    '{"$dbPointer":{"$ref":"a","$id":"b"}}',
+    '{"$minKey":2}',
+    '{"$maxKey":"1"}',
+    '{"$oid":"507f1f77bcf86cd799439011","x":1}',
+    '{"x":1,"$numberInt":"1","y":2}',
+  ]
+  for text in wrong {
+    match extended.parse_value(text) {
+      ok(v) -> assert_eq(text, "refused, and it was {v.text()}")
+      err(e) -> assert(e.message.starts_with("mongodb: "))
+    }
+  }
+
+  // These are ordinary documents, and numbers of every size.
+  let fine: Map[String, String] = {
+    '{"$gt":5}': '{"$gt":{"$numberInt":"5"}}',
+    '{"$scope":5,"$gt":1}': '{"$scope":{"$numberInt":"5"},"$gt":{"$numberInt":"1"}}',
+    '{"$code":"x"}': '{"$code":"x"}',
+    '[1, 3000000000, 1.0, 1e3, 99999999999999999999]': '[{"$numberInt":"1"},{"$numberLong":"3000000000"},{"$numberDouble":"1.0"},{"$numberDouble":"1000.0"},{"$numberDouble":"1e20"}]',
+    '{"$numberDouble":"Infinity"}': '{"$numberDouble":"Infinity"}',
+    '{"$numberDouble":"-Infinity"}': '{"$numberDouble":"-Infinity"}',
+    '{"$numberDouble":"NaN"}': '{"$numberDouble":"NaN"}',
+    '{"$numberDouble":"-2.5"}': '{"$numberDouble":"-2.5"}',
+    '{"$binary":{"base64":"/w==","subType":"5"}}': '{"$binary":{"base64":"/w==","subType":"05"}}',
+    '{"$date":"2026-12-17T09:30:05.12-05:00"}': '{"$date":{"$numberLong":"1797517805120"}}',
+    "true": "true",
+    "null": "null",
+  }
+  for text in fine.keys() {
+    assert_eq(extended.write(extended.parse_value(text), true), fine[text] ?? "")
+  }
+
+  // The infinities keep their name in the relaxed text.
+  assert_eq(extended.write(extended.parse_value('{"$numberDouble":"Infinity"}'), false), '{"$numberDouble":"Infinity"}')
+}
+
+fn test_dates() {
+  let same: Map[String, Int] = {
+    "1970-01-01T00:00:00Z": 0,
+    "1969-12-31T23:59:59.999Z": -1,
+    "2000-02-29T12:00:00Z": 951_825_600_000,
+    "2026-12-17T14:30:05.120Z": 1_797_517_805_120,
+    "0000-01-01T00:00:00Z": dates.FIRST,
+    "9999-12-31T23:59:59.999Z": dates.LAST,
+    "1600-03-01T00:00:00Z": -11_670_912_000_000,
+  }
+  for text in same.keys() {
+    let ms = same[text] ?? 0
+    assert_eq(dates.parse(text), ms)
+    assert_eq(dates.iso(ms), text)
+  }
+  assert(empty(dates.iso(dates.FIRST - 1)))
+  assert(empty(dates.iso(dates.LAST + 1)))
+
+  // Offsets, and fractions of any length.
+  assert_eq(dates.parse("1970-01-01T00:00:00.1Z"), 100)
+  assert_eq(dates.parse("1970-01-01T00:00:00.1239999Z"), 123)
+  assert_eq(dates.parse("1970-01-01T00:00:00-05:00"), 18_000_000)
+  assert_eq(dates.parse("1970-01-01T05:30:00+0530"), 0)
+  assert_eq(dates.parse("1970-01-01T05:00:00+05"), 0)
+
+  let wrong = [
+    "",
+    "1970-01-01",
+    "1970/01/01T00:00:00Z",
+    "1970-01-01 00:00:00Z",
+    "197a-01-01T00:00:00Z",
+    "1970-13-01T00:00:00Z",
+    "1970-04-31T00:00:00Z",
+    "1900-02-29T00:00:00Z",
+    "2026-02-29T00:00:00Z",
+    "1970-01-32T00:00:00Z",
+    "1970-01-01T24:00:00Z",
+    "1970-01-01T00:60:00Z",
+    "1970-01-01T00:00:60Z",
+    "1970-01-01T00:00:00.Z",
+    "1970-01-01T00:00:00.5",
+    "1970-01-01T00:00:00z",
+    "1970-01-01T00:00:00+5:0",
+    "1970-01-01T00:00:00*05:00",
+    "1970-01-01T00:00:00+24:00",
+    "1970-01-01T00:00:00+05:60",
+  ]
+  for text in wrong {
+    assert_eq("{text} {empty(dates.parse(text))}", "{text} true")
+  }
+}
+
+fn test_decimals() -> ! {
+  // The same text comes back.
+  let same = [
+    "0", "-0", "1", "-1", "19.99", "0.001", "0.000001", "1E-7", "1.5E+20", "0E+3", "0.00", "123456789012345678", "1234567890123456789",
+    "1234567890123456789012345678901234", "-9.999999999999999999999999999999999E+6144", "1E-6176", "NaN", "Infinity", "-Infinity",
+    "12345678901234567.89012345678901234",
+  ]
+  for text in same {
+    assert_eq(Decimal128.from(text)?.text(), text)
+  }
+
+  // Written another way.
+  let other: Map[String, String] = {
+    "+1": "1",
+    "1e3": "1E+3",
+    "1.e+3": "1E+3",
+    ".5": "0.5",
+    "007": "7",
+    "inf": "Infinity",
+    "-INFINITY": "-Infinity",
+    "nan": "NaN",
+    "1E6112": "1.0E+6112",
+    "0E+99999999999999999999": "0E+6111",
+    "0E-99999999999999999999": "0E-6176",
+    "10E-6177": "1E-6176",
+    "10000000000000000000000000000000000": "1.000000000000000000000000000000000E+34",
+  }
+  for text in other.keys() {
+    assert_eq(Decimal128.from(text)?.text(), other[text] ?? "")
+  }
+  for text in ["", "-", ".", "1x", "1E", "1E+", "1Ex", "1.2.3", "E5", "1E6145", "1E-6177", "12345678901234567890123456789012345", "1E+2000000", "x".repeat(100)] {
+    assert(why(Decimal128.from(text)).contains("isn't a decimal number"))
+  }
+
+  // Digits that go over 34 count as 0, as the format says.
+  assert_eq(Decimal128(0x6C10_0000_0000_0000, 5).text(), "0")
+  assert_eq(Decimal128(0x3041_ED09_BEAD_87C0, 0x378D_8E64_0000_0000).text(), "0")
+
+  // As BinX's own numbers.
+  assert_eq("{Decimal128.from("-19.99")?.decimal() ?? 0.0}", "-19.99")
+  assert_eq("{Decimal128.from("2E+3")?.decimal() ?? 0.0}", "2000")
+  assert_eq("{Decimal128.from("0E+3")?.decimal() ?? 1.0}", "0")
+  assert_eq("{Decimal128.from("0.0005")?.decimal() ?? 0.0}", "0.0005")
+  for text in ["NaN", "Infinity", "1E+40", "1E-40"] {
+    assert(empty(Decimal128.from(text)?.decimal()))
+  }
+  assert_eq(Decimal128.from("2.5")?.float(), 2.5)
+  assert((Decimal128.from("NaN")?.float() ?? 0.0).is_nan())
+  assert((Decimal128.from("Infinity")?.float() ?? 0.0) > 1.0e308)
+  assert((Decimal128.from("-Infinity")?.float() ?? 0.0) < -1.0e308)
+
+  // A Decimal with more digits than 34 is rounded.
+  let long = "-1234567890.123456789012345678901234567".to_decimal() ?? 0.0
+  let kept = Decimal128.of(long).text()
+  assert(kept.starts_with("-1234567890.12345678901234567"))
+  assert(kept.len() <= 36)
+}
+
+private fn make_ids(all: Channel[String]) {
+  for _ in 0..50 {
+    all.send(mongodb.new_id().hex)
+  }
+}
+
+fn test_ids() -> ! {
+  let id = mongodb.id(ID.upper())
+  assert_eq(id.text(), ID)
+  assert(id.valid())
+  assert_eq(id.time().unix(), 1_350_508_407)
+  for text in ["", "507f1f77bcf86cd79943901", "507f1f77bcf86cd79943901g"] {
+    assert(why(mongodb.id(text)).contains("24 hex digits"))
+    assert(not mongodb.ObjectId(text).valid())
+  }
+  assert_eq(mongodb.ObjectId().time().unix(), 0)
+
+  // New ones differ, also when many processes make them, and grow.
+  var last = ""
+  let all: Channel[String] = channel()
+  for _ in 0..20 {
+    spawn make_ids(all)
+  }
+  var seen: Map[String, Bool] = {}
+  for _ in 0..1_000 {
+    seen[all.receive() ?? ""] = true
+  }
+  assert_eq(seen.len(), 1_000)
+  last = mongodb.new_id().hex
+  assert(last.slice(0, 8) >= "6000")
+  assert((mongodb.new_id().time().unix() - time.now().unix()) < 2)
+}
+
+fn test_vectors() -> ! {
+  let floats = vectors.floats_vector([1.0, -0.5])
+  assert_eq(floats.text(), '{"$binary":{"base64":"JwAAAIA/AAAAvw==","subType":"09"}}')
+  assert_eq(floats.vector()?, vectors.Floats([1.0, -0.5]))
+
+  let small = vectors.small_vector([127, -7])
+  assert_eq((small.bytes() ?? no_bytes()).hex(), "03007ff9")
+  assert_eq(small.vector()?, vectors.Small([127, -7]))
+  assert(why(vectors.small_vector([128])).contains("-128 to 127"))
+  assert(why(vectors.small_vector([-129])).contains("-128 to 127"))
+
+  let bits = vectors.bits_vector([true, false, true, false, false, false, false, false, true])
+  assert_eq((bits.bytes() ?? no_bytes()).hex(), "1007a080")
+  assert_eq(bits.vector()?, vectors.Bits([true, false, true, false, false, false, false, false, true]))
+  assert_eq((vectors.bits_vector([]).bytes() ?? no_bytes()).hex(), "1000")
+
+  assert(empty(mongodb.Null.vector()?))
+  assert(empty(mongodb.Binary(raw("ff"), 0).vector()?))
+  for hex in ["03", "1008ff", "1001", "1001ff", "030100", "2700000000", "5500"] {
+    assert(why(vectors.read(raw(hex))).starts_with("mongodb: "))
+  }
+}
+
+fn test_hex() {
+  assert_eq((bytes_from_hex("0aFf") ?? no_bytes()).hex(), "0aff")
+  assert(empty(bytes_from_hex("0")))
+  assert(empty(bytes_from_hex("0g")))
+  assert(empty(bytes_from_hex("/0")))
+}

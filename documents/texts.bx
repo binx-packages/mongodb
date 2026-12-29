@@ -32,7 +32,7 @@ fn write_id(given: Out, name: String, text: String, kind: Kind, fresh: Bool) -> 
 fn read(s: Spot, name: String, kind: Kind) -> String! {
   match kind {
     AsObjectId -> s.is_null() ? "" : id_text(s, name)?
-    AsUuid -> uuid(s, name)?
+    AsUuid -> s.is_null() ? "" : uuid(s, name)?
     _ -> string(s, name)?
   }
 }

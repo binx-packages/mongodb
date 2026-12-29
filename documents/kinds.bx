@@ -3,6 +3,12 @@
   doesn't say it. An inner part of the mongodb package.
 */
 
+import time
+
+// 1 January 1970: the default value for a date that isn't optional,
+// `made: time.Time = mongodb.EPOCH`.
+let EPOCH = time.Time(0, 0, none)
+
 enum Kind {
   // As its type says.
   AsIs = "as_is"

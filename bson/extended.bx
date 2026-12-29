@@ -144,14 +144,15 @@ let WRAPPERS = [
 ]
 
 // A document from its text: Invalid when it isn't one, with what is wrong.
-fn read_doc(text: String) -> Doc! {
-  match read(text)? {
+fn parse(text: String) -> Doc! {
+  match parse_value(text)? {
     Nested(d) -> d
     _ -> return Invalid("mongodb: this JSON isn't a document: it must be between \{ and \}")
   }
 }
 
-fn read(text: String) -> Value! {
+// Any value from its text.
+fn parse_value(text: String) -> Value! {
   let limits = Limits()
   let options = jsonvalue.Options(duplicates: "error", max_depth: limits.max_depth, max_size: limits.max_size)
   let tree = jsonvalue.parse_with(text, options) catch e {
@@ -355,6 +356,14 @@ private fn uuid_in(name: String, v: jsonvalue.Value) -> Bytes! {
   match uuid_bytes(text) {
     some(b) -> b
     none -> return refused(name, "a UUID like c8edabc3-f738-4ca3-b68d-ab92a91478a3")
+  }
+}
+
+// A UUID as a value: Invalid when the text isn't one.
+fn uuid(text: String) -> Value! {
+  match uuid_bytes(text) {
+    some(b) -> values.Binary(b, 4)
+    none -> return Invalid("mongodb: a UUID is written like c8edabc3-f738-4ca3-b68d-ab92a91478a3, and this text isn't", {"uuid": "must be a UUID"})
   }
 }
 

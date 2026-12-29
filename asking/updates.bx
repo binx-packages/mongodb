@@ -319,7 +319,7 @@ fn computed(steps: Pipeline) -> Change! {
 */
 @code(json)
 fn change_from(json: String) -> Change! {
-  raw_change(extended.read_doc(json)?)
+  raw_change(extended.parse(json)?)
 }
 
 // A document of operators as changes. It's obeyed: never give it one that came

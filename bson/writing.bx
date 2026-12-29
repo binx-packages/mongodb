@@ -268,6 +268,10 @@ type Out {
   }
 
   var fn uuid(self, name: String, text: String) {
+    if text == "" {
+      self.no_value(name)
+      return
+    }
     match uuid_bytes(text) {
       some(b) -> self.binary(name, b, 4)
       none -> self.refuse("the field {name} must be a UUID like c8edabc3-f738-4ca3-b68d-ab92a91478a3")

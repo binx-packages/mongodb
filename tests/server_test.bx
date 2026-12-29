@@ -230,7 +230,7 @@ fn test_every_change() -> ! {
     }
     let d = c.get(1)?.without("_id")
     if not want.contains("$x") {
-      let wanted = extended.read_doc(want)?
+      let wanted = extended.parse(want)?
       for name in wanted.names {
         assert_eq("{name} {(d.get(name) ?? mongodb.Null).text()}", "{name} {(wanted.get(name) ?? mongodb.Null).text()}")
       }

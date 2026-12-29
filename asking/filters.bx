@@ -432,7 +432,7 @@ fn either(filters: List[Filter]) -> Filter {
 */
 @code(json)
 fn filter(json: String) -> Filter! {
-  raw_filter(extended.read_doc(json)?)
+  raw_filter(extended.parse(json)?)
 }
 
 // A document as a filter. Every operator in it is obeyed: never give it a

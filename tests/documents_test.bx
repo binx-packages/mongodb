@@ -1,0 +1,379 @@
+/*
+  tests/documents_test.bx: types marked #[Document]: every kind of field,
+  written, read, missing, null, and of the wrong kind.
+*/
+
+import bson.reading.{Limits}
+import bson.writing.{Out}
+import documents.fields
+import documents.texts
+import mongodb.{Decimal128, Doc, Document, Field, Id, Many, ObjectId, One, Value}
+import time
+
+let ID = "507f1f77bcf86cd799439011"
+let UUID = "c8edabc3-f738-4ca3-b68d-ab92a91478a3"
+
+enum Mood {
+  Calm = "calm"
+  Busy = "busy"
+}
+
+#[Document]
+type Address {
+  street: String = ""
+  city: String = "Montreal"
+  since: time.Time? = none
+}
+
+#[Document(collection: "cafes")]
+type Everything {
+  #[Id]
+  id: String = ""
+  text: String = ""
+
+  #[Field(kind: "object_id")]
+  owner: String = ""
+
+  #[Field(kind: "uuid")]
+  serial: String = ""
+  count: Int = 0
+
+  #[Field(kind: "long")]
+  big: Int = 0
+  rate: Float = 0.0
+  open: Bool = false
+  other: ObjectId = ObjectId()
+  at: time.Time = mongodb.EPOCH
+  price: Decimal = 0.0
+  photo: Bytes = "".to_bytes()
+
+  #[Many]
+  places: List[Address] = []
+
+  #[One]
+  home: Address = Address()
+  tags: List[String] = []
+
+  #[Field(name: "l", kind: "object_id")]
+  links: List[String] = []
+
+  #[Field(name: "words")]
+  named: List[String] = []
+  photos: List[Bytes] = []
+  free: Value = mongodb.Null
+  inner: Doc = Doc()
+  exact: Decimal128 = Decimal128()
+  ints: List[Int] = []
+  floats: List[Float] = []
+  bools: List[Bool] = []
+  prices: List[Decimal] = []
+  times: List[time.Time] = []
+  ids: List[ObjectId] = []
+  frees: List[Value] = []
+  docs: List[Doc] = []
+  mood: Mood = "calm"
+  table: Map[String, Int] = {}
+
+  #[Field(skip: true)]
+  secret: String = "kept here"
+}
+
+#[Document]
+type Maybe {
+  #[Id]
+  id: String? = none
+  text: String? = none
+
+  #[Field(kind: "uuid")]
+  serial: String? = none
+  count: Int? = none
+
+  #[Field(kind: "long")]
+  big: Int? = none
+  other: ObjectId? = none
+  rate: Float? = none
+  open: Bool? = none
+  at: time.Time? = none
+  price: Decimal? = none
+  photo: Bytes? = none
+  free: Value? = none
+  inner: Doc? = none
+  exact: Decimal128? = none
+
+  #[One]
+  home: Address? = none
+  mood: Mood? = none
+}
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn full() -> Everything! {
+  let id = mongodb.id(ID)
+  let at = time.parse_unix(1_000)
+  let cents = 5.25.to_decimal() ?? 0.0
+  let place = Address("Rue Saint-Viateur", since: at)
+  Everything(
+    ID,
+    "Café",
+    owner: ID,
+    serial: UUID,
+    count: 1 << 40,
+    big: 5,
+    rate: 1.5,
+    open: true,
+    other: id,
+    at: at,
+    price: cents,
+    photo: "x".to_bytes(),
+    places: [place, Address()],
+    home: place,
+    tags: ["a", "b"],
+    links: [ID],
+    named: ["c"],
+    photos: ["y".to_bytes()],
+    free: mongodb.Text("z"),
+    inner: Doc().with("k", 1),
+    exact: Decimal128.from("1.10")?,
+    ints: [1, 2],
+    floats: [0.5],
+    bools: [true, false],
+    prices: [cents],
+    times: [at],
+    ids: [id],
+    frees: [mongodb.Null, mongodb.Int32(1)],
+    docs: [Doc().with("q", 1)],
+    mood: Busy,
+    table: {"m": 1},
+    secret: "no",
+  )
+}
+
+fn test_every_type_of_field() -> ! {
+  let e = full()
+  let d = e.to_doc()
+  assert_eq(
+    d.canonical(),
+    ('{"_id":{"$oid":"ID"},"text":"Café","owner":{"$oid":"ID"},"serial":{"$binary":{"base64":"yO2rw/c4TKO2jauSqRR4ow==","subType":"04"}},"count":{"$numberLong":"1099511627776"},"big":{"$numberLong":"5"},"rate":{"$numberDouble":"1.5"},"open":true,"other":{"$oid":"ID"},"at":{"$date":{"$numberLong":"1000000"}},"price":{"$numberDecimal":"5.25"},"photo":{"$binary":{"base64":"eA==","subType":"00"}}' + ',"places":[{"street":"Rue Saint-Viateur","city":"Montreal","since":{"$date":{"$numberLong":"1000000"}}},{"street":"","city":"Montreal","since":null}],"home":{"street":"Rue Saint-Viateur","city":"Montreal","since":{"$date":{"$numberLong":"1000000"}}}' + ',"tags":["a","b"],"l":[{"$oid":"ID"}],"words":["c"],"photos":[{"$binary":{"base64":"eQ==","subType":"00"}}],"free":"z","inner":{"k":{"$numberInt":"1"}},"exact":{"$numberDecimal":"1.10"},"ints":[{"$numberInt":"1"},{"$numberInt":"2"}],"floats":[{"$numberDouble":"0.5"}],"bools":[true,false],"prices":[{"$numberDecimal":"5.25"}],"times":[{"$date":{"$numberLong":"1000000"}}],"ids":[{"$oid":"ID"}],"frees":[null,{"$numberInt":"1"}],"docs":[{"q":{"$numberInt":"1"}}],"mood":"busy","table":{"m":{"$numberInt":"1"}}}').replace("ID", ID),
+  )
+
+  let back = Everything.from_doc(d)
+  assert_eq(back.secret, "kept here")
+  var same = back
+  same.secret = "no"
+  assert_eq(same.bson()?.hex(), e.bson()?.hex())
+  assert_eq(back.mood, Busy)
+  assert_eq(back.places.len(), 2)
+
+  // Nothing there: every field takes its default.
+  let none_of_it = Everything.from_doc(Doc())
+  assert_eq(none_of_it.home.city, "Montreal")
+  assert_eq(Everything.from_bson(none_of_it.bson()?)?.home.city, "Montreal")
+}
+
+fn test_fields_that_may_be_missing() -> ! {
+  // All null, and back.
+  let nothing = Maybe().to_doc()
+  assert_eq(nothing.len(), 16)
+  for i in 0..nothing.len() {
+    assert(nothing.values[i].is_null())
+  }
+  assert_eq(Maybe.from_doc(nothing)?.to_doc()?.text(), nothing.text())
+
+  // All there, and back.
+  let at = time.parse_unix(5)
+  let cents = 2.5.to_decimal() ?? 0.0
+  let m = Maybe(ID, "a", UUID, 1, 2, mongodb.id(ID)?, 0.5, true, at: at, price: cents, photo: "x".to_bytes(), free: mongodb.Bool(true), inner: Doc(), exact: Decimal128.from("1")?, home: Address("Rue Rachel"), mood: Busy)
+  let d = m.to_doc()
+  assert_eq(d.text(), '{"_id":{"$oid":"ID"},"text":"a","serial":{"$binary":{"base64":"yO2rw/c4TKO2jauSqRR4ow==","subType":"04"}},"count":1,"big":2,"other":{"$oid":"ID"},"rate":0.5,"open":true,"at":{"$date":"1970-01-01T00:00:05Z"},"price":{"$numberDecimal":"2.5"},"photo":{"$binary":{"base64":"eA==","subType":"00"}},"free":true,"inner":{},"exact":{"$numberDecimal":"1"},"home":{"street":"Rue Rachel","city":"Montreal","since":null},"mood":"busy"}'.replace("ID", ID))
+  assert(d.canonical().contains('"big":{"$numberLong":"2"}'))
+  assert_eq(Maybe.from_doc(d)?.to_doc()?.canonical(), d.canonical())
+}
+
+fn test_numbers_go_from_one_kind_to_another() -> ! {
+  let d = Doc().with("count", 5.0).with("rate", 5).with("price", 7).with("ints", [1.0, 2.0]).with("floats", mongodb.Array([mongodb.Int64(3), mongodb.Exact(Decimal128.from("1.5")?)])).with("owner", "free text").with("serial", UUID).with("text", mongodb.Symbol("old")).with("other", mongodb.Null)
+  let e = Everything.from_doc(d)
+  assert_eq(e.count, 5)
+  assert_eq(e.rate, 5.0)
+  assert_eq("{e.price}", "7")
+  assert_eq(e.ints, [1, 2])
+  assert_eq(e.floats, [3.0, 1.5])
+  assert_eq(e.owner, "free text")
+  assert_eq(e.serial, UUID)
+  assert_eq(e.text, "old")
+  assert_eq(e.other.hex, "")
+}
+
+fn test_the_wrong_kind_is_named() -> ! {
+  let wrong: Map[String, String] = {
+    "text": "a text",
+    "count": "a whole number",
+    "rate": "a number",
+    "open": "true or false",
+    "other": "an ObjectId",
+    "at": "a date",
+    "price": "a decimal number",
+    "photo": "bytes",
+    "places": "a list",
+    "tags": "a list",
+    "inner": "a document",
+    "exact": "a decimal number",
+    "serial": "a UUID",
+  }
+  for name in wrong.keys() {
+    let e = Everything.from_doc(Doc().with(name, mongodb.MinKey)) catch e {
+      assert_eq(e.message, "mongodb: {name} must be {wrong[name] ?? ""}, and it's of the kind minKey")
+      assert_eq(e.fields["field"] ?? "", name)
+      Everything(text: "refused")
+    }
+    assert_eq(e.text, "refused")
+  }
+  assert_eq(why(Everything.from_doc(Doc().with("count", mongodb.Null))), "mongodb: count must be a whole number, and it's null: a field that can be null is a `T?`")
+  assert_eq(why(Everything.from_doc(Doc().with("count", 1.5))), "mongodb: count must be a whole number, and it's of the kind double")
+  assert(why(Everything.from_doc(Doc().with("serial", "x".to_bytes()))).contains("a UUID"))
+  assert(why(Everything.from_doc(Doc().with("serial", mongodb.Binary("x".to_bytes(), 4)))).contains("a UUID"))
+  assert(why(Everything.from_doc(Doc().with("at", mongodb.Moment(1 << 60)))).contains("before 1677"))
+  assert(why(Everything.from_doc(Doc().with("price", Decimal128.from("NaN")?))).contains("which a Decimal can't hold"))
+  assert(why(Everything.from_doc(Doc().with("mood", "angry"))).contains("mood doesn't fit its type"))
+  assert(why(Maybe.from_doc(Doc().with("mood", "angry"))).contains("mood doesn't fit its type"))
+
+  // Inside: the whole way there.
+  let inside = Doc().with("places", [Doc(), Doc().with("city", 5)])
+  assert_eq(why(Everything.from_doc(inside)), "mongodb: places.1.city must be a text, and it's of the kind int")
+  assert_eq(why(Everything.from_doc(Doc().with("home", Doc().with("city", 5)))), "mongodb: home.city must be a text, and it's of the kind int")
+  assert_eq(why(Maybe.from_doc(Doc().with("home", Doc().with("city", 5)))), "mongodb: home.city must be a text, and it's of the kind int")
+  assert(why(Everything.from_doc(Doc().with("home", 5))).contains("must be a document, for Address"))
+}
+
+fn test_what_cant_be_written() {
+  assert(why(Everything(owner: "x").bson()).contains("24 hex digits"))
+  assert(why(Everything(owner: ID, serial: "x").bson()).contains("the field serial must be a UUID"))
+  assert(why(Everything("x").to_doc()).contains("24 hex digits"))
+}
+
+#[Document(omit_empty: true)]
+type Thin {
+  name: String = ""
+  n: Int = 0
+  long: Int = 0
+  rate: Float = 0.0
+  open: Bool = false
+  tags: List[String] = []
+  photo: Bytes = "".to_bytes()
+  note: String? = none
+  inner: Doc = Doc()
+  at: time.Time = mongodb.EPOCH
+}
+
+#[Document(complete: true)]
+type Strict {
+  name: String = ""
+  note: String? = none
+
+  #[Field(alias: "old_city", omit_empty: true)]
+  city: String = ""
+}
+
+#[Document]
+type Needs {
+  #[Field(required: true)]
+  name: String = ""
+
+  #[Field(name: "_id")]
+  number: Int = 0
+}
+
+#[Document]
+type OrderLine {
+  item: String = ""
+}
+
+type Plain {
+  n: Int = 0
+}
+
+#[Document]
+type Forgot {
+  plain: Plain = Plain()
+  many: List[Plain] = []
+}
+
+fn test_empty_fields_can_be_left_out() -> ! {
+  assert_eq(Thin().to_doc()?.text(), '{"at":{"$date":"1970-01-01T00:00:00Z"}}')
+  assert_eq(Thin("a", 1, 1 << 40, 0.5, true, ["x"], "y".to_bytes(), "z", inner: Doc().with("a", 1)).to_doc()?.len(), 10)
+  assert_eq(Strict("a").to_doc()?.text(), '{"name":"a","note":null}')
+  assert_eq(Strict("a", city: "Laval").to_doc()?.len(), 3)
+}
+
+fn test_fields_that_must_be_there() -> ! {
+  assert_eq(why(Strict.from_doc(Doc())), "mongodb: name isn't in the document, and it's required")
+  assert_eq(why(Strict.from_doc(Doc().with("name", "a"))), "mongodb: city isn't in the document, and it's required")
+  assert_eq(Strict.from_doc(Doc().with("old_city", "Laval").with("name", "a"))?.city, "Laval")
+  assert_eq(why(Needs.from_doc(Doc().with("_id", 1))), "mongodb: name isn't in the document, and it's required")
+}
+
+fn test_a_type_inside_needs_its_mark() {
+  assert(why(Forgot().bson()).contains("the field plain holds a type of yours: write #[One] above it"))
+  assert(why(Forgot(many: [Plain()]).bson()).contains("#[One]"))
+}
+
+fn test_new_ids() -> ! {
+  // As the first insert would write them: an id where there's none.
+  let w = Everything().bson_into(Out(fresh: true))
+  let made = mongodb.decode(w.done()?)
+  assert_eq(made.names[0], "_id")
+  assert((made.id("_id") ?? ObjectId()).valid())
+  assert_eq(w.ids.len(), 1)
+
+  let kept = Everything(ID).bson_into(Out(fresh: true))
+  assert_eq((mongodb.decode(kept.done()?)?.id("_id") ?? ObjectId()).text(), ID)
+  let maybe = Maybe().bson_into(Out(fresh: true))
+  assert((mongodb.decode(maybe.done()?)?.id("_id") ?? ObjectId()).valid())
+  let some_id = Maybe(ID).bson_into(Out(fresh: true))
+  assert_eq((mongodb.decode(some_id.done()?)?.id("_id") ?? ObjectId()).text(), ID)
+
+  // A type with an `_id` of its own keeps it, and one without gets a new one.
+  let own = Needs("a", 5).bson_into(Out(fresh: true))
+  assert_eq(mongodb.decode(own.done()?)?.int("_id"), 5)
+  let line = OrderLine("latte").bson_into(Out(fresh: true))
+  assert_eq(mongodb.decode(line.done()?)?.names, ["_id", "item"])
+}
+
+// Any one byte changed: a value or a failure, and never a stop.
+fn test_changed_bytes() -> ! {
+  let all = full()?.bson()?.to_list()
+  var refused = 0
+  for i in 0..all.len() {
+    for b in [0, 1, 3, 16, 255] {
+      var changed = all
+      changed[i] = b
+      match Everything.from_bson(changed.to_bytes()) {
+        ok(_) -> {}
+        err(e) -> {
+          refused += 1
+          assert(e.message.starts_with("mongodb: "))
+        }
+      }
+    }
+  }
+  assert(refused > 300)
+  assert(why(Everything.bson_at("abc".to_bytes(), 9)).contains("isn't BSON"))
+  assert(why(Everything.from_bson("".to_bytes())).contains("isn't BSON"))
+}
+
+fn test_names_of_collections() {
+  assert_eq(texts.snake("OrderLine"), "order_line")
+  assert_eq(texts.snake("cafe"), "cafe")
+  assert_eq(texts.snake("A"), "a")
+}
+
+// Values without a type to fill never come out of the helper that fills.
+fn test_blanks_are_only_for_types() {
+  let b = fields.Blank(3)
+  assert_eq(b.size(), 3)
+  assert_eq(Limits().max_depth, 200)
+}

@@ -9,7 +9,7 @@
 
 import crypto
 import time
-import bson.bits.{bytes_from_hex, hex_digit}
+import bson.bits.{bytes_from_hex, hex_digit, no_bytes}
 
 // The place of a program's id maker: see `new_id`.
 let MAKERS = "mongodb: new ids"
@@ -22,9 +22,10 @@ type ObjectId {
     self.hex
   }
 
-  // The second it was made.
+  // The second it was made: 1970 for a text that isn't an id.
   fn time(self) -> time.Time {
-    time.from_unix((bytes_from_hex(self.hex.slice(0, 8)) ?? ZERO.to_bytes()).uint32_be(0))
+    let b = bytes_from_hex(self.hex) ?? no_bytes()
+    time.from_unix(b.len() == 12 ? b.uint32_be(0) : 0)
   }
 
   // Whether it's 24 hex digits.
@@ -32,8 +33,6 @@ type ObjectId {
     is_id(self.hex)
   }
 }
-
-let ZERO = "\0\0\0\0"
 
 fn is_id(text: String) -> Bool {
   if text.len() != 24 {

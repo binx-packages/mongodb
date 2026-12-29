@@ -77,7 +77,7 @@ fn test_the_corpus() -> ! {
         none -> {}
       }
       if not flag(c, "lossy") {
-        match extended.read_doc(canonical) {
+        match extended.parse(canonical) {
           ok(x) -> {
             let again = x.to_bytes() catch _ { no_bytes() }
             if again.hex() != hex {
@@ -100,7 +100,7 @@ fn test_the_corpus() -> ! {
         none -> {}
       }
       match text(c, "degenerate_extjson") {
-        some(t) -> match extended.read_doc(t) {
+        some(t) -> match extended.parse(t) {
           ok(x) -> {
             let again = x.to_bytes() catch _ { no_bytes() }
             if again.hex() != hex {
@@ -130,7 +130,7 @@ fn test_the_corpus() -> ! {
           err(_) -> {}
         }
       } else {
-        match extended.read_doc(t) {
+        match extended.parse(t) {
           ok(d) -> match d.to_bytes() {
             ok(_) -> bad.push("{name}: {text(c, "description") ?? "?"}: {t} read as {d.canonical()}")
             err(_) -> {}

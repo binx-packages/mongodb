@@ -9,7 +9,7 @@
 import base64
 import json
 import bson.dates
-import bson.extended.{quoted, read_doc}
+import bson.extended.{quoted}
 import bson.values.{Doc, Value, uuid_text}
 
 fn json_of(v: Value) -> String {
@@ -74,10 +74,4 @@ fn unquoted(v: Value) -> String {
 
 fn filled[T](d: Doc) -> T! {
   json.decode(json_of(values.Nested(d)))
-}
-
-// Any value that json.encode takes, as a document: Invalid when it isn't an
-// object.
-fn doc_from(value: Json) -> Doc! {
-  read_doc(value)
 }

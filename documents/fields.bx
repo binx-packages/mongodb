@@ -378,7 +378,7 @@ fn write_json(given: Out, name: String, kind: String, text: String) -> Out {
     w.refuse("the field {name} holds a type of yours: write #[One] above it, or #[Many] for a list")
     return w
   }
-  match extended.read(text) {
+  match extended.parse_value(text) {
     ok(v) -> w.value(name, v)
     err(e) -> w.refuse(e.message)
   }
