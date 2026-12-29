@@ -70,6 +70,7 @@ Whole programs to copy are in [examples](examples): [cafes.bx](examples/cafes.bx
 - [Logs, traces and events](#logs-traces-and-events)
 - [Logging in](#logging-in)
 - [Settings](#settings)
+- [Every type](#every-type)
 - [Limits](#limits)
 - [Speed](#speed)
 - [Tests](#tests)
@@ -541,6 +542,37 @@ Those of the address have the same names in every driver. `mongodb.settings(addr
 | `proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword` | `proxy_host`, `proxy_port`, `proxy_user`, `proxy_password` | no proxy (SOCKS5) |
 
 Only as fields: `choose` (a function that gets the servers an operation may go to and gives those that will do), `library` and `library_version` (of a library built on this one, for the server's logs), `api` (`ServerApi(version: "1", strict:, deprecation_errors:)`, the versioned API), `hooks`, `transaction_ms` (120,000), `check_idle_ms` (1,000: a connection that rested longer is looked at first), `srv_rescan_ms` (60,000), `srv_check`, `dns_servers`, `zstd_level` (3), `plain_without_tls`, `oidc_hosts`, `read_level_named`, and what a server may send: `max_message` (50 MB), `max_depth` (200), `max_values` (4 million).
+
+## Every type
+
+What the names in the editor's list are. An option of one of these kinds also takes its text: `level: "majority"` is `ReadLevel.Majority`.
+
+| Name | What it is |
+|---|---|
+| `Client`, `Database`, `Collection` | The connection, and the two places inside it |
+| `Find`, `Aggregate` | A question that wasn't asked yet: each function gives a new one with a choice more |
+| `Cursor` | Documents one by one, while they arrive. `TimeFor`: whether `within` counts all of it or each batch. `Tail`: whether it stays open at the end of a capped collection |
+| `Filter`, `Change`, `Pipeline` | What to look for, what to change, and the steps of `aggregate`. `BsonType`: the kinds that `of_type` asks for |
+| `Expression`, `Total` | What a pipeline puts in a field, and one field of what `group` gives |
+| `Matched`, `NotMatched` | What `merge` does with a document that the other collection has, and with one that it hasn't |
+| `Doc`, `Value` | A document of any shape, and any value in it. `Valued` is the interface of what `with("city", ...)` takes: a type of yours can be one, with `to_bson` |
+| `Kind` | How a `#[Field]` is stored: as an ObjectId, a UUID, always in 64 bits |
+| `Vector` | Numbers for a vector search: `floats_vector`, `small_vector` (one byte each) and `bits_vector` make one |
+| `Form`, `Raw` | How documents become values of a type (`Cafe.form()`), and a document as the bytes that came |
+| `Bulk`, `ClientBulk` | Writes to one collection, or to any of them, sent together. `WriteDone` and `WriteError` say how each one went |
+| `Explained` | What `explain` tells: only the plan, or also what happened when it ran |
+| `Session` | A chain of operations, and its transactions |
+| `Changes`, `ChangeEvent` | What `watch` gives. `ChangeKind`: what happened. `FullDocument` and `BeforeDocument`: whether the whole document comes too, as it is now and as it was |
+| `Bucket`, `Upload`, `Download`, `StoredFile` | Files in the database: the place, one on its way in, one on its way out, and what is known of it |
+| `Index`, `IndexInfo`, `IndexKind`, `SearchKind` | An index to make, one that is there, and how a field is in it |
+| `CollectionInfo`, `DatabaseInfo` | One that is there. `Granularity`, `Validation`, `OnBreak`: options of a new collection |
+| `ReadPreference`, `ReadMode`, `ReadLevel`, `WriteConcern` | Which server answers, and how sure a read or a write is |
+| `Host`, `Compressor`, `Mechanism`, `Watching` | Settings: a server's place, how messages are made smaller, how to log in, how the servers are watched |
+| `Token`, `TokenAsked`, `TokenSource` | Logging in with OIDC: the token, what your function is told, and where else it can come from |
+| `Topology`, `TopologyKind`, `Server`, `ServerKind` | What the client knows of the servers |
+| `CommandStarted`, `CommandDone`, `PoolEvent`, `PoolChange`, `ServerEvent`, `ServerChange`, `LogLevel` | What the functions of `Hooks` are told |
+
+`mongodb.parse_value(text)` reads one value from JSON, as `parse` does a document. An `ObjectId` answers `valid()`: whether it's 24 hex digits; a `Decimal128` answers `is_nan()` and `is_infinite()`. `update_all`, `delete_all`, `find_and_update`, `find_and_replace` and `find_and_delete` have a twin that ends in `_with` and takes options.
 
 ## Limits
 
