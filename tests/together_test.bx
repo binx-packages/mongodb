@@ -1,0 +1,342 @@
+/*
+  tests/together_test.bx: groups of writes to one collection and to several,
+  and cursors: what's sent, how it's split, and what comes of failures.
+*/
+
+import mongodb.{Doc, Written}
+import shared
+import tests.pretend.{Act, Pretend, cursor, fault, hello, start}
+
+private type Room {
+  server: Pretend
+  client: mongodb.Client
+  cafes: mongodb.Collection[Doc]
+
+  fn end(self) {
+    self.client.close()
+    self.server.stop()
+  }
+
+  // The names of what was asked, and how many writes each had.
+  fn sizes(self, name: String) -> String {
+    var out: List[String] = []
+    for d in self.server.all() {
+      match d.list(name) {
+        some(l) -> out.push("{l.len()}")
+        none -> {}
+      }
+    }
+    out.join(" ")
+  }
+}
+
+private fn room(options: String, act: fn(Doc) -> Act) -> Room! {
+  let s = start(act)?
+  let c = mongodb.connect(s.uri(options))?
+  Room(s, c, c.default_database()?.collection("cafes"))
+}
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn all() -> mongodb.Filter {
+  mongodb.all()
+}
+
+private fn bad() -> mongodb.Filter {
+  mongodb.equals("$x", 1)
+}
+
+// ================================================================ several collections
+
+private fn went(d: Doc, inserted: Int, items: List[Doc]) -> Doc {
+  cursor(0, "firstBatch", items).with("nErrors", 0).with("nInserted", inserted).with("nMatched", 2).with("nModified", 1).with("nUpserted", 1).with("nDeleted", 3).merged(d)
+}
+
+fn test_the_words_of_a_group_over_collections() -> ! {
+  let made = Doc().with("ok", 1).with("idx", 3).with("n", 1).with("upserted", Doc().with("_id", 77))
+  let r = room("retryWrites=true", fn(d) => d.names[0] == "bulkWrite" ? pretend.Say(went(Doc(), 1, [Doc().with("ok", 1).with("idx", 0), made])) : pretend.Usual)
+  let others = r.client.database("other").collection("teas")
+  var g = r.client.bulk_with(mongodb.BulkOptions(ordered: false, skip_rules: true, variables: Doc().with("v", 1)))
+  g.insert(r.cafes, Doc().with("_id", 5))
+  g.update(others, mongodb.equals("a", 1), mongodb.set("b", 2))
+  g.update_all(r.cafes, all(), mongodb.set("lines.$[x].n", 1).only_items("x", mongodb.equals("x.n", 0)))
+  g.update_with(r.cafes, all(), mongodb.set("b", 2), false, mongodb.UpdateOptions(upsert: true, sort: Doc().with("a", 1), hint: mongodb.Text("a_1"), collation: mongodb.Collation("fr")))
+  g.replace(others, all(), Doc().with("c", 1))
+  g.replace_with(others, all(), Doc(), mongodb.UpdateOptions(upsert: true))
+  g.delete(others, all())
+  g.delete_all(others, all())
+  g.delete_with(r.cafes, all(), true, mongodb.DeleteOptions(hint: mongodb.Text("a_1"), collation: mongodb.Collation("fr")))
+  assert_eq(g.len(), 9)
+  let done = g.run()
+  assert_eq("{done.inserted} {done.matched} {done.modified} {done.upserted} {done.deleted}", "1 2 1 1 3")
+  assert_eq((done.upserts[3] ?? mongodb.Null).int(), 77)
+  assert_eq(done.ids.len(), 1)
+
+  let d = r.server.next()
+  assert_eq(d.string("$db"), "admin")
+  assert(not d.has("txnNumber"))
+  assert_eq(d.without("lsid").without("$db").without("ops").json(), '{"bulkWrite":1,"errorsOnly":false,"ordered":false,"bypassDocumentValidation":true,"let":{"v":1},"nsInfo":[{"ns":"shop.cafes"},{"ns":"other.teas"}]}')
+  assert_eq(
+    (d.get("ops") ?? mongodb.Null).text(),
+    '[{"insert":0,"document":{"_id":5}},{"update":1,"filter":{"a":1},"updateMods":{"$set":{"b":2}}},{"update":0,"filter":{},"updateMods":{"$set":{"lines.$[x].n":1}},"multi":true,"arrayFilters":[{"x.n":0}]},{"update":0,"filter":{},"updateMods":{"$set":{"b":2}},"upsert":true,"sort":{"a":1},"hint":"a_1","collation":{"locale":"fr","strength":3}},{"update":1,"filter":{},"updateMods":{"c":1}},{"update":1,"filter":{},"updateMods":{},"upsert":true},{"delete":1,"filter":{},"multi":false},{"delete":1,"filter":{},"multi":true},{"delete":0,"filter":{},"multi":true,"hint":"a_1","collation":{"locale":"fr","strength":3}}]',
+  )
+  r.end()
+}
+
+fn test_groups_over_collections_that_cant_be() -> ! {
+  let r = room("", fn(_d) => pretend.Usual)
+  assert(why(r.client.bulk().run()).contains("the group has no writes"))
+  for which in 0..7 {
+    var g = r.client.bulk()
+    g.insert(r.cafes, Doc())
+    match which {
+      0 -> g.update(r.cafes, bad(), mongodb.set("a", 1))
+      1 -> g.update(r.cafes, all(), mongodb.change())
+      2 -> g.replace(r.cafes, bad(), Doc())
+      3 -> g.replace(r.cafes, all(), Doc().with("$set", 1))
+      4 -> g.delete(r.cafes, bad())
+      5 -> g.insert(r.cafes, Doc().with("a\0", 1))
+      _ -> g.update(r.cafes, mongodb.equals("a", mongodb.Oid(mongodb.ObjectId("x"))), mongodb.set("a", 1))
+    }
+    g.update(r.cafes, bad(), mongodb.set("a", 1))
+    assert(why(g.run()).starts_with("mongodb: "))
+  }
+  assert_eq(r.server.all().len(), 0)
+
+  // Writes that wait for no answer have no order.
+  let silent = r.client.writes_with(mongodb.WriteConcern("0"))
+  var one = silent.bulk()
+  one.insert(r.cafes, Doc())
+  assert(why(one.run()).contains("can't be in order"))
+  var two = silent.bulk_with(mongodb.BulkOptions(ordered: false))
+  two.insert(r.cafes, Doc())
+  assert(not two.run()?.answered)
+  assert_eq(r.server.next().bool("errorsOnly"), true)
+  r.end()
+}
+
+fn test_a_large_group_is_split() -> ! {
+  // Three writes a message, then messages of a megabyte or so.
+  let r = room("", fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(hello().with("maxWriteBatchSize", 3).with("maxMessageSizeBytes", 1_100_000))
+    "bulkWrite" -> pretend.Say(went(Doc(), 1, []))
+    _ -> pretend.Usual
+  })
+  var g = r.client.bulk()
+  for i in 0..7 {
+    g.insert(r.cafes, Doc().with("i", i))
+  }
+  assert_eq(g.run()?.inserted, 3)
+  assert_eq(r.sizes("ops"), "3 3 1")
+
+  var h = r.client.bulk()
+  let half = "x".repeat(500_000)
+  for _ in 0..5 {
+    h.insert(r.cafes, Doc().with("t", half))
+  }
+  assert_eq(h.run()?.ids.len(), 5)
+  assert_eq(r.sizes("ops"), "2 2 1")
+  r.end()
+}
+
+fn test_groups_that_fail() -> ! {
+  let kind = shared.number(0)
+  let r = room("", fn(d) => match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(hello().with("maxWriteBatchSize", 2))
+    "bulkWrite" -> match kind.get() {
+      // The second write of the first message is refused, in a second batch.
+      0 -> pretend.Say(went(Doc(), 1, []).with("cursor", Doc().with("id", 9).with("ns", "admin.$cmd.bulkWrite").with("firstBatch", mongodb.Array([]))))
+      1 -> pretend.Say(went(Doc().with("writeConcernError", Doc().with("code", 64).with("errmsg", "waiting timed out")), 1, []))
+      _ -> pretend.Say(fault(13, "not allowed", []))
+    }
+    "getMore" -> pretend.Say(cursor(0, "nextBatch", [Doc().with("ok", 0).with("idx", 1).with("code", 11000).with("errmsg", "E11000 duplicate key error"), Doc().with("ok", 0).with("idx", 0).with("code", 2).with("errmsg", "bad")]))
+    _ -> pretend.Usual
+  })
+  let five = fn(o: mongodb.BulkOptions) => filled(r.client, r.cafes, o)
+
+  // In order: it stops at the first message that has a failure.
+  let e = failure_of(five(mongodb.BulkOptions()).run())
+  assert_eq("{is_conflict(e)} {e.fields["at"] ?? ""} {e.fields["code"] ?? ""}", "true 1 11000")
+  assert_eq(r.sizes("ops"), "2")
+
+  // Without an order, all are tried, and the report has every failure.
+  let w: Written = five(mongodb.BulkOptions(ordered: false, report: true)).run()
+  assert_eq(r.sizes("ops"), "2 2 1")
+  assert_eq(w.errors.len(), 6)
+  assert_eq("{w.errors[2].index} {w.errors[2].code}", "3 11000")
+
+  kind.set(1)
+  let c = five(mongodb.BulkOptions(report: true)).run()
+  assert_eq(c.concern, "waiting timed out")
+  assert(why(five(mongodb.BulkOptions()).run()).contains("waiting timed out"))
+  kind.set(2)
+  let f = failure_of(five(mongodb.BulkOptions()).run())
+  assert_eq("{f.message.contains("not allowed")}", "true")
+  r.end()
+}
+
+private fn is_conflict(e: Error) -> Bool {
+  match e.kind {
+    Conflict -> true
+    _ -> false
+  }
+}
+
+private fn filled(c: mongodb.Client, cafes: mongodb.Collection[Doc], o: mongodb.BulkOptions) -> mongodb.ClientBulk {
+  var g = c.bulk_with(o)
+  for i in 0..5 {
+    g.insert(cafes, Doc().with("i", i))
+  }
+  g
+}
+
+// ================================================================ one collection
+
+fn test_the_words_of_a_group() -> ! {
+  let r = room("", fn(_d) => pretend.Usual)
+  var g = r.cafes.bulk()
+  g.insert(Doc().with("_id", 1))
+  g.update(all(), mongodb.set("a", 1))
+  g.update_with(all(), mongodb.set("a", 1), false, mongodb.UpdateOptions(upsert: true, hint: mongodb.Text("a_1"), collation: mongodb.Collation("fr"), sort: Doc().with("a", 1)))
+  g.replace(all(), Doc().with("b", 1))
+  g.update_all(all(), mongodb.set("a", 1))
+  g.delete(all())
+  g.delete_with(all(), true, mongodb.DeleteOptions(hint: mongodb.Text("a_1"), collation: mongodb.Collation("fr")))
+  g.delete_all(all())
+  assert_eq(g.len(), 8)
+  let done = g.run()
+  assert_eq(done.ids.len(), 1)
+  let _ = r.server.next()
+  assert_eq((r.server.next().get("updates") ?? mongodb.Null).text(), '[{"q":{},"u":{"$set":{"a":1}}},{"q":{},"u":{"$set":{"a":1}},"upsert":true,"sort":{"a":1},"hint":"a_1","collation":{"locale":"fr","strength":3}},{"q":{},"u":{"b":1}},{"q":{},"u":{"$set":{"a":1}},"multi":true}]')
+  assert_eq((r.server.next().get("deletes") ?? mongodb.Null).text(), '[{"q":{},"limit":1},{"q":{},"limit":0,"hint":"a_1","collation":{"locale":"fr","strength":3}},{"q":{},"limit":0}]')
+
+  assert(why(r.cafes.bulk().run()).contains("the group has no writes"))
+  for which in 0..5 {
+    var b = r.cafes.bulk()
+    match which {
+      0 -> b.update(bad(), mongodb.set("a", 1))
+      1 -> b.update(all(), mongodb.change())
+      2 -> b.replace(bad(), Doc())
+      3 -> b.replace(all(), Doc().with("$set", 1))
+      _ -> b.delete(bad())
+    }
+    b.delete(bad())
+    assert(why(b.run()).contains("write number 0 (from 0): "))
+  }
+  r.end()
+}
+
+fn test_a_document_that_is_too_large() -> ! {
+  let r = room("", fn(d) => d.names[0] == "isMaster" or d.names[0] == "hello" ? pretend.Say(hello().with("maxBsonObjectSize", 10_000)) : pretend.Usual)
+  let e = failure_of(r.cafes.insert_all([Doc(), Doc().with("a", "x".repeat(40_000))]))
+  assert(e.message.contains("and the server takes 10000 at most"))
+  r.end()
+}
+
+// ================================================================ cursors
+
+private fn some_docs(from: Int, n: Int) -> List[Doc] {
+  var out: List[Doc] = []
+  for i in from..from + n {
+    out.push(Doc().with("_id", i))
+  }
+  out
+}
+
+fn test_cursors() -> ! {
+  let r = room("", fn(d) => match d.names[0] {
+    "find" -> pretend.Say(cursor(9, "firstBatch", some_docs(0, 2)))
+    "getMore" -> pretend.Say(cursor((d.int("batchSize") ?? 9) <= 1 ? 0 : 9, "nextBatch", some_docs(2, 2)))
+    _ -> pretend.Usual
+  })
+
+  // Never more than asked, whatever the server sends.
+  assert_eq(r.cafes.find(all()).limit(3).batch_size(2).all()?.len(), 3)
+  assert_eq(r.server.next().int("batchSize"), 2)
+  assert_eq(r.server.next().int("batchSize"), 1)
+
+  // Closed before its end: the server is told, once.
+  var c = r.cafes.find(all()).cursor()
+  assert(c.is_open())
+  assert_eq((c.next()? ?? Doc()).int("_id"), 0)
+  c.close()
+  c.close()
+  assert(not c.is_open())
+  assert_eq((c.next()? ?? Doc()).len(), 0)
+  assert_eq((c.next_now()? ?? Doc()).len(), 0)
+  let _ = r.server.next()
+  assert_eq(r.server.next().without("lsid").text(), '{"killCursors":"cafes","cursors":[9],"maxTimeMS":10000,"$db":"shop"}')
+  assert_eq(r.server.all().len(), 0)
+
+  // One by one, asking once at most.
+  var n = r.cafes.find(all()).tail("TailableAwait").wait(50).cursor()
+  for i in 0..4 {
+    assert_eq((n.next_now()? ?? Doc()).int("_id"), i)
+  }
+  n.close()
+  let _ = r.server.next()
+  assert_eq(r.server.next().int("maxTimeMS"), 50)
+  r.end()
+}
+
+fn test_cursors_with_a_server_that_lies() -> ! {
+  let kind = shared.number(0)
+  let first = Doc().with("ok", 1)
+  let r = room("retryReads=false", fn(d) => match d.names[0] {
+    "find" -> match kind.get() {
+      0 -> pretend.Say(first)
+      1 -> pretend.Say(first.with("cursor", 5))
+      2 -> pretend.Say(first.with("cursor", Doc().with("id", 1).with("ns", "a.b")))
+      3 -> pretend.Say(first.with("cursor", Doc().with("id", 0).with("ns", "").with("firstBatch", [5])))
+      _ -> pretend.Say(cursor(9, "firstBatch", []))
+    }
+    "getMore" -> match kind.get() {
+      4 -> pretend.Drop
+      5 -> pretend.Say(fault(43, "cursor id 9 not found", []))
+      _ -> pretend.Say(fault(1, "broken", []))
+    }
+    _ -> pretend.Usual
+  })
+  let wanted = ["the answer has no cursor", "the answer has no cursor", "the answer has no firstBatch", "this isn't BSON", "closed the connection", "cursor id 9 not found", "broken"]
+  for i in 0..wanted.len() {
+    kind.set(i)
+    let said = why(r.cafes.find(all()).all())
+    if not said.contains(wanted[i]) {
+      assert_eq(said, wanted[i])
+    }
+  }
+  let names = r.server.all()
+
+  // Only the last one left a cursor to forget.
+  var kills = 0
+  for d in names {
+    if d.names[0] == "killCursors" {
+      kills += 1
+    }
+  }
+  assert_eq(kills, 1)
+  r.end()
+}
+
+fn test_a_cursor_that_runs_out_of_time() -> ! {
+  let r = room("", fn(d) => match d.names[0] {
+    "find" -> pretend.Late(60, cursor(9, "firstBatch", []))
+    "getMore" -> pretend.Late(60, cursor(9, "nextBatch", []))
+    _ -> pretend.Usual
+  })
+  let e = failure_of(r.cafes.within(150).find(all()).all())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  r.end()
+}

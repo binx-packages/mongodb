@@ -72,7 +72,7 @@ type Source {
   // Where the next document begins in `b`, and moves on to the one after it.
   var fn take(self) -> Int! {
     let start = after_zero(self.b, self.at + 1, self.end)
-    if start < 0 or start + 5 > self.end {
+    if start < 0 or start + 5 > self.end or self.b.byte(self.at) != reading.NESTED {
       return fields.broken(self.at)
     }
     let size = self.b.int32_le(start)
