@@ -187,29 +187,45 @@ fn test_greetings_that_cant_be_read() -> ! {
 fn test_opening_ahead_fails() -> ! {
   let full = shared.number(0)
   let s = start(fn(d) => is_greeting(d) and full.get() == 1 ? pretend.Drop : pretend.Usual)
-  let c = mongodb.connect(s.uri("minPoolSize=2&heartbeatFrequencyMS=60000"))
+  let told: Channel[String] = channel()
+  var o = mongodb.settings(s.uri("minPoolSize=2&heartbeatFrequencyMS=60000"))
+  o.hooks.pool = fn(e) => told.send("{e.change} {e.reason}".trim())
+  let c = mongodb.connect_with(o)
   c.ping()
   let pool = c.place.engine.cluster.all_pools()[0]
-  // (The monitor's, and two that are open and waiting.)
-  for _ in 0..100 {
-    if s.connections.get() < 3 or pool.opening.get() > 0 {
-      time.sleep(30)
-    }
+  assert_eq(heard(told, "connection ready"), 1)
+  assert_eq(heard(told, "connection ready"), 1)
+
+  // All of them go. (There are three when the question came while the pool was
+  // opening its two.)
+  time.sleep(100)
+  var all = [pool.check_out(0)?]
+  while all.len() < pool.total.get() {
+    let one = pool.check_out(0)
+    all.push(one)
   }
-  assert_eq(pool.total.get(), 2)
-  let one = pool.check_out(0)
-  let so_far = s.connections.get()
   full.set(1)
-  pool.check_in(one, "error")
-  for _ in 0..100 {
-    if s.connections.get() == so_far {
-      time.sleep(30)
-    }
+  for one in all {
+    pool.check_in(one, "error")
+    assert_eq(heard(told, "connection closed error"), 1)
   }
-  assert(s.connections.get() > so_far)
+  assert_eq(heard(told, "connection created"), 1)
+  assert_eq(heard(told, "connection closed error"), 1)
 
   // (A moment, so that whoever opened it sees that it failed.)
   time.sleep(200)
   c.close()
   s.stop()
+}
+
+// 1 once this was told, and 0 when it isn't within five seconds.
+private fn heard(told: Channel[String], what: String) -> Int {
+  while true {
+    match told.receive_within(5_000).value() {
+      some(e) -> if e == what {
+        return 1
+      }
+      none -> return 0
+    }
+  }
 }
