@@ -320,7 +320,7 @@ fn test_shards() -> ! {
   let left = shop.transaction(fn(tx) => take_ten(tx))
   assert_eq(left, 490)
   assert_eq(c.count(mongodb.all()), 490)
-  assert_eq(client.servers().kind.text(), "Sharded")
+  assert_eq(client.topology().kind.text(), "Sharded")
   client.close()
 }
 

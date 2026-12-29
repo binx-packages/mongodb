@@ -1,0 +1,285 @@
+/*
+  tests/pools_test.bx: connections: how many, how old, who waits, and what
+  becomes of them when a process or a server ends.
+*/
+
+import mongodb.{Doc}
+import process
+import shared
+import tests.pretend.{Act, Pretend, hello, start}
+import time
+
+private fn failed(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn usual(_d: Doc) -> Act {
+  pretend.Usual
+}
+
+// Every event of the pool, and `n` the ones waited for.
+private fn listening(s: Pretend, more: String, told: Channel[String]) -> mongodb.Client! {
+  var o = mongodb.settings(s.uri(more))
+  o.hooks.pool = fn(e) => told.send("{e.change}{e.reason == "" ? "" : ": " + e.reason}")
+  mongodb.connect_with(o)
+}
+
+// What was told until `last` comes.
+private fn until(told: Channel[String], last: String) -> List[String] {
+  var out: List[String] = []
+  while true {
+    match told.receive_within(2_000).value() {
+      some(e) -> {
+        out.push(e)
+        if e == last {
+          return out
+        }
+      }
+      none -> {
+        out.push("(no {last})")
+        return out
+      }
+    }
+  }
+}
+
+fn test_the_life_of_a_pool() -> ! {
+  let s = start(usual)
+  let told: Channel[String] = channel()
+  let c = listening(s, "maxPoolSize=1", told)
+  c.ping()
+  c.ping()
+  c.close()
+  // (The third is for the sessions, that end before the client.)
+  assert_eq(
+    until(told, "connection closed: pool closed").join(", "),
+    "pool created, pool ready, check out started, connection created, connection ready, checked out, checked in, check out started, checked out, checked in, check out started, checked out, checked in, pool closed, connection closed: pool closed",
+  )
+  assert(failed(c.ping()).contains("the client is closed"))
+  s.stop()
+}
+
+private fn ask(c: mongodb.Client, done: Channel[String]) {
+  done.send(failed(c.ping()))
+}
+
+fn test_no_more_than_allowed() -> ! {
+  // Twenty at once through two connections, and through as many as they like.
+  for most in [2, 0] {
+    let s = start(fn(d) => d.names[0] == "ping" ? pretend.Late(20, Doc().with("ok", 1)) : pretend.Usual)
+    let c = mongodb.connect(s.uri("maxPoolSize={most}&maxConnecting=5"))
+    c.ping()
+    let done: Channel[String] = channel()
+    for _ in 0..20 {
+      spawn ask(c, done)
+    }
+    for _ in 0..20 {
+      assert_eq(done.receive() ?? "?", "")
+    }
+    // (One more is the monitor's.)
+    let n = s.connections.get()
+    assert(most == 0 ? n > 4 and n <= 21 : n == 3)
+    c.close()
+    s.stop()
+  }
+}
+
+fn test_waiting_too_long() -> ! {
+  let s = start(fn(d) => d.names[0] == "ping" ? pretend.Late(400, Doc().with("ok", 1)) : pretend.Usual)
+  let told: Channel[String] = channel()
+  let c = listening(s, "maxPoolSize=1&waitQueueTimeoutMS=100", told)
+  let done: Channel[String] = channel()
+  spawn ask(c, done)
+  time.sleep(100)
+  assert(failed(c.ping()).contains("all 1 connections were busy for too long (max_pool_size is 1)"))
+  assert_eq(done.receive() ?? "?", "")
+  assert(until(told, "check out failed: timeout").contains("check out failed: timeout"))
+  c.close()
+  s.stop()
+}
+
+fn test_some_are_opened_ahead() -> ! {
+  let s = start(usual)
+  let c = mongodb.connect(s.uri("minPoolSize=3&maxIdleTimeMS=60000"))
+  c.ping()
+  for _ in 0..60 {
+    if s.connections.get() < 4 {
+      time.sleep(50)
+    }
+  }
+  assert(s.connections.get() >= 4)
+  c.close()
+  s.stop()
+}
+
+fn test_old_ones_are_closed() -> ! {
+  let s = start(usual)
+  let told: Channel[String] = channel()
+  let c = listening(s, "maxIdleTimeMS=100", told)
+  c.ping()
+  // The keeper looks twice a second.
+  assert(until(told, "connection closed: idle").contains("connection closed: idle"))
+
+  // Or whoever would have taken it finds out first.
+  c.ping()
+  time.sleep(150)
+  c.ping()
+  assert(until(told, "connection closed: idle").contains("connection closed: idle"))
+  c.close()
+  s.stop()
+}
+
+fn test_a_connection_that_ended_while_it_rested() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(d) => d.names[0] == "ping" and kind.get() == 1 ? pretend.Drop : pretend.Usual)
+  let told: Channel[String] = channel()
+  var o = mongodb.settings(s.uri("maxPoolSize=1&retryReads=false"))
+  o.check_idle_ms = 0
+  o.hooks.pool = fn(e) => told.send("{e.change}{e.reason == "" ? "" : ": " + e.reason}")
+  let c = mongodb.connect_with(o)
+  c.ping()
+
+  // The server says something nobody asked for while the connection rests.
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let wire = pool.check_out(time.now_ms() + 1_000)
+  wire.link.close()
+  pool.check_in(wire, "")
+  c.ping()
+  assert(until(told, "connection closed: error").contains("connection closed: error"))
+
+  // And one that drops everybody at the ping.
+  kind.set(1)
+  assert(failed(c.ping()).contains("the server closed the connection"))
+  kind.set(0)
+  c.ping()
+  c.close()
+  s.stop()
+}
+
+private fn crash_with_one(c: mongodb.Client) {
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let wire = pool.check_out(time.now_ms() + 1_000) catch _ { return }
+  panic("a test crashes with connection {wire.id}")
+}
+
+// A process that crashes with a connection in its hands: nobody knows what was
+// being said on it, so it's closed, and its place is free again.
+fn test_a_process_that_crashes() -> ! {
+  let s = start(usual)
+  let c = mongodb.connect(s.uri("maxPoolSize=1&waitQueueTimeoutMS=3000"))
+  c.ping()
+  let p = spawn crash_with_one(c)
+  let _ = process.wait_within(p, 2_000)
+  c.ping()
+  assert_eq(s.connections.get(), 3)
+  let pool = c.place.engine.cluster.all_pools()[0]
+  assert_eq(pool.in_use.get(), 0)
+  assert_eq(pool.total.get(), 1)
+  c.close()
+  s.stop()
+}
+
+// The server falls: what's in use is closed when the monitor hears nothing in
+// time.
+fn test_connections_in_use_are_cut() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(d) => match d.names[0] {
+    "ping" -> d.has("slow") ? pretend.Hang : pretend.Usual
+    _ -> kind.get() == 1 ? pretend.Hang : pretend.Usual
+  })
+  let told: Channel[String] = channel()
+  var o = mongodb.settings(s.uri("heartbeatFrequencyMS=500&retryReads=false"))
+  o.connect_ms = 300
+  o.hooks.pool = fn(e) => told.send("{e.change}{e.reason == "" ? "" : ": " + e.reason}")
+  let c = mongodb.connect_with(o)
+  c.ping()
+  kind.set(1)
+  let begun = time.now_ms()
+  match c.database("admin").run(Doc().with("ping", 1).with("slow", true)) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("closed"))
+  }
+  assert(time.now_ms() - begun < 3_000)
+  assert(until(told, "pool cleared").contains("pool cleared"))
+  c.close()
+  s.stop()
+}
+
+fn test_a_closed_pool_takes_nothing_back() -> ! {
+  let s = start(usual)
+  let c = mongodb.connect(s.uri(""))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let one = pool.check_out(time.now_ms() + 1_000)
+  let two = pool.check_out(time.now_ms() + 1_000)
+
+  // From before an error: not used again.
+  pool.clear("", false)
+  pool.check_in(one, "")
+  assert_eq(pool.total.get(), 1)
+  match pool.check_out(time.now_ms() + 100) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("the connections were closed after an error"))
+  }
+  c.close()
+  pool.check_in(two, "")
+  assert_eq(pool.total.get(), 0)
+  match pool.check_out(0) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("the client is closed"))
+  }
+  s.stop()
+}
+
+// ================================================================ behind a load balancer
+
+private fn balanced(d: Doc, service: String, other: shared.Number) -> Act {
+  let id = mongodb.ObjectId(other.get() == 1 ? "507f1f77bcf86cd799439012" : service)
+  match d.names[0] {
+    "hello" -> pretend.Say(hello().with("serviceId", id))
+    "aggregate" -> pretend.Say(pretend.cursor(9, "firstBatch", [Doc().with("a", 1)]))
+    "getMore" -> pretend.Say(pretend.cursor(0, "nextBatch", [Doc().with("a", 2)]))
+    "insert" -> (d.string("insert") ?? "") == "bad" ? pretend.Drop : pretend.Usual
+    _ -> pretend.Usual
+  }
+}
+
+fn test_behind_a_load_balancer() -> ! {
+  let other = shared.number(0)
+  let s = start(fn(d) => balanced(d, "507f1f77bcf86cd799439011", other))
+  let told: Channel[String] = channel()
+  let c = listening(s, "loadBalanced=true&retryWrites=false", told)
+  let db = c.default_database()
+
+  // A cursor keeps its connection until its end.
+  var list = db.collection("cafes").aggregate(mongodb.pipeline()).cursor()
+  assert_eq((list.next()? ?? Doc()).int("a"), 1)
+  let pool = c.place.engine.cluster.all_pools()[0]
+  assert_eq(pool.in_use.get(), 1)
+  assert_eq((list.next()? ?? Doc()).int("a"), 2)
+  assert_eq((list.next()? ?? Doc()).len(), 0)
+  assert_eq(pool.in_use.get(), 0)
+
+  // So does a transaction.
+  let one = c.session()
+  one.start()
+  let _ = db.collection("cafes").in_session(one).insert(Doc())
+  assert_eq(pool.in_use.get(), 1)
+  let _ = db.collection("cafes").in_session(one).insert(Doc())
+  one.commit()
+  one.close()
+  assert_eq(pool.in_use.get(), 0)
+
+  // Trouble with one of the servers behind it: only its connections are old.
+  let _ = db.collection("bad").insert(Doc()) catch _ { Doc().get("x") ?? mongodb.Null }
+  assert(until(told, "pool cleared").contains("pool cleared"))
+  assert_eq(pool.generation_of("507f1f77bcf86cd799439011"), 1)
+  assert_eq(pool.generation_of(""), 0)
+  c.ping()
+  other.set(1)
+  c.close()
+  s.stop()
+}

@@ -173,7 +173,7 @@ fn test_reading_from_copies() -> ! {
   assert_eq(c.count(mongodb.all()), 2)
   moment.close()
 
-  let kinds = client.servers()
+  let kinds = client.topology()
   assert_eq(kinds.kind.text(), "ReplicaSetWithPrimary")
   assert_eq(kinds.servers.len(), 3)
   client.close()
@@ -222,7 +222,7 @@ fn test_the_primary_dies() -> ! {
 }
 
 private fn primary(client: mongodb.Client) -> String {
-  match client.servers().primary() {
+  match client.topology().primary() {
     some(s) -> s.address
     none -> ""
   }

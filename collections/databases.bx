@@ -501,7 +501,7 @@ type Client {
   }
 
   // What is known of the servers now.
-  fn servers(self) -> Topology {
+  fn topology(self) -> Topology {
     self.place.engine.cluster.topology()
   }
 

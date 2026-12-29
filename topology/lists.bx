@@ -6,7 +6,7 @@
 import dns
 import math
 import time
-import connection.address.{checked, settled, with_options}
+import connection.address.{checked, host, settled, with_options}
 import connection.options.{Host, Settings}
 import topology.clusters.{Cluster}
 import connection.watching
@@ -50,10 +50,16 @@ fn looked_up(s: Settings) -> Found! {
 }
 
 private fn resolver(s: Settings) -> dns.Resolver! {
-  if s.dns_servers.len() > 0 {
-    return dns.resolver(s.dns_servers)
+  if s.dns_servers.len() == 0 {
+    return dns.system_resolver()
   }
-  dns.system_resolver()
+  var all: List[dns.Client] = []
+  for text in s.dns_servers {
+    // (`host` puts MongoDB's own port when there's none.)
+    let place = host(text)
+    all.push(dns.Client(place.name, text.ends_with(":{place.port}") ? place.port : 53))
+  }
+  dns.resolver_of(all)
 }
 
 private fn listed(r: dns.Resolver, s: Settings) -> List[Host]! {

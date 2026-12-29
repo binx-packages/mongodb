@@ -1,0 +1,492 @@
+/*
+  tests/topology_test.bx: the rules by which servers are known, chosen and
+  forgotten, without any server; and then clusters of pretend servers.
+*/
+
+import connection.address
+import connection.options.{Host, ReadPreference, Settings}
+import dns
+import mongodb.{Doc}
+import shared
+import tests.pretend.{Act, Pretend, fault, hello, member, start}
+import time
+import topology.choosing.{near, suitable, without}
+import topology.descriptions.{Server}
+import topology.lists.{is_good, some_of, with_texts, without_dots}
+import topology.topologies.{Topology, beginning}
+
+private fn why[T](r: T!) -> String {
+  match r {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+private fn failed(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ the rules
+
+private fn primary(at: String, hosts: List[String], election: String, version: Int) -> Server {
+  Server(at, "RSPrimary", hosts: hosts, set_name: "rs0", election: election, set_version: version, max_wire: 25, session_minutes: 30)
+}
+
+private fn copy(at: String, hosts: List[String]) -> Server {
+  Server(at, "RSSecondary", hosts: hosts, set_name: "rs0", max_wire: 25, session_minutes: 30)
+}
+
+// "ReplicaSetWithPrimary a:RSPrimary b:Unknown"
+private fn shown(t: Topology) -> String {
+  var out = [t.kind.text()]
+  for s in t.servers {
+    out.push("{s.address}:{s.kind}")
+  }
+  out.join(" ")
+}
+
+fn test_a_replica_set_is_found() {
+  var t = beginning(["a", "b"], false, false, "")
+  assert_eq(shown(t), "Unknown a:Unknown b:Unknown")
+  t = t.after(copy("b", ["a", "b", "c"]))
+  assert_eq(shown(t), "ReplicaSetNoPrimary a:Unknown b:RSSecondary c:Unknown")
+  t = t.after(primary("a", ["a", "b"], "01", 1))
+  assert_eq(shown(t), "ReplicaSetWithPrimary a:RSPrimary b:RSSecondary")
+
+  // News of a server that nobody asked about.
+  assert_eq(shown(t.after(copy("z", ["z"]))), shown(t))
+
+  // A new primary, and the old one that still thinks it is.
+  var u = t.after(primary("b", ["a", "b"], "02", 1))
+  assert_eq(shown(u), "ReplicaSetWithPrimary a:Unknown b:RSPrimary")
+  u = u.after(primary("a", ["a", "b"], "01", 1))
+  assert_eq(shown(u), "ReplicaSetWithPrimary a:Unknown b:RSPrimary")
+
+  // It's gone, and then another set answers in its place.
+  assert_eq(shown(u.after(Server("b"))), "ReplicaSetNoPrimary a:Unknown b:Unknown")
+  var other = primary("b", ["b"], "03", 1)
+  other.set_name = "rs1"
+  assert_eq(shown(u.after(other)), "ReplicaSetNoPrimary a:Unknown")
+  var third = copy("a", ["a"])
+  third.set_name = "rs1"
+  assert_eq(shown(u.after(third)), "ReplicaSetWithPrimary b:RSPrimary")
+  assert_eq(shown(u.after(Server("a", "Mongos"))), "ReplicaSetWithPrimary b:RSPrimary")
+
+  // A member that has another name for itself.
+  var named = copy("a", ["b", "x"])
+  named.me = "x"
+  assert_eq(shown(beginning(["a"], false, false, "rs0").after(named)), "ReplicaSetNoPrimary b:Unknown x:Unknown")
+}
+
+fn test_elections_before_version_six() {
+  var t = beginning(["a", "b"], false, false, "rs0")
+  var p = primary("a", ["a", "b"], "02", 1)
+  p.max_wire = 13
+  t = t.after(p)
+
+  // An older election, then a newer version of the set.
+  var q = primary("b", ["a", "b"], "01", 1)
+  q.max_wire = 13
+  assert_eq(shown(t.after(q)), "ReplicaSetWithPrimary a:RSPrimary b:Unknown")
+  q.set_version = 2
+  assert_eq(shown(t.after(q)), "ReplicaSetWithPrimary a:Unknown b:RSPrimary")
+
+  // One that says neither.
+  q.set_version = none
+  q.election = ""
+  assert_eq(shown(t.after(q)), "ReplicaSetWithPrimary a:Unknown b:RSPrimary")
+}
+
+fn test_other_kinds_of_clusters() {
+  let one = beginning(["a"], false, false, "")
+  assert_eq(shown(one.after(Server("a", "Standalone", max_wire: 25))), "Single a:Standalone")
+  assert_eq(shown(beginning(["a", "b"], false, false, "").after(Server("a", "Standalone"))), "Unknown b:Unknown")
+  assert_eq(shown(one.after(Server("a", "RSGhost", max_wire: 25))), "Unknown a:RSGhost")
+
+  let routers = beginning(["a", "b"], false, false, "").after(Server("a", "Mongos", max_wire: 25))
+  assert_eq(shown(routers), "Sharded a:Mongos b:Unknown")
+  assert_eq(shown(routers.after(copy("b", ["b"]))), "Sharded a:Mongos")
+  assert_eq(shown(routers.after(Server("b"))), "Sharded a:Mongos b:Unknown")
+  assert_eq(shown(routers.relisted(["b", "c"])), "Sharded b:Unknown c:Unknown")
+
+  // Straight to one server, of the right set or of another.
+  let direct = beginning(["a"], true, false, "rs1")
+  assert_eq(shown(direct.after(copy("a", ["a"]))), "Single a:Unknown")
+  assert(direct.after(copy("a", ["a"])).servers[0].why.contains('it\'s in the replica set "rs0", and not in "rs1"'))
+  assert_eq(shown(beginning(["a"], true, false, "").after(copy("a", ["a"]))), "Single a:RSSecondary")
+  assert_eq(shown(beginning(["a"], false, true, "").after(Server("a", "LoadBalancer"))), "LoadBalanced a:LoadBalancer")
+
+  // One that we can't talk to.
+  assert(one.after(Server("a", "Standalone", max_wire: 5)).stranger.contains("too old"))
+}
+
+fn test_how_long_sessions_live() {
+  var t = beginning(["a", "b"], false, false, "rs0").after(primary("a", ["a", "b"], "01", 1))
+  assert_eq(t.session_minutes(), 30)
+  var b = copy("b", ["a", "b"])
+  b.session_minutes = 10
+  assert_eq(t.after(b).session_minutes(), 10)
+  b.session_minutes = none
+  assert_eq(t.after(b).session_minutes() ?? -1, -1)
+}
+
+// ================================================================ choosing
+
+private fn picked(t: Topology, write: Bool, how: ReadPreference) -> String {
+  var out: List[String] = []
+  let all = suitable(t, write, how, 10_000) catch e { return e.message }
+  for s in all {
+    out.push(s.address)
+  }
+  out.join(" ")
+}
+
+private fn placed(at: String, kind: descriptions.ServerKind, rack: String, behind_ms: Int) -> Server {
+  Server(at, kind, set_name: "rs0", tags: {"dc": "montreal", "rack": rack}, updated_ms: 1_000_000, last_write_ms: 1_000_000 - behind_ms, rtt_us: 100)
+}
+
+fn test_who_takes_a_read() {
+  let all = [placed("p", "RSPrimary", "1", 0), placed("s1", "RSSecondary", "1", 1_000), placed("s2", "RSSecondary", "2", 200_000), Server("x")]
+  let t = Topology("ReplicaSetWithPrimary", all)
+  assert_eq(picked(t, true, ReadPreference("nearest")), "p")
+  assert_eq(picked(t, false, ReadPreference()), "p")
+  assert_eq(picked(t, false, ReadPreference("secondary")), "s1 s2")
+  assert_eq(picked(t, false, ReadPreference("secondaryPreferred")), "s1 s2")
+  assert_eq(picked(t, false, ReadPreference("primaryPreferred")), "p")
+  assert_eq(picked(t, false, ReadPreference("nearest")), "p s1 s2")
+
+  // Tags: the first set that somebody has.
+  assert_eq(picked(t, false, ReadPreference("secondary", [{"rack": "9"}, {"dc": "montreal", "rack": "2"}])), "s2")
+  assert_eq(picked(t, false, ReadPreference("secondary", [{"rack": "9"}])), "")
+  assert_eq(picked(t, false, ReadPreference("secondary", [{"room": "2"}, {}])), "s1 s2")
+  assert_eq(picked(t, false, ReadPreference("secondaryPreferred", [{"rack": "9"}])), "p")
+
+  // Too far behind, by the primary's clock and by the newest copy.
+  assert_eq(picked(t, false, ReadPreference("nearest", max_staleness_seconds: 100)), "p s1")
+  assert_eq(picked(t, false, ReadPreference("nearest", max_staleness_seconds: 10)), "mongodb: max_staleness_seconds must be 90 or more with a heartbeat of 10000 ms, not 10")
+  let headless = Topology("ReplicaSetNoPrimary", all.slice(1, 4))
+  assert_eq(picked(headless, false, ReadPreference("secondary", max_staleness_seconds: 100)), "s1")
+  assert_eq(picked(headless, false, ReadPreference("primaryPreferred")), "s1 s2")
+  assert_eq(picked(headless, true, ReadPreference()), "")
+
+  assert_eq(picked(Topology("Unknown", all), false, ReadPreference()), "")
+  assert_eq(picked(Topology("Sharded", [Server("m", "Mongos")]), true, ReadPreference("secondary")), "m")
+}
+
+fn test_the_near_ones() {
+  let all = [Server("a", rtt_us: 5_000), Server("b", rtt_us: 19_000), Server("c", rtt_us: 21_000)]
+  assert_eq(near(all, 15).len(), 2)
+  assert_eq(near(all, 0).len(), 1)
+  assert_eq(near([Server("a")], 15).len(), 1)
+  assert_eq(without(all, ["a", "b"])[0].address, "c")
+  assert_eq(without(all, ["a", "b", "c"]).len(), 3)
+  assert_eq(without(all, []).len(), 3)
+
+  // The round trip is a moving average of the last ones.
+  var s = Server("a")
+  assert_eq(s.least_trip_ms(), 0)
+  for i in 0..12 {
+    s = s.with_trip(1_000 * (i + 3))
+  }
+  assert_eq(s.trips.len(), 10)
+  assert_eq(s.least_trip_ms(), 5)
+  assert(s.rtt_us > 3_000 and s.rtt_us < 14_000)
+}
+
+// ================================================================ the list in DNS
+
+fn test_which_names_are_good() {
+  let s = Settings(srv_name: "cluster.shop.example.ca")
+  assert(is_good(Host("a.shop.example.ca"), s))
+  assert(is_good(Host("a.b.shop.example.ca"), s))
+  assert(not is_good(Host("a.evil.ca"), s))
+  assert(not is_good(Host("evilshop.example.ca"), s))
+  assert(not is_good(Host("a..shop.example.ca"), s))
+  assert(not is_good(Host("a b.shop.example.ca"), s))
+
+  // A short name must have more in front of it.
+  let short = Settings(srv_name: "example.ca")
+  assert(is_good(Host("a.example.ca"), short))
+  assert(not is_good(Host("example.ca"), short))
+  assert(not is_good(Host("a.b.ca"), short))
+
+  var given = Settings(srv_name: "cluster.example.ca", srv_allowed_suffix: ".other.ca.")
+  assert(is_good(Host("a.other.ca"), given))
+  assert(not is_good(Host("a.example.ca"), given))
+  given.srv_check = fn(name) => name == "x"
+  assert(is_good(Host("x"), given))
+  assert_eq(without_dots("..a.b.."), "a.b")
+  assert_eq(without_dots(".."), "")
+}
+
+fn test_some_of_the_list() {
+  // Each comes at most once, and with time every one comes.
+  let all = [Host("a"), Host("b"), Host("c")]
+  var seen: Map[String, Bool] = {}
+  for _ in 0..200 {
+    let two = some_of(all, 2)
+    assert_eq(two.len(), 2)
+    assert(two[0].name != two[1].name)
+    seen[two[0].name] = true
+  }
+  assert_eq(seen.len(), 3)
+  assert_eq(some_of(all, 0).len(), 3)
+  assert_eq(some_of(all, 5).len(), 3)
+}
+
+fn test_the_options_of_dns() -> ! {
+  let s = address.parse("mongodb+srv://ana:x@cluster.example.ca/")
+  let out = with_texts(s, "authSource=people&replicaSet=rs0&loadBalanced=false")
+  assert_eq("{out.auth_source} {out.replica_set}", "people rs0")
+  let own = address.parse("mongodb+srv://cluster.example.ca/?authSource=mine&replicaSet=r&loadBalanced=false")
+  let kept = with_texts(own, "authSource=people&replicaSet=rs0&loadBalanced=true")
+  assert_eq("{kept.auth_source} {kept.replica_set} {kept.load_balanced}", "mine r false")
+  assert(why(with_texts(s, "tls=false")).contains("can only have authSource, replicaSet and loadBalanced, not tls"))
+  assert(why(with_texts(s, "x")).contains("the TXT record of cluster.example.ca: "))
+}
+
+private type Names {
+  running: dns.Running
+  zone: dns.Authority
+
+  fn settings(self, address: String) -> Settings! {
+    var s = mongodb.settings(address)
+    s.dns_servers = ["127.0.0.1:{self.running.port}"]
+    s
+  }
+}
+
+private fn records(lines: List[String]) -> dns.Zone! {
+  var all = [dns.record("example.ca. 300 IN SOA ns.example.ca. me.example.ca. 1 3600 600 86400 300")?, dns.record("example.ca. 300 IN NS ns.example.ca.")?]
+  for l in lines {
+    all.push(dns.record(l)?)
+  }
+  dns.zone_of(all)
+}
+
+private fn names(lines: List[String]) -> Names! {
+  let zone = dns.authority([records(lines)?])
+  Names(dns.serve(dns.Server(address: "127.0.0.1", port: -1), zone.answer)?, zone)
+}
+
+private fn addresses(c: mongodb.Client) -> String {
+  var out: List[String] = []
+  for s in c.topology().servers {
+    out.push(s.address)
+  }
+  out.sort()
+  out.join(" ")
+}
+
+fn test_a_list_that_dns_has() -> ! {
+  let n = names([
+    "_mongodb._tcp.cluster.example.ca. 60 IN SRV 0 5 27017 a.example.ca.",
+    "_mongodb._tcp.cluster.example.ca. 60 IN SRV 0 5 27018 b.example.ca.",
+    'cluster.example.ca. 60 IN TXT "authSource=people&replicaSet=rs0"',
+    "_mongodb._tcp.stray.example.ca. 60 IN SRV 0 5 27017 a.example.com.",
+    "_mongodb._tcp.two.example.ca. 60 IN SRV 0 5 27017 a.example.ca.",
+    'two.example.ca. 60 IN TXT "authSource=people"',
+    'two.example.ca. 60 IN TXT "authSource=others"',
+    "_other._tcp.named.example.ca. 60 IN SRV 0 5 27017 a.example.ca.",
+  ])
+  let c = mongodb.connect_with(n.settings("mongodb+srv://ana:x@cluster.example.ca/?tls=false")?)
+  assert_eq(addresses(c), "a.example.ca:27017 b.example.ca:27018")
+  assert_eq(c.topology().set_name, "rs0")
+  assert_eq(c.place.engine.cluster.base.settings.auth_source, "people")
+  c.close()
+
+  assert(why(mongodb.connect_with(n.settings("mongodb+srv://stray.example.ca")?)).contains("DNS lists a.example.com:27017 for stray.example.ca, which isn't in its domain"))
+  assert(why(mongodb.connect_with(n.settings("mongodb+srv://two.example.ca")?)).contains("has 2 TXT records"))
+  assert(why(mongodb.connect_with(n.settings("mongodb+srv://nobody.example.ca")?)).contains("the servers of nobody.example.ca can't be found"))
+  let named = mongodb.connect_with(n.settings("mongodb+srv://named.example.ca/?srvServiceName=other")?)
+  assert_eq(addresses(named), "a.example.ca:27017")
+  named.close()
+  n.running.stop()
+}
+
+// Routers come and go: the list is read again.
+fn test_the_list_changes() -> ! {
+  var n = names(["_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 a.example.ca."])
+  let said: Channel[String] = channel()
+  var s = n.settings("mongodb+srv://cluster.example.ca/?tls=false")
+  s.srv_rescan_ms = 100
+  s.heartbeat_ms = 500
+  s.hooks.log = fn(level, line) => said.send("{level}: {line}")
+  let c = mongodb.connect_with(s)
+  assert_eq(addresses(c), "a.example.ca:27017")
+
+  n.zone.put(records(["_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 b.example.ca.", "_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 a.example.ca.", "_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 b.example.com."])?)
+  for _ in 0..60 {
+    if c.topology().servers.len() == 1 {
+      time.sleep(50)
+    }
+  }
+  assert_eq(addresses(c), "a.example.ca:27017 b.example.ca:27017")
+
+  // Only strangers, or nothing: what's known stays.
+  n.zone.put(records(["_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 b.example.com."])?)
+  var all = ""
+  for _ in 0..200 {
+    if not all.contains("no server that DNS lists is in its domain") {
+      all = all + (said.receive_within(50).value() ?? "")
+    }
+  }
+  assert(all.contains("warning: DNS lists b.example.com:27017 for cluster.example.ca, which isn't in its domain: it's left out"))
+  assert(all.contains("no server that DNS lists is in its domain"))
+  assert_eq(c.topology().servers.len(), 2)
+
+  // At most so many of them.
+  var few = s
+  few.srv_max_hosts = 1
+  n.zone.put(records(["_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 b.example.ca.", "_mongodb._tcp.cluster.example.ca. 1 IN SRV 0 5 27017 a.example.ca."])?)
+  let one = c.place.engine.cluster.listed_now(few)
+  assert_eq(one.len(), 2)
+  let fresh = mongodb.connect_with(few)
+  assert_eq(fresh.topology().servers.len(), 1)
+  assert_eq(fresh.place.engine.cluster.listed_now(few)?.len(), 1)
+  fresh.close()
+  c.close()
+  n.running.stop()
+}
+
+// ================================================================ clusters of pretend servers
+
+// Three members; `who` says which one is the primary (its number), or -1.
+private fn three(who: shared.Number, down: shared.Number) -> List[Pretend]! {
+  let all: shared.Table[Int, String] = shared.table()
+  var out: List[Pretend] = []
+  for i in 0..3 {
+    let s = start(fn(d) => as_member(d, i, all, who, down))?
+    all.put(i, s.host())
+    out.push(s)
+  }
+  out
+}
+
+private fn as_member(d: Doc, i: Int, all: shared.Table[Int, String], who: shared.Number, down: shared.Number) -> Act {
+  if down.get() == i {
+    return pretend.Drop
+  }
+  let hosts = [all.peek(0) ?? "", all.peek(1) ?? "", all.peek(2) ?? ""]
+  match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(member(who.get() == i ? "primary" : "secondary", hosts[i], hosts).with("electionId", mongodb.ObjectId("7fffffff00000000000000" + "0{who.get() < 0 ? 0 : who.get()}")))
+    "insert" -> who.get() == i ? pretend.Usual : pretend.Say(fault(10107, "not primary", ["RetryableWriteError"]))
+    "find" -> pretend.Say(pretend.cursor(0, "firstBatch", [Doc().with("from", i)]))
+    _ -> pretend.Usual
+  }
+}
+
+fn test_a_primary_changes() -> ! {
+  let who = shared.number(0)
+  let down = shared.number(-1)
+  let all = three(who, down)
+  let told: Channel[String] = channel()
+  var o = mongodb.settings(all[1].uri("replicaSet=rs0&heartbeatFrequencyMS=500"))
+  o.hooks.servers = fn(e) => told.send("{e.change} {e.address} {e.before} {e.after}")
+  let c = mongodb.connect_with(o)
+  let cafes = c.default_database()?.collection("cafes")
+  let _ = cafes.insert(Doc())
+  assert_eq(all[0].next().names[0], "insert")
+  assert_eq(c.topology().kind.text(), "ReplicaSetWithPrimary")
+
+  // Reads from the copies, each of them in turn.
+  var from: Map[String, Bool] = {}
+  for _ in 0..60 {
+    let got = cafes.prefers(mongodb.ReadPreference("secondary")).find(mongodb.all()).first()? ?? Doc()
+    from["{got.int("from") ?? -1}"] = true
+  }
+  assert_eq(from.len(), 2)
+  assert(not from.has("0"))
+
+  // Another one is elected: the same call goes there.
+  who.set(2)
+  let _ = cafes.insert(Doc())
+  assert_eq((c.topology().primary() ?? Server("")).address, all[2].host())
+
+  // The primary falls: no other is elected.
+  down.set(2)
+  who.set(-1)
+  assert(failed_insert(cafes.within(700)).contains("the server closed the connection"))
+  let e = failed_insert(cafes.within(700))
+  assert(e.contains("there was no server that takes writes in time: "))
+  assert(e.contains("is RSSecondary"))
+  c.close()
+  c.close()
+  var lines: List[String] = []
+  while true {
+    match told.receive_within(100).value() {
+      some(l) -> lines.push(l)
+      none -> break
+    }
+  }
+  let text = lines.join("\n")
+  for part in ["server changed {all[0].host()} Unknown RSPrimary", "server changed {all[2].host()} RSSecondary RSPrimary", "topology changed  ReplicaSetNoPrimary ReplicaSetWithPrimary", "server opened {all[0].host()}"] {
+    if not text.contains(part) {
+      assert_eq(part, text)
+    }
+  }
+  for s in all {
+    s.stop()
+  }
+}
+
+private fn failed_insert(c: mongodb.Collection[Doc]) -> String {
+  match c.insert(Doc()) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn test_servers_that_stream() -> ! {
+  // The server keeps the question, and says something each time it likes.
+  let kind = shared.number(0)
+  let s = start(fn(d) => match d.names[0] {
+    "hello", "isMaster" -> streamed(d, kind)
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect("mongodb://{s.host()}/shop?serverMonitoringMode=stream&heartbeatFrequencyMS=500&serverSelectionTimeoutMS=2000")
+  c.ping()
+  assert_eq(c.topology().servers[0].changes, 1)
+  kind.set(1)
+  for _ in 0..60 {
+    if c.topology().servers[0].changes < 5 {
+      time.sleep(50)
+    }
+  }
+  assert(c.topology().servers[0].changes >= 5)
+
+  // The way there is measured on a connection of its own.
+  let before = c.topology().servers[0].trips.len()
+  for _ in 0..60 {
+    if c.topology().servers[0].trips.len() == before {
+      time.sleep(50)
+    }
+  }
+  assert(c.topology().servers[0].trips.len() > before)
+
+  // It stops answering: the pool is closed, and what waited for it goes on
+  // when it's back.
+  kind.set(2)
+  time.sleep(900)
+  kind.set(1)
+  c.ping()
+  c.close()
+  s.stop()
+}
+
+private fn streamed(d: Doc, kind: shared.Number) -> Act {
+  let life = mongodb.ObjectId("507f1f77bcf86cd799439011")
+  if kind.get() == 2 {
+    return pretend.Drop
+  }
+  if not d.has("topologyVersion") {
+    return pretend.Say(hello().with("topologyVersion", Doc().with("processId", life).with("counter", 1)))
+  }
+  if kind.get() == 0 {
+    return pretend.Late(100, hello().with("topologyVersion", Doc().with("processId", life).with("counter", 1)))
+  }
+  pretend.Late(20, hello().with("topologyVersion", Doc().with("processId", life).with("counter", 5)))
+}

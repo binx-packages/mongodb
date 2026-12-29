@@ -282,7 +282,8 @@ type Settings {
   // whose servers are elsewhere on purpose.
   srv_check: (fn(String) -> Bool)? = none
 
-  // Addresses of the DNS servers to ask; [] for the system's.
+  // Addresses of the DNS servers to ask, "192.0.2.53" or "192.0.2.53:5353"; []
+  // for the system's.
   dns_servers: List[String] = []
 
   // The options that the connection string had: DNS doesn't change those.
