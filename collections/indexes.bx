@@ -181,11 +181,11 @@ fn index_of(field: String, kind: IndexKind) -> Index {
 type IndexInfo {
   name: String
   keys: Doc
-  unique: Bool = false
-  sparse: Bool = false
-  hidden: Bool = false
-  expire_seconds: Int? = none
-  all: Doc = Doc()
+  unique: Bool
+  sparse: Bool
+  hidden: Bool
+  expire_seconds: Int?
+  all: Doc
 }
 
 // ================================================================ commands

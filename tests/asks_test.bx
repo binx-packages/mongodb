@@ -1,0 +1,312 @@
+/*
+  tests/asks_test.bx: questions with a session and a preference, their
+  explanations, reading one by one, files, and documents with little in them,
+  with a pretend server.
+*/
+
+import bson.extended
+import bson.reading
+import bson.values
+import bson.writing.{Out, bytes_of}
+import collections.finds
+import collections.places
+import documents.documents
+import documents.fields.{Blanks}
+import mongodb.{Doc, Document, Field, Id}
+import shared
+import tests.pretend.{Act, Pretend, cursor, start}
+
+#[Document(collection: "cafes")]
+type Cafe {
+  #[Id]
+  id: String = ""
+  name: String = ""
+}
+
+// Its ids are texts of its own.
+#[Document(collection: "streets")]
+type Street {
+  #[Id(kind: "as_is")]
+  id: String = ""
+
+  #[Field(omit_empty: true)]
+  note: String? = none
+}
+
+private type Room {
+  server: Pretend
+  client: mongodb.Client
+  shop: mongodb.Database
+  cafes: mongodb.Collection[Doc]
+
+  fn asked(self) -> String {
+    self.server.next().without("lsid").without("$db").without("txnNumber").json()
+  }
+
+  fn end(self) {
+    self.client.close()
+    self.server.stop()
+  }
+}
+
+// Whatever isn't a greeting gets these answers in order, and the last one again.
+private fn room(answers: List[Doc]) -> Room! {
+  let next = shared.number(0)
+  let s = start(fn(d) => reply(d, answers, next))?
+  let c = mongodb.connect(s.uri("retryReads=false"))?
+  let shop = c.default_database()?
+  Room(s, c, shop, shop.collection("cafes"))
+}
+
+private fn reply(d: Doc, answers: List[Doc], next: shared.Number) -> Act {
+  match d.names[0] {
+    "hello", "isMaster", "endSessions", "killCursors" -> pretend.Usual
+    _ -> {
+      let i = next.add(1) - 1
+      pretend.Say(answers[i < answers.len() ? i : answers.len() - 1])
+    }
+  }
+}
+
+private fn batch(docs: List[Doc]) -> Doc {
+  cursor(0, "firstBatch", docs)
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn numbered(n: Int) -> Doc {
+  Doc().with("_id", n)
+}
+
+fn test_one_question_in_other_ways() -> ! {
+  let r = room([batch([numbered(5)])])
+  let c = r.cafes
+  let one = r.client.session()
+
+  // Each of them changes a copy: the collection stays as it was.
+  let _ = c.find(mongodb.all()).in_session(one).time_for("WholeCursor").prefers(mongodb.ReadPreference("nearest")).all()
+  assert_eq(r.server.next().get("lsid"), values.Nested(reading.decode(one.state()?.server.id)?))
+  let _ = c.aggregate(mongodb.pipeline()).in_session(one).all()
+  assert_eq(r.server.next().get("lsid"), values.Nested(reading.decode(one.state()?.server.id)?))
+  let _ = c.reads_at("majority").find(mongodb.all()).all()
+  assert_eq(r.asked(), '{"find":"cafes","filter":{},"readConcern":{"level":"majority"}}')
+  assert_eq(c.get(5)?.int("_id"), 5)
+  assert_eq(r.asked(), '{"find":"cafes","filter":{"_id":5},"limit":1,"singleBatch":true}')
+  one.close()
+  r.end()
+
+  let nobody = room([batch([])])
+  let e = failure_of(nobody.cafes.get(5))
+  assert_eq(e.message, "mongodb: shop.cafes has no such document")
+  let gone = nobody.cafes.find(mongodb.all()).one() catch NotFound {
+    numbered(-1)
+  }
+  assert_eq(gone.int("_id"), -1)
+  assert_eq(nobody.cafes.find(mongodb.all()).skip(2).limit(7).count(), 0)
+  let _ = nobody.server.next()
+  let _ = nobody.server.next()
+  assert_eq(nobody.asked(), '{"aggregate":"cafes","pipeline":[{"$match":{}},{"$skip":2},{"$limit":7},{"$group":{"_id":null,"n":{"$sum":1}}}],"cursor":{}}')
+  nobody.end()
+}
+
+fn test_how_the_server_finds() -> ! {
+  let r = room([Doc().with("ok", 1).with("queryPlanner", 1)])
+  assert_eq(r.cafes.find(mongodb.equals("a", 1)).explain("queryPlanner")?.int("queryPlanner"), 1)
+  assert_eq(r.asked(), '{"explain":{"find":"cafes","filter":{"a":1}},"verbosity":"queryPlanner"}')
+  let _ = r.cafes.reads_at("majority").aggregate(mongodb.pipeline().limit(1)).explain("executionStats")
+  assert_eq(r.asked(), '{"explain":{"aggregate":"cafes","pipeline":[{"$limit":1}],"cursor":{}},"verbosity":"executionStats"}')
+  var bad = Out()
+  bad.refuse("not this")
+  assert_eq(failure_of(finds.explained(r.cafes.place, bad, "queryPlanner")).message, "mongodb: not this")
+  r.end()
+}
+
+// One by one, until there are no more, or until somebody fails.
+fn test_each_one() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(d) => match d.names[0] {
+    "find", "aggregate" -> pretend.Say(cursor(9, "firstBatch", [numbered(1)]))
+    "getMore" -> kind.get() == 0 ? pretend.Say(cursor(0, "nextBatch", [numbered(2)])) : pretend.Say(pretend.fault(1, "broken", []))
+    _ -> pretend.Usual
+  })
+  let c = mongodb.connect(s.uri(""))
+  let cafes = c.default_database()?.collection("cafes")
+  let seen = shared.number(0)
+  let add = fn(d: Doc) => added(seen, d)
+  cafes.find(mongodb.all()).each(add)
+  cafes.aggregate(mongodb.pipeline()).each(add)
+  assert_eq(seen.get(), 6)
+
+  kind.set(1)
+  assert(why(cafes.find(mongodb.all()).each(add)).contains("broken"))
+  assert(why(cafes.aggregate(mongodb.pipeline()).each(add)).contains("broken"))
+  assert(failure_of(cafes.aggregate(mongodb.pipeline().limit(0)).first()).message == "it went well")
+
+  // The function gives up: the cursor is closed.
+  let _ = s.all()
+  assert_eq(why(cafes.find(mongodb.all()).each(fn(_d) => Failed("enough"))), "enough")
+  assert_eq(why(cafes.aggregate(mongodb.pipeline()).each(fn(_d) => Failed("enough"))), "enough")
+  var names: List[String] = []
+  for d in s.all() {
+    names.push(d.names[0])
+  }
+  assert_eq(names, ["find", "killCursors", "aggregate", "killCursors"])
+  c.close()
+  s.stop()
+}
+
+private fn added(n: shared.Number, d: Doc) -> ! {
+  let _ = n.add(d.int("_id") ?? 0)
+}
+
+private fn why(r: !) -> String {
+  match r {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+fn test_one_document_and_its_change() -> ! {
+  let r = room([Doc().with("ok", 1).with("value", 5), Doc().with("ok", 1), Doc().with("ok", 1).with("value", numbered(5))])
+  let set = mongodb.set("a", 1)
+  assert_eq(r.cafes.find_and_update(mongodb.all(), set), none)
+  assert_eq(r.cafes.find_and_update(mongodb.all(), set), none)
+  assert_eq((r.cafes.find_and_update(mongodb.all(), set)? ?? Doc()).int("_id"), 5)
+  r.end()
+}
+
+fn test_indexes_that_go() -> ! {
+  let r = room([Doc().with("ok", 1)])
+  r.cafes.drop_index("city_1")
+  assert_eq(r.asked(), '{"dropIndexes":"cafes","index":"city_1"}')
+  r.cafes.drop_indexes()
+  assert_eq(r.asked(), '{"dropIndexes":"cafes","index":"*"}')
+  assert(why(r.cafes.drop_index("")).contains("needs a name"))
+  assert_eq(failure_of(r.cafes.create_index(mongodb.Index())).message, 'mongodb: an index needs a field: `mongodb.index("city")`')
+  let _ = r.cafes.create_index(mongodb.index("a").and("b", mongodb.Down))
+  assert_eq(r.asked(), '{"createIndexes":"cafes","indexes":[{"key":{"a":1,"b":-1},"name":"a_1_b_-1"}]}')
+  r.end()
+}
+
+// ================================================================ files
+
+private fn stored(id: Int, length: Int) -> Doc {
+  numbered(id).with("filename", "menu").with("length", length).with("chunkSize", 3)
+}
+
+fn test_files_again() -> ! {
+  let done = Doc().with("ok", 1).with("n", 1)
+  let r = room([batch([stored(1, 3)]), done, done])
+  let files = r.shop.files()
+
+  // With what is known of it, and its pieces filled from two sides.
+  var up = files.open_upload("menu", mongodb.FileOptions(id: 1.to_bson(), chunk_bytes: 3, metadata: Doc().with("city", "Laval")))
+  up.write("ab".to_bytes())
+  up.write("cd".to_bytes())
+  let _ = up.finish()
+  let _ = r.server.next()
+  assert_eq((r.server.next().list("documents") ?? []).len(), 1)
+  assert_eq((r.server.next().list("documents") ?? []).len(), 1)
+  let kept = r.server.next().list("documents") ?? []
+  assert_eq((kept[0].doc() ?? Doc()).doc("metadata"), Doc().with("city", "Laval"))
+  r.end()
+
+  // Given up, and a whole one at once.
+  let again = room([batch([stored(1, 3)]), done])
+  var gone = again.shop.files().open_upload("menu", mongodb.FileOptions())
+  gone.write("ab".to_bytes())
+  gone.abort()
+  let _ = again.server.next()
+  assert_eq((again.server.next().get("deletes") ?? values.Null).text().contains("files_id"), true)
+  again.end()
+
+  let whole = room([batch([stored(1, 3)]), done])
+  let _ = whole.shop.files().upload("menu", "ab".to_bytes())
+  assert_eq(whole.server.all().len(), 3)
+  whole.end()
+}
+
+fn test_files_that_are_read() -> ! {
+  // The middle of a file: only the pieces that have it.
+  let r = room([batch([stored(1, 9)]), batch([Doc().with("n", 1).with("data", "def".to_bytes()), Doc().with("n", 2).with("data", "ghi".to_bytes())])])
+  var part = r.shop.files().open_part(1, 4, 8)
+  assert_eq((part.next()? ?? "".to_bytes()).to_string(), "ef")
+  assert_eq((part.next()? ?? "".to_bytes()).to_string(), "gh")
+  assert_eq((part.next()? ?? "".to_bytes()).to_string(), "")
+  let _ = r.server.next()
+  assert_eq(r.asked(), '{"find":"fs.chunks","filter":{"files_id":1,"n":{"$gte":1,"$lte":2}},"sort":{"n":1}}')
+  r.end()
+
+  // By name: from the newest, or from the first. An empty one has no pieces.
+  let named = room([batch([stored(1, 0)])])
+  assert_eq(named.shop.files().download_named("menu", -2)?.len(), 0)
+  assert_eq(named.asked(), '{"find":"fs.files","filter":{"filename":"menu"},"sort":{"uploadDate":-1},"skip":1,"limit":1,"singleBatch":true}')
+  assert_eq(named.shop.files().download_named("menu", 1)?.len(), 0)
+  assert_eq(named.asked(), '{"find":"fs.files","filter":{"filename":"menu"},"sort":{"uploadDate":1},"skip":1,"limit":1,"singleBatch":true}')
+  assert_eq(named.shop.files().find(mongodb.equals("length", 0)).all()?.len(), 1)
+  named.end()
+
+  let done = room([batch([stored(1, 0), stored(2, 0)]), Doc().with("ok", 1).with("n", 2)])
+  done.shop.files().delete_named("menu")
+  let _ = done.server.next()
+  assert_eq((done.server.next().get("deletes") ?? values.Null).text(), '[{"q":{"_id":{"$in":[1,2]}},"limit":0}]')
+  assert_eq((done.server.next().get("deletes") ?? values.Null).text(), '[{"q":{"files_id":{"$in":[1,2]}},"limit":0}]')
+  done.shop.files().drop()
+  assert_eq(done.asked(), '{"drop":"fs.files"}')
+  assert_eq(done.asked(), '{"drop":"fs.chunks"}')
+  done.end()
+}
+
+// ================================================================ documents
+
+fn test_ids_that_are_texts() -> ! {
+  let r = room([Doc().with("ok", 1).with("n", 1)])
+  let id = Street.on(r.shop).insert(Street("sherbrooke"))
+  assert_eq(id.string(), "sherbrooke")
+  assert_eq((r.server.next().get("documents") ?? values.Null).text(), '[{"_id":"sherbrooke"}]')
+  r.end()
+}
+
+// What the lists of the types' fields are made of, when the document has none.
+fn test_a_type_with_nothing() -> ! {
+  let blanks = Blanks(2)
+  assert_eq(failure_of(blanks.list()).message, "2 rows with no type to fill")
+  assert_eq(failure_of(blanks.one()).message, "2 rows with no type to fill")
+  let b = blanks.rows()?[0]
+  assert_eq("{b.size()} {b.place("a")} {b.spot(0, 0)} {b.direct(0)} {b.int_now(0, 0)} {b.bool_now(0, 0)} {b.float_now(0, 0)}", "2 -1 -1 0 0 false 0.0")
+  assert_eq(b.string_at(0, 0), none)
+  assert_eq(b.int_at(0, 0), none)
+  assert_eq(b.float_at(0, 0), none)
+  assert_eq(b.decimal_at(0, 0), none)
+  assert_eq(b.bool_at(0, 0), none)
+  assert_eq(b.bytes_at(0, 0), none)
+  assert_eq(b.time_at(0, 0) ?? mongodb.EPOCH, mongodb.EPOCH)
+  assert_eq(b.json_at(0, 0), none)
+  assert_eq(b.columns_of().len(), 0)
+  assert_eq(why(b.refused(0, 0, "city", "a text")), "city must be a text")
+  assert(why(b.missing("", "city")).starts_with("city needs a default value"))
+  assert(documents.LOADED)
+}
+
+fn test_values_that_are_no_values() -> ! {
+  assert_eq(failure_of(extended.number_of("x")).message.contains("a number"), true)
+  var w = Out()
+  w.drop_empty(5, "abc")
+  assert_eq(w.bytes.len(), 0)
+  let half = fields.write_json(Out(), "a", "List[Float]", "[1")
+  assert(half.wrong != "")
+
+  // Answers that were never asked for.
+  let nothing = mongodb.Updated()
+  assert_eq("{nothing.matched} {nothing.modified} {nothing.answered}", "0 0 true")
+  assert_eq(nothing.upserted, none)
+  assert_eq(mongodb.ServerApi().version, "1")
+  assert_eq(mongodb.StoredFile(all: Doc()).name, "")
+  let a = bytes_of(Doc().with("a", 1))
+  assert_eq(places.read_raw(a, 0) catch _ { mongodb.Raw("".to_bytes()) }, mongodb.Raw(a))
+}

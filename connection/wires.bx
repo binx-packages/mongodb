@@ -143,12 +143,7 @@ private fn about_us(s: Settings) -> Doc {
   }
   d.put("driver", Doc().with("name", "binx-mongodb").with("version", VERSION))
   let system = os.system()
-  let kind = match system {
-    "macos" -> "Darwin"
-    "linux" -> "Linux"
-    _ -> "Unknown"
-  }
-  d.put("os", Doc().with("type", kind).with("name", system).with("architecture", os.arch()))
+  d.put("os", Doc().with("type", system_type(system)).with("name", system).with("architecture", os.arch()))
   d.put("platform", "BinX {os.binx_version()}")
 
   let place = cloud()
@@ -156,6 +151,15 @@ private fn about_us(s: Settings) -> Doc {
     d.put("env", Doc().with("name", place))
   }
   d
+}
+
+// The names that servers know systems by.
+private fn system_type(name: String) -> String {
+  match name {
+    "macos" -> "Darwin"
+    "linux" -> "Linux"
+    _ -> "Unknown"
+  }
 }
 
 // The function service this program runs in; "" for none.

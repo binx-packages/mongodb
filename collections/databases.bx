@@ -160,14 +160,14 @@ type CollectionInfo {
   name: String
   kind: String
   options: Doc
-  read_only: Bool = false
+  read_only: Bool
 }
 
 // A database that is there.
 type DatabaseInfo {
   name: String
-  bytes: Int = 0
-  empty: Bool = false
+  bytes: Int
+  empty: Bool
 }
 
 // ================================================================ a database

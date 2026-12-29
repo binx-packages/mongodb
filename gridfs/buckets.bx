@@ -57,7 +57,7 @@ type StoredFile {
   metadata: Doc = Doc()
 
   // Everything that's kept about it.
-  all: Doc = Doc()
+  all: Doc
 }
 
 private type Chunk {
@@ -446,14 +446,15 @@ type Download {
         match from.next()? {
           some(piece) -> {
             self.cursor = from
-            piece
+            return piece
           }
-          // (A number that no piece has.)
-          none -> Chunk(values.Null, -1, no_bytes())
+          none -> {}
         }
       }
-      none -> Chunk(values.Null, -1, no_bytes())
+      none -> {}
     }
+    // (A number that no piece has.)
+    Chunk(values.Null, -1, no_bytes())
   }
 
   private var fn broken(self, why: String) -> Error {

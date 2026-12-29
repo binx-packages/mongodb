@@ -12,7 +12,7 @@ import bson.values.{Doc, Value, Valued}
 
 // What a pipeline puts in a field, or adds up.
 type Expression {
-  private value: Value = values.Null
+  private value: Value
   private wrong: String = ""
 
   fn plus(self, other: Expression) -> Expression {

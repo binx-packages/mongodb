@@ -24,8 +24,8 @@ type WriteError {
   message: String
 
   // The index in the way and its fields, for a duplicate.
-  key_index: String = ""
-  keys: List[String] = []
+  key_index: String
+  keys: List[String]
 }
 
 /*
@@ -92,7 +92,7 @@ type Manner {
   ordered: Bool = true
   skip_rules: Bool = false
   report: Bool = false
-  variables: Doc = Doc()
+  variables: Doc
 }
 
 // The sum so far, and the first failure as one that can be given.

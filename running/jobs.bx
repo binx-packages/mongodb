@@ -9,7 +9,6 @@ import time
 import bson.reading.{TIMESTAMP}
 import bson.values.{Doc}
 import bson.writing.{Out}
-import connection.links.{after}
 import connection.messages.{Sequence}
 import connection.options.{ReadPreference, ServerApi, WriteConcern}
 import connection.replies.{Reply}
@@ -24,7 +23,7 @@ type Job {
   collection: String = ""
 
   // Its fields in BSON, and the documents beside it.
-  front: List[Byte] = []
+  front: List[Byte]
   more: List[Sequence] = []
 
   // A read goes to the server that `read` says, with this level; a write goes to
@@ -41,10 +40,10 @@ type Job {
 
   // A command of yours: nobody knows what it does.
   yours: Bool = false
-  session: Session? = none
+  session: Session?
 
   // When the whole operation must be over; 0 for no limit.
-  deadline: Int = 0
+  deadline: Int
 
   // Whether the server is told how long it has.
   tell_time: Bool = true
@@ -227,9 +226,4 @@ fn pause(e: Error, attempt: Int) -> Int {
     }
   }
   math.random_int(0, most > 10_000 ? 10_000 : most)
-}
-
-// The earlier of a handle's limit and the operation's own.
-fn deadline_of(ms: Int) -> Int {
-  after(ms)
 }
