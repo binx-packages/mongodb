@@ -45,7 +45,37 @@ private type Trying {
 extend Engine {
   // Runs a command: its answer, or why there's none. An answer with `ok: 1` can
   // still say that some writes failed: whoever asked for them looks.
-  fn run(self, given: Job) -> Answer! {
+  fn run(self, job: Job) -> Answer! {
+    let hooks = self.cluster.base.settings.hooks
+    let token = match hooks.trace_start {
+      some(start) -> start(self.about(job))
+      none -> ""
+    }
+    let answer = self.done(job) catch e {
+      match hooks.trace_end {
+        some(end) -> end(token, about_failure(e))
+        none -> {}
+      }
+      return e
+    }
+    match hooks.trace_end {
+      some(end) -> end(token, [])
+      none -> {}
+    }
+    answer
+  }
+
+  // What a trace says of a command, by OpenTelemetry's names: never its values.
+  private fn about(self, job: Job) -> List[String] {
+    let host = self.cluster.base.settings.hosts.first() ?? options.Host("")
+    var all = ["db.system.name", "mongodb", "db.namespace", job.database, "db.operation.name", job.name, "server.address", host.name, "server.port", "{host.port}"]
+    if job.collection != "" {
+      all.append(["db.collection.name", job.collection, "db.query.summary", "{job.name} {job.collection}"])
+    }
+    all
+  }
+
+  private fn done(self, given: Job) -> Answer! {
     var job = given
     let s = self.cluster.base.settings
     var answered = match job.write {
@@ -540,6 +570,28 @@ extend Engine {
       e = with_label(e, "RetryableWriteError")
     }
     e
+  }
+}
+
+// The server's words can hold a value of a document, so only its code and the
+// code's name are told.
+private fn about_failure(e: Error) -> List[String] {
+  let code = e.fields["code"] ?? ""
+  if code == "" {
+    return ["error.type", kind_text(e.kind), "error.message", e.message]
+  }
+  ["error.type", code, "db.response.status_code", code, "error.message", "mongodb: {e.fields["code_name"] ?? "error"} [{code}]"]
+}
+
+private fn kind_text(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
   }
 }
 

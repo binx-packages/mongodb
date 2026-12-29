@@ -1,0 +1,517 @@
+/*
+  tests/running_test.bx: sessions, transactions, second tries, streams of
+  changes, limits of time and who is told, with a pretend server.
+*/
+
+import mongodb.{Doc}
+import shared
+import time
+import tests.pretend.{Act, Pretend, cursor, fault, start}
+
+// A server of a replica set of one, with these acts in order for what isn't a
+// greeting; then all goes well.
+private fn set_of_one(acts: List[Act]) -> Pretend! {
+  let next = shared.number(0)
+  let me: shared.Table[Int, String] = shared.table()
+  let s = start(fn(d) => reply(d, acts, next, me))?
+  me.put(0, s.host())
+  s
+}
+
+private fn reply(d: Doc, acts: List[Act], next: shared.Number, me: shared.Table[Int, String]) -> Act {
+  let address = me.peek(0) ?? ""
+  match d.names[0] {
+    "hello", "isMaster" -> pretend.Say(pretend.member("primary", address, [address]))
+    "endSessions", "killCursors" -> pretend.Usual
+    _ -> {
+      let i = next.add(1) - 1
+      i < acts.len() ? acts[i] : pretend.Say(good(d.names[0]))
+    }
+  }
+}
+
+private fn good(name: String) -> Doc {
+  let d = Doc().with("ok", 1).with("n", 1).with("operationTime", mongodb.Timestamp(100, 1))
+  match name {
+    "find", "aggregate" -> d.merged(cursor(0, "firstBatch", [Doc().with("_id", 1)]))
+    _ -> d
+  }
+}
+
+private fn client(s: Pretend, more: String) -> mongodb.Client! {
+  mongodb.connect(s.uri("replicaSet=rs0" + (more == "" ? "" : "&" + more)))?
+}
+
+private fn names(s: Pretend) -> String {
+  var out: List[String] = []
+  for d in s.all() {
+    out.push(d.names[0])
+  }
+  out.join(" ")
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+fn no() -> Act {
+  pretend.Say(fault(10107, "not primary", []))
+}
+
+fn test_second_tries() -> ! {
+  // What fails, how often, and what's sent for it.
+  let not_primary = pretend.Say(fault(10107, "not primary", ["RetryableWriteError"]))
+  let broken = pretend.Say(fault(1, "broken", []))
+  let nothing_written = pretend.Say(fault(91, "shutting down", ["NoWritesPerformed", "RetryableWriteError"]))
+
+  var s = set_of_one([not_primary])
+  var c = client(s, "")?.default_database()?.collection("cafes")
+  let _ = c.insert(Doc().with("_id", 1))
+  let first = s.next()
+  let second = s.next()
+  assert_eq(first.int("txnNumber") ?? 0, 1)
+  assert_eq(second.int("txnNumber") ?? 0, 1)
+  assert_eq((first.get("lsid") ?? mongodb.Null).text(), (second.get("lsid") ?? mongodb.Null).text())
+  let _ = c.insert(Doc().with("_id", 2))
+  assert_eq(s.next().int("txnNumber") ?? 0, 2)
+  s.stop()
+
+  // Once more, and not twice.
+  s = set_of_one([not_primary, not_primary, not_primary])
+  c = client(s, "")?.default_database()?.collection("cafes")
+  assert_eq(failure_of(c.insert(Doc())).fields["state"] ?? "", "not primary")
+  assert_eq(names(s), "insert insert")
+  s.stop()
+
+  // The first reason is told when the second try wrote nothing.
+  s = set_of_one([not_primary, nothing_written])
+  c = client(s, "")?.default_database()?.collection("cafes")
+  assert_eq(failure_of(c.insert(Doc())).fields["code"] ?? "", "10107")
+  s.stop()
+
+  // A lost connection, for a read and for a write.
+  s = set_of_one([pretend.Drop, pretend.Say(good("insert")), pretend.Drop])
+  c = client(s, "")?.default_database()?.collection("cafes")
+  let _ = c.insert(Doc())
+  assert_eq(c.find(mongodb.all()).all()?.len(), 1)
+  assert_eq(names(s), "insert insert find find")
+  s.stop()
+
+  // Not when it's turned off, when many documents change, and when another try
+  // would fail as well.
+  s = set_of_one([no(), no(), broken, no()])
+  let off = client(s, "retryReads=false&retryWrites=false")?.default_database()?.collection("cafes")
+  assert_eq(failure_of(off.find(mongodb.all()).all()).fields["code"] ?? "", "10107")
+  assert_eq(failure_of(off.insert(Doc())).fields["code"] ?? "", "10107")
+  c = client(s, "")?.default_database()?.collection("cafes")
+  assert_eq(failure_of(c.find(mongodb.all()).all()).fields["code"] ?? "", "1")
+  assert_eq(failure_of(c.update_all(mongodb.all(), mongodb.set("a", 1))).fields["code"] ?? "", "10107")
+  assert_eq(names(s), "find insert find update")
+  s.stop()
+
+  // A server that has too much to do.
+  let busy = fault(462, "too busy", ["SystemOverloadedError", "RetryableError"]).with("baseBackoffMS", 1)
+  s = set_of_one([pretend.Say(busy), pretend.Say(busy), pretend.Say(busy), pretend.Say(busy), pretend.Say(busy)])
+  let d = client(s, "")?.default_database()
+  assert_eq(failure_of(d.collection("cafes").insert(Doc())).fields["code"] ?? "", "462")
+  assert_eq(names(s), "insert insert insert")
+  let _ = d.run(Doc().with("ping", 1))
+  assert_eq(names(s), "ping ping ping")
+  s.stop()
+  s = set_of_one([pretend.Say(busy.with("baseBackoffMS", 60_000))])
+  let quick = client(s, "timeoutMS=1500")?.default_database()?.collection("cafes")
+  let e = failure_of(quick.insert(Doc()))
+  assert((e.fields["code"] ?? "462") == "462")
+  s.stop()
+}
+
+fn test_sessions() -> ! {
+  let s = set_of_one([])
+  let c = client(s, "")
+  let cafes = c.default_database()?.collection("cafes")
+  let one = c.session()
+  assert_eq(one.last_time(), 0)
+  let _ = cafes.in_session(one).insert(Doc())
+  let first = s.next()
+  assert(not first.has("readConcern"))
+  let _ = cafes.in_session(one).find(mongodb.all()).all()
+  let second = s.next()
+  assert_eq((second.get("lsid") ?? mongodb.Null).text(), (first.get("lsid") ?? mongodb.Null).text())
+  assert_eq((second.at("readConcern.afterClusterTime") ?? mongodb.Null).text(), '{"$timestamp":{"t":100,"i":1}}')
+
+  // Going on from it in another one.
+  let two = c.session()
+  two.advance(one.last_time())
+  two.advance(5)
+  assert_eq(two.last_time(), one.last_time())
+  one.close()
+  one.close()
+  assert_eq(one.last_time(), 0)
+  assert_eq(failure_of(cafes.in_session(one).insert(Doc())).message, "mongodb: the session is closed")
+  assert_eq(failure_of(cafes.in_session(two).writes_with(mongodb.WriteConcern("0")).insert(Doc())).message, "mongodb: a write that waits for no answer can't be in a session")
+  two.close()
+
+  let free = c.session_with(mongodb.SessionOptions(causal: false))
+  let _ = cafes.in_session(free).find(mongodb.all()).all()
+  let _ = cafes.in_session(free).find(mongodb.all()).all()
+  let _ = s.next()
+  assert(not s.next().has("readConcern"))
+  free.close()
+
+  let moment = c.session_with(mongodb.SessionOptions(snapshot: true))
+  assert(failure_of(cafes.in_session(moment).insert(Doc())).message.contains("only reads"))
+  match moment.start() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("no transactions"))
+  }
+  moment.close()
+  assert(failure_of(c.session_with(mongodb.SessionOptions(snapshot: true, transactions: mongodb.TransactionOptions(max_commit_ms: 5)))).message.contains("no transactions"))
+  c.close()
+  s.stop()
+}
+
+fn test_a_snapshot_keeps_its_moment() -> ! {
+  let at = mongodb.Timestamp(7, 7)
+  let first = Doc().with("ok", 1).with("cursor", Doc().with("id", 0).with("ns", "shop.cafes").with("firstBatch", mongodb.Array([])).with("atClusterTime", at))
+  let s = set_of_one([pretend.Say(first)])
+  let c = client(s, "")
+  let moment = c.session_with(mongodb.SessionOptions(snapshot: true))
+  let cafes = c.default_database()?.collection("cafes").in_session(moment)
+  let _ = cafes.find(mongodb.all()).all()
+  let _ = cafes.distinct("a", mongodb.all())
+  assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"snapshot"}')
+  assert_eq((s.next().get("readConcern") ?? mongodb.Null).text(), '{"level":"snapshot","atClusterTime":{"$timestamp":{"t":7,"i":7}}}')
+  s.stop()
+}
+
+private fn two_writes(tx: mongodb.Database) -> Int! {
+  let c = tx.collection("cafes")
+  let _ = c.insert(Doc().with("_id", 1))?
+  let _ = c.find(mongodb.all()).all()?
+  c.count(mongodb.all())?
+}
+
+fn test_the_words_of_transactions() -> ! {
+  let s = set_of_one([])
+  let c = client(s, "")
+  let shop = c.default_database()
+  let o = mongodb.TransactionOptions("snapshot", mongodb.WriteConcern("majority"), max_commit_ms: 500)
+  let _ = shop.transaction_with(o, two_writes)
+  let first = s.next()
+  assert_eq(first.bool("startTransaction") ?? false, true)
+  assert_eq(first.bool("autocommit") ?? true, false)
+  assert_eq((first.get("readConcern") ?? mongodb.Null).text(), '{"level":"snapshot"}')
+  let second = s.next()
+  assert(not second.has("startTransaction"))
+  assert(not second.has("readConcern"))
+  assert_eq(second.int("txnNumber") ?? 0, first.int("txnNumber") ?? 1)
+  let _ = s.next()
+  let last = s.next()
+  assert_eq(last.names[0], "commitTransaction")
+  assert_eq(last.int("maxTimeMS") ?? 0, 500)
+  assert_eq((last.get("writeConcern") ?? mongodb.Null).text(), '{"w":"majority"}')
+  assert_eq(last.string("$db") ?? "", "admin")
+
+  // What a transaction can't do.
+  let one = c.session()
+  for which in 0..5 {
+    match wrong_step(one, which) {
+      ok -> assert(false)
+      err(e) -> assert(e.message.starts_with("mongodb: "))
+    }
+  }
+  one.start()
+  match one.start() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("already"))
+  }
+  let far = shop.collection("cafes").in_session(one).prefers(mongodb.ReadPreference("secondary"))
+  assert(failure_of(far.find(mongodb.all()).all()).message.contains("reads from the primary"))
+  one.commit()
+  one.commit()
+  match one.abort() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("was committed"))
+  }
+  one.start()
+  one.abort()
+  match one.abort() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("already"))
+  }
+  match one.commit() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("given up"))
+  }
+  assert_eq(names(s), "")
+
+  // Committed by hand, a second time too: with more care.
+  one.start()
+  let _ = shop.collection("cafes").in_session(one).insert(Doc())
+  one.commit()
+  one.commit()
+  let _ = s.next()
+  let _ = s.next()
+  let again = s.next()
+  assert_eq((again.get("writeConcern") ?? mongodb.Null).text(), '{"w":"majority","wtimeout":10000}')
+
+  // One that's left open is given up at the end.
+  one.start()
+  let _ = shop.collection("cafes").in_session(one).insert(Doc())
+  one.close()
+  assert_eq(names(s), "insert abortTransaction")
+  s.stop()
+}
+
+private fn wrong_step(one: mongodb.Session, which: Int) -> ! {
+  match which {
+    0 -> one.commit()?
+    1 -> one.abort()?
+    2 -> one.start_with(mongodb.TransactionOptions(write: mongodb.WriteConcern("0")))?
+    3 -> one.start_with(mongodb.TransactionOptions(read: mongodb.ReadPreference("nearest")))?
+    _ -> return Invalid("mongodb: enough")
+  }
+}
+
+fn test_transactions_that_begin_again() -> ! {
+  let passing = pretend.Say(fault(112, "write conflict", ["TransientTransactionError"]))
+  let unknown = pretend.Say(fault(91, "shutting down", ["UnknownTransactionCommitResult"]))
+  let insert = pretend.Say(good("insert"))
+  let read = pretend.Say(good("find"))
+
+  // In the work, in the commit, and a commit nobody knows about.
+  var s = set_of_one([passing])
+  let _ = client(s, "")?.default_database()?.transaction(two_writes)
+  assert_eq(names(s), "insert abortTransaction insert find aggregate commitTransaction")
+  s.stop()
+  s = set_of_one([insert, read, read, passing])
+  let _ = client(s, "")?.default_database()?.transaction(two_writes)
+  assert_eq(names(s), "insert find aggregate commitTransaction insert find aggregate commitTransaction")
+  s.stop()
+  s = set_of_one([insert, read, read, unknown, unknown, unknown])
+  let _ = client(s, "")?.default_database()?.transaction(two_writes)
+  assert_eq(names(s), "insert find aggregate commitTransaction commitTransaction commitTransaction commitTransaction")
+  s.stop()
+
+  // A lost connection in the middle, and at the end.
+  s = set_of_one([insert, pretend.Drop, pretend.Say(good("abort")), insert, read, read, pretend.Drop])
+  let _ = client(s, "")?.default_database()?.transaction(two_writes)
+  assert_eq(names(s), "insert find abortTransaction insert find aggregate commitTransaction commitTransaction")
+  s.stop()
+
+  // It isn't tried for ever.
+  var many: List[Act] = []
+  for _ in 0..2_000 {
+    many.push(passing)
+  }
+  s = set_of_one(many)
+  let e = failure_of(client(s, "")?.default_database()?.within(150).transaction(two_writes))
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  s.stop()
+
+  // A failure of the work itself, and one of the commit that lasts.
+  s = set_of_one([insert, read, read, pretend.Say(fault(50, "too slow", ["UnknownTransactionCommitResult"]))])
+  let slow = failure_of(client(s, "")?.default_database()?.transaction(two_writes))
+  assert_eq(slow.fields["code"] ?? "", "50")
+  s.stop()
+  s = set_of_one([insert, read, read, unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown])
+  let tired = failure_of(client(s, "")?.default_database()?.within(1).transaction(fn(_) => 5))
+  assert_eq(tired.message, "it went well")
+  s.stop()
+}
+
+private fn event(kind: String, n: Int) -> Doc {
+  Doc().with("_id", Doc().with("n", n)).with("operationType", kind).with("documentKey", Doc().with("_id", n)).with("ns", Doc().with("db", "shop").with("coll", "cafes")).with("fullDocument", mongodb.Null)
+}
+
+private fn batch(id: Int, name: String, docs: List[Doc], token: Int) -> Act {
+  let d = cursor(id, name, docs)
+  let c = d.doc("cursor") ?? Doc()
+  pretend.Say(d.with("cursor", token == 0 ? c : c.with("postBatchResumeToken", Doc().with("n", token))).with("operationTime", mongodb.Timestamp(50, 5)))
+}
+
+private fn stage_of(d: Doc) -> String {
+  let steps = d.list("pipeline") ?? []
+  ((steps[0].doc() ?? Doc()).get("$changeStream") ?? mongodb.Null).text()
+}
+
+fn test_the_words_of_changes() -> ! {
+  let s = set_of_one([batch(5, "firstBatch", [], 0)])
+  let c = client(s, "")
+  let o = mongodb.WatchOptions("whenAvailable", "required", since: mongodb.Timestamp(1, 2), wait_ms: 50, batch_size: 10, collation: mongodb.Collation("fr"), expanded: true)
+  var w = c.default_database()?.collection("cafes").watch_with(mongodb.pipeline().limit(5), o)
+  let first = s.next()
+  assert_eq(stage_of(first), '{"fullDocument":"whenAvailable","fullDocumentBeforeChange":"required","startAtOperationTime":{"$timestamp":{"t":1,"i":2}},"showExpandedEvents":true}')
+  assert_eq((first.get("cursor") ?? mongodb.Null).text(), '{"batchSize":10}')
+  assert(first.has("collation"))
+  w.close()
+  assert_eq(s.next().names[0], "killCursors")
+  var all = c.watch()
+  assert_eq(stage_of(s.next()), '{"allChangesForCluster":true}')
+  all.close()
+  var one = c.default_database()?.watch()
+  assert_eq(s.next().int("aggregate") ?? 0, 1)
+  one.close()
+  assert(failure_of(c.default_database()?.collection("cafes").within(100).watch_with(mongodb.pipeline(), mongodb.WatchOptions(wait_ms: 200))).message.contains("can't wait longer"))
+  s.stop()
+}
+
+// Where a stream goes on after a failure, for each way it began.
+fn test_changes_go_on() -> ! {
+  let gone = pretend.Say(fault(10107, "not primary", ["ResumableChangeStreamError"]))
+  let update = event("update", 7).with("updateDescription", Doc().with("updatedFields", Doc().with("a", 1)).with("removedFields", ["b"]))
+  let cases: Map[String, List[Act]] = {
+    // From the last change that was given.
+    '{"resumeAfter":{"n":3}}': [batch(5, "firstBatch", [event("insert", 3), event("insert", 4)], 9), pretend.Drop, batch(0, "firstBatch", [update], 0)],
+    // From where an empty batch said.
+    '{"resumeAfter":{"n":9}}': [batch(5, "firstBatch", [], 9), gone, batch(0, "firstBatch", [update], 0)],
+    // From the time of the first answer.
+    '{"startAtOperationTime":{"$timestamp":{"t":50,"i":5}}}': [batch(5, "firstBatch", [], 0), gone, batch(0, "firstBatch", [update], 0)],
+  }
+  for want in cases.keys() {
+    let s = set_of_one(cases[want] ?? [])
+    let c = client(s, "")
+    var w = c.default_database()?.collection("cafes").watch()
+    if want.contains("3") {
+      assert_eq(w.next()?.id.int() ?? 0, 3)
+      assert_eq((w.resume_token() ?? Doc()).int("n") ?? 0, 3)
+      // (The second one of the batch isn't lost.)
+      assert_eq(w.next()?.id.int() ?? 0, 4)
+      assert_eq((w.resume_token() ?? Doc()).int("n") ?? 0, 9)
+    }
+    let e = w.next()
+    assert_eq(e.id.int() ?? 0, 7)
+    assert_eq(e.updated.text(), '{"a":1}')
+    assert_eq(e.removed, ["b"])
+    let _ = s.next()
+    var again = s.next()
+    while again.names[0] != "aggregate" {
+      again = s.next()
+    }
+    if not want.contains("3") {
+      assert_eq(stage_of(again), want)
+    }
+    s.stop()
+  }
+
+  // After one that ended: the same, until a change was given.
+  let s = set_of_one([batch(5, "firstBatch", [], 0), gone, batch(5, "firstBatch", [event("insert", 3)], 0), gone, batch(0, "firstBatch", [event("invalidate", 8)], 0)])
+  let c = client(s, "")
+  var w = c.default_database()?.collection("cafes").watch_with(mongodb.pipeline(), mongodb.WatchOptions(after_invalidated: Doc().with("n", 1)))
+  assert_eq(w.next()?.id.int() ?? 0, 3)
+  assert_eq(w.next()?.kind.text(), "invalidate")
+  var stages: List[String] = []
+  for d in s.all() {
+    if d.names[0] == "aggregate" {
+      stages.push(stage_of(d))
+    }
+  }
+  assert_eq(stages, ['{"startAfter":{"n":1}}', '{"startAfter":{"n":1}}', '{"resumeAfter":{"n":3}}'])
+  s.stop()
+}
+
+fn test_changes_that_stop() -> ! {
+  // A failure that lasts, a change without its token, and nothing at all.
+  let s = set_of_one([batch(5, "firstBatch", [], 0), pretend.Say(fault(1, "broken", []))])
+  var w = client(s, "")?.default_database()?.collection("cafes").watch()
+  let e = w.next() catch e {
+    assert_eq(e.fields["code"] ?? "", "1")
+    nothing()
+  }
+  assert_eq(e.kind.text(), "drop")
+  s.stop()
+
+  let t = set_of_one([batch(5, "firstBatch", [Doc().with("operationType", "news")], 0)])
+  var v = client(t, "")?.default_database()?.collection("cafes").watch()
+  let f = v.next() catch e {
+    assert(e.message.contains("without its _id"))
+    nothing()
+  }
+  assert_eq(f.kind.text(), "drop")
+  t.stop()
+
+  let u = set_of_one([batch(5, "firstBatch", [event("news", 1)], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), pretend.Late(300, cursor(5, "nextBatch", []))])
+  var x = client(u, "")?.default_database()?.collection("cafes").within(200).watch()
+  let odd = x.next()
+  assert_eq(odd.kind.text(), "")
+  assert_eq(odd.all.string("operationType") ?? "", "news")
+  let g = x.next() catch e {
+    assert_eq(e.fields["timeout"] ?? "", "yes")
+    nothing()
+  }
+  assert_eq(g.kind.text(), "drop")
+
+  // The next question goes on where it was.
+  let _ = u.all()
+  let _ = x.next()
+  let again = u.next()
+  assert_eq(stage_of(again), '{"resumeAfter":{"n":1}}')
+  u.stop()
+}
+
+private fn nothing() -> mongodb.ChangeEvent[Doc] {
+  mongodb.ChangeEvent(mongodb.Dropped)
+}
+
+fn test_who_is_told() -> ! {
+  let s = set_of_one([pretend.Say(good("insert")), pretend.Say(fault(1, "broken by 555-1234", [])), pretend.Drop])
+  var o = mongodb.settings(s.uri("replicaSet=rs0&retryReads=false"))
+  let heard: Channel[String] = channel()
+  o.hooks.command_started = fn(c) => heard.send("started {c.name} {c.command.text().slice(0, c.command.len() == 0 ? 2 : 17)}")
+  o.hooks.command_done = fn(c) => heard.send("done {c.name} {c.reply.int("n") ?? -1} {why(c.failure)}")
+  o.hooks.trace_start = fn(about) => about.join(" ")
+  o.hooks.trace_end = fn(token, end) => heard.send("{token.slice(0, token.find(" server.") ?? 0)}|{end.join(" ")}")
+  let c = mongodb.connect_with(o)
+  let cafes = c.default_database()?.collection("cafes")
+  let _ = cafes.insert(Doc().with("_id", 1))
+  let _ = failure_of(cafes.find(mongodb.all()).all())
+  let _ = failure_of(cafes.find(mongodb.all()).all())
+  let _ = c.default_database()?.run(Doc().with("createUser", "ana").with("pwd", "secret"))
+  var all: List[String] = []
+  while true {
+    match heard.receive_within(100).value() {
+      some(line) -> all.push(line)
+      none -> break
+    }
+  }
+  assert_eq(
+    all,
+    [
+      'started insert {"insert":"cafes"',
+      "done insert 1 ",
+      "db.system.name mongodb db.namespace shop db.operation.name insert|",
+      'started find {"find":"cafes","',
+      "done find -1 mongodb: broken by 555-1234 [1]",
+      "db.system.name mongodb db.namespace shop db.operation.name find|error.type 1 db.response.status_code 1 error.message mongodb: error [1]",
+      'started find {"find":"cafes","',
+      "done find -1 mongodb: {s.host()}: the server closed the connection",
+      "db.system.name mongodb db.namespace shop db.operation.name find|error.type Unavailable error.message mongodb: {s.host()}: the server closed the connection",
+      "started createUser \{}",
+      "done createUser -1 ",
+      "db.system.name mongodb db.namespace shop db.operation.name createUser|",
+    ],
+  )
+  s.stop()
+}
+
+private fn why(e: Error?) -> String {
+  match e {
+    some(e) -> e.message
+    none -> ""
+  }
+}
+
+fn test_limits_of_time() -> ! {
+  let s = set_of_one([pretend.Hang, pretend.Hang])
+  let c = client(s, "")?.default_database()?.collection("cafes").within(150)
+  let begun = time.now_ms()
+  let e = failure_of(c.find(mongodb.all()).all())
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert(time.now_ms() - begun < 1_500)
+  let ms = s.next().int("maxTimeMS") ?? 0
+  assert(ms > 0 and ms <= 150)
+  s.stop()
+}

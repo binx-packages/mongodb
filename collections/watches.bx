@@ -132,16 +132,20 @@ type Changes[T] {
   private since: Value? = none
   private given: Bool = false
 
+  // The last question failed for a reason that passes, and there was no time
+  // left to go on.
+  private lost: Bool = false
+
   // The next change. It waits as long as it takes, or until the time limit of
   // the collection.
   var fn next(self) -> ChangeEvent[T]! {
     let until = self.place.deadline()
     while true {
-      match self.next_now()? {
+      match self.next_until(until)? {
         some(event) -> return event
         none -> {}
       }
-      if self.source.closed {
+      if self.source.closed and not self.lost {
         return NotFound("mongodb: the stream of changes is closed")
       }
       if jobs.is_over(until) {
@@ -152,8 +156,12 @@ type Changes[T] {
 
   // The next change if there's one now, after asking the server once.
   var fn next_now(self) -> ChangeEvent[T]?! {
+    self.next_until(self.place.deadline())?
+  }
+
+  private var fn next_until(self, until: Int) -> ChangeEvent[T]?! {
     if not self.source.has() {
-      self.ask()?
+      self.ask(until)?
       if not self.source.has() {
         match self.batch_token() {
           some(t) -> self.token = t
@@ -187,29 +195,39 @@ type Changes[T] {
   }
 
   var fn close(self) {
+    self.lost = false
     self.source.close()
   }
 
   // ================================================================ asking, and going on
 
-  private var fn ask(self) -> ! {
+  private var fn ask(self, until: Int) -> ! {
+    if self.lost {
+      self.go_on()?
+      return
+    }
     if self.source.closed {
       return
     }
-    self.source.deadline = self.place.deadline()
+    self.source.deadline = until
     let address = self.source.address
     self.source.more() catch e {
       if not can_resume(e, self.wire_of(address)) {
         return e
       }
-      self.go_on(e)?
+      self.place.settings().hooks.said(watching.LogInfo, "the stream of {self.place.name()} goes on after: {e.message.replace("mongodb: ", "")}")
+      if jobs.is_over(until) {
+        self.lost = true
+        return e
+      }
+      self.go_on()?
     }
   }
 
-  private var fn go_on(self, e: Error) -> ! {
-    self.place.settings().hooks.said(watching.LogInfo, "the stream of {self.place.name()} goes on after: {e.message.replace("mongodb: ", "")}")
+  private var fn go_on(self) -> ! {
     self.source.close()
     self.source = begin(self.place, self.pipeline, self.resumed())?
+    self.lost = false
   }
 
   private fn wire_of(self, address: String) -> Int {
