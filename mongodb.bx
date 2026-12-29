@@ -53,7 +53,7 @@ export collections.collections.{Collection, FindAndOptions}
 export collections.cursors.{Batches, Cursor, TimeFor}
 export collections.finds.{Aggregate, Collation, Explained, Find, Tail}
 export collections.places.{Form, Raw, raw_form}
-export collections.writes.{DeleteOptions, UpdateOptions, Updated, WriteError, Written}
+export collections.writes.{DeleteOptions, UpdateOptions, Updated, WriteDone, WriteError, Written}
 export collections.bulks.{Bulk, BulkOptions, ClientBulk}
 export collections.indexes.{Index, IndexInfo, IndexKind, SearchIndex, SearchKind, index, index_of}
 export collections.watches.{BeforeDocument, ChangeEvent, ChangeKind, Changes, FullDocument, WatchOptions}

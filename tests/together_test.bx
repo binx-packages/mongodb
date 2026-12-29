@@ -91,7 +91,7 @@ fn test_the_words_of_a_group_over_collections() -> ! {
   assert_eq(d.without("lsid").without("$db").without("ops").json(), '{"bulkWrite":1,"errorsOnly":false,"ordered":false,"bypassDocumentValidation":true,"let":{"v":1},"nsInfo":[{"ns":"shop.cafes"},{"ns":"other.teas"}]}')
   assert_eq(
     (d.get("ops") ?? mongodb.Null).text(),
-    '[{"insert":0,"document":{"_id":5}},{"update":1,"filter":{"a":1},"updateMods":{"$set":{"b":2}}},{"update":0,"filter":{},"updateMods":{"$set":{"lines.$[x].n":1}},"multi":true,"arrayFilters":[{"x.n":0}]},{"update":0,"filter":{},"updateMods":{"$set":{"b":2}},"upsert":true,"sort":{"a":1},"hint":"a_1","collation":{"locale":"fr","strength":3}},{"update":1,"filter":{},"updateMods":{"c":1}},{"update":1,"filter":{},"updateMods":{},"upsert":true},{"delete":1,"filter":{},"multi":false},{"delete":1,"filter":{},"multi":true},{"delete":0,"filter":{},"multi":true,"hint":"a_1","collation":{"locale":"fr","strength":3}}]',
+    '[{"insert":0,"document":{"_id":5}},{"update":1,"filter":{"a":1},"updateMods":{"$set":{"b":2}}},{"update":0,"filter":{},"updateMods":{"$set":{"lines.$[x].n":1}},"multi":true,"arrayFilters":[{"x.n":0}]},{"update":0,"filter":{},"updateMods":{"$set":{"b":2}},"upsert":true,"sort":{"a":1},"hint":"a_1","collation":{"locale":"fr","strength":3}},{"update":1,"filter":{},"updateMods":{"c":1}},{"update":1,"filter":{},"updateMods":{},"upsert":true},{"delete":1,"filter":{}},{"delete":1,"filter":{},"multi":true},{"delete":0,"filter":{},"multi":true,"hint":"a_1","collation":{"locale":"fr","strength":3}}]',
   )
   r.end()
 }

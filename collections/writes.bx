@@ -28,6 +28,14 @@ type WriteError {
   keys: List[String]
 }
 
+// What one write of a group did: how many documents it touched (made, found or
+// deleted), how many it changed, and the id of the one it made because none fit.
+type WriteDone {
+  n: Int
+  modified: Int
+  upserted: Value?
+}
+
 /*
   What a group of writes did.
 
@@ -50,6 +58,9 @@ type Written {
   upserts: Map[Int, Value] = {}
   errors: List[WriteError] = []
   concern: String = ""
+
+  // What each write did, by its place, with `BulkOptions(each: true)`.
+  each: Map[Int, WriteDone] = {}
   answered: Bool = true
 }
 

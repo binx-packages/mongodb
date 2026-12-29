@@ -153,16 +153,18 @@ extend Session {
     while true {
       self.start_with(o)?
       attempt += 1
-      let failed = match work(self) {
-        ok(result) -> match self.end_well(deadline) {
-          none -> return result
-          some(e) -> e
-        }
+      // (Kept whole, so that `work` may also give nothing.)
+      let got: R! = work(self)
+      let failed = match got {
         err(e) -> {
           if self.in_transaction() {
             self.abort() catch _ {}
           }
           e
+        }
+        _ -> match self.end_well(deadline) {
+          none -> return got
+          some(e) -> e
         }
       }
       if not has_label(failed, "TransientTransactionError") {

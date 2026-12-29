@@ -25,6 +25,9 @@ type Place {
   session: Session? = none
   comment: Value? = none
 
+  // Fields that this package doesn't know, for every command.
+  extra: Doc = Doc()
+
   fn settings(self) -> Settings {
     self.engine.cluster.base.settings
   }
@@ -37,6 +40,16 @@ type Place {
   // "shop.cafes", for messages.
   fn name(self) -> String {
     self.collection == "" ? self.database : "{self.database}.{self.collection}"
+  }
+
+  // Whether some server is of a version before this one.
+  fn has_older(self, wire: Int) -> Bool {
+    for s in self.engine.cluster.topology().servers {
+      if s.has_data() and s.max_wire < wire {
+        return true
+      }
+    }
+    false
   }
 
   // ================================================================ commands
@@ -75,6 +88,9 @@ type Place {
     match self.comment {
       some(c) -> w.value("comment", c)
       none -> {}
+    }
+    if self.extra.len() > 0 {
+      w.fields(self.extra)
     }
     if w.wrong != "" {
       return Invalid("mongodb: {w.wrong}")

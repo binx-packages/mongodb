@@ -7,7 +7,7 @@
 import asking.filters.{Filter}
 import asking.updates.{Change}
 import bson.reading
-import bson.values.{Doc}
+import bson.values.{Doc, Value}
 import bson.writing.{Out}
 import collections.collections.{Collection}
 import collections.cursors.{Batches, opened}
@@ -29,6 +29,7 @@ import collections.writes.{
   is_silent,
   most_of,
   update_rest,
+  WriteDone,
 }
 import connection.messages.{Sequence}
 import connection.replies.{find_in, int_in}
@@ -44,12 +45,15 @@ import running.running
       a failure
     - `skip_rules`: documents aren't checked against the collection's rules
     - `variables`: values that expressions read as "$$name"
+    - `each`: the result also says what each write did, in `each`. Only for a
+      group over several collections: other groups get sums from the server
 */
 type BulkOptions {
   ordered: Bool = true
   report: Bool = false
   skip_rules: Bool = false
   variables: Doc = Doc()
+  each: Bool = false
 
   fn manner(self) -> Manner {
     Manner(self.ordered, self.skip_rules, self.report, self.variables)
@@ -209,6 +213,9 @@ type Bulk[T] {
     if self.count == 0 {
       return Invalid("mongodb: the group has no writes")
     }
+    if self.options.each {
+      return Invalid("mongodb: only a group over collections, `client.bulk_with(...)`, says what each write did")
+    }
     let manner = self.options.manner()
     var sum = Sum()
     for b in self.batches {
@@ -350,7 +357,9 @@ type ClientBulk {
     let at = w.open()
     w.int("delete", number)
     w.value("filter", values.Nested(q))
-    w.bool("multi", many)
+    if many {
+      w.bool("multi", true)
+    }
     match o.hint {
       some(h) -> w.value("hint", h)
       none -> {}
@@ -408,6 +417,9 @@ type ClientBulk {
     if silent and self.options.ordered {
       return Invalid("mongodb: writes that wait for no answer can't be in order: use BulkOptions(ordered: false)")
     }
+    if silent and self.options.each {
+      return Invalid("mongodb: writes that wait for no answer can't say what each did")
+    }
 
     // The names of the collections go with every message.
     var names = Out()
@@ -448,7 +460,7 @@ type ClientBulk {
     var w = command("bulkWrite", "")
     // (Without the ones that went well, unless one may have made a document:
     // only the answer knows its id.)
-    w.bool("errorsOnly", silent or not self.upserts)
+    w.bool("errorsOnly", silent or not self.upserts and not self.options.each)
     w.bool("ordered", self.options.ordered)
     if self.options.skip_rules {
       w.bool("bypassDocumentValidation", true)
@@ -497,18 +509,31 @@ type ClientBulk {
             none -> sum.first = replies.raised(one, s.address)
           }
         } else {
-          match find_in(one, "upserted") {
-            some(u) -> match find_in(u, "_id") {
-              some(id) -> sum.written.upserts[i] = fields.value(id, "_id")
-              none -> {}
-            }
+          let id = made_id(one)?
+          match id {
+            some(v) -> sum.written.upserts[i] = v
             none -> {}
+          }
+          if self.options.each {
+            sum.written.each[i] = WriteDone(int_in(one, "n") ?? 0, int_in(one, "nModified") ?? 0, id)
           }
         }
       }
     }
     sum
   }
+}
+
+// The id of the document that this write made because none fit.
+private fn made_id(one: fields.Spot) -> Value?! {
+  match find_in(one, "upserted") {
+    some(u) -> match find_in(u, "_id") {
+      some(id) -> return fields.value(id, "_id")?
+      none -> {}
+    }
+    none -> {}
+  }
+  none
 }
 
 fn client_bulk(place: Place, o: BulkOptions) -> ClientBulk {

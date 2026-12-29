@@ -291,7 +291,7 @@ fn test_the_kinds_have_names() {
 
 // A write that was done, and a server that stops: it's asked again.
 fn test_a_write_while_the_server_stops() -> ! {
-  let stopping = Doc().with("ok", 1).with("n", 1).with("writeConcernError", Doc().with("code", 91).with("errmsg", "stopping")).with("errorLabels", ["Odd"])
+  let stopping = Doc().with("ok", 1).with("n", 1).with("writeConcernError", Doc().with("code", 91).with("errmsg", "stopping")).with("errorLabels", ["RetryableWriteError"])
   let version = Doc().with("processId", mongodb.ObjectId("507f1f77bcf86cd799439011")).with("counter", 3)
   let s = serving(hello().with("setName", "rs0").with("topologyVersion", version), [pretend.Say(stopping), pretend.Usual, pretend.Say(fault(10107, "not primary", []).with("topologyVersion", version.with("counter", 4)))])
   let c = mongodb.connect(s.uri("directConnection=true&retryReads=false"))
@@ -302,6 +302,19 @@ fn test_a_write_while_the_server_stops() -> ! {
   assert_eq("{e.fields["life"] ?? ""} {e.fields["changes"] ?? ""}", "507f1f77bcf86cd799439011 4")
   c.close()
   s.stop()
+}
+
+// The server says what's worth another try; the old ones didn't.
+fn test_who_says_what_is_tried_again() -> ! {
+  for wire in [25, 8] {
+    let s = serving(hello().with("setName", "rs0").with("maxWireVersion", wire), [pretend.Say(fault(91, "stopping", []))])
+    let c = mongodb.connect(s.uri("directConnection=true"))
+    let e = failure_of(c.default_database()?.collection("cafes").insert(Doc().with("_id", 1)))
+    assert_eq(e.message, wire == 25 ? "mongodb: stopping [91]" : "it went well")
+    assert_eq(s.all().len(), wire == 25 ? 1 : 2)
+    c.close()
+    s.stop()
+  }
 }
 
 fn test_what_a_code_says() {
@@ -448,4 +461,20 @@ fn test_a_write_that_never_left() -> ! {
   assert_eq(s.all().len(), 1)
   c.close()
   s.stop()
+}
+
+// What runs in a transaction may give nothing.
+fn test_a_transaction_that_gives_nothing() -> ! {
+  let s = serving(router(), [])
+  let c = mongodb.connect(s.uri(""))
+  let db = c.default_database()
+  db.transaction(fn(tx) => only_writes(tx))
+  c.session()?.run(mongodb.TransactionOptions(), 1_000, fn(x) => only_writes(db.in_session(x)))
+  assert_eq(s.all().len(), 4)
+  c.close()
+  s.stop()
+}
+
+private fn only_writes(tx: mongodb.Database) -> ! {
+  let _ = tx.collection("cafes").insert(Doc().with("_id", 1))
 }

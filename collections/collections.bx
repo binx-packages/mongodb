@@ -78,6 +78,14 @@ type Collection[T] {
     c
   }
 
+  // A field that this package doesn't know yet, in every command: something new
+  // that a server takes. `option("rawData", true)`.
+  fn option(self, name: String, value: Valued) -> Collection[T] {
+    var c = self
+    c.place.extra = c.place.extra.with(name, value)
+    c
+  }
+
   fn in_session(self, s: Session) -> Collection[T] {
     var c = self
     c.place.session = s

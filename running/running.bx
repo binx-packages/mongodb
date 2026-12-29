@@ -303,7 +303,7 @@ extend Engine {
     }
 
     self.learn(job, reply)
-    let bad = self.verdict(job, reply, pool.address, t.number > 0)
+    let bad = self.verdict(job, reply, server, t.number > 0)
     match bad {
       some(e) -> {
         self.cluster.trouble(pool, e, wire.generation, server.service)
@@ -528,8 +528,9 @@ extend Engine {
   }
 
   // Why an answer is a failure, with the labels that say what can be done.
-  private fn verdict(self, job: Job, r: Reply, address: String, numbered: Bool) -> Error? {
+  private fn verdict(self, job: Job, r: Reply, server: descriptions.Server, numbered: Bool) -> Error? {
     let d = root(r)
+    let address = server.address
     var e: Error = Failed("")
     var bad = false
     if (int_in(d, "ok") ?? 0) != 1 {
@@ -566,7 +567,8 @@ extend Engine {
       none -> {}
     }
     let code = (e.fields["code"] ?? "").to_int() ?? 0
-    if numbered and code != 134 and (replies.is_transient(code) or (e.fields["state"] ?? "") != "") {
+    // (From MongoDB 4.4 on the server says by itself what's worth another try.)
+    if numbered and server.max_wire < 9 and code != 134 and (replies.is_transient(code) or (e.fields["state"] ?? "") != "") {
       e = with_label(e, "RetryableWriteError")
     }
     e

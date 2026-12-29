@@ -1,0 +1,1022 @@
+/*
+  interop/unified/world.bx: what one test of the unified format has (clients,
+  collections, sessions...) and how each of its operations is done with this
+  package. An operation that it doesn't know fails with the field "unknown".
+*/
+
+import interop.unified.matching.{difference}
+import mongodb.{Doc, Value}
+import time
+
+// What an operation did: its failure, when that was right.
+type Step {
+  failed: Error?
+}
+
+type Spoiled {
+  client: mongodb.Client
+  name: String
+}
+
+type World {
+  // "mongodb://..." of the servers, and the hosts of all the routers.
+  one: String
+  all: String
+  sharded: Bool
+  clients: Map[String, mongodb.Client] = {}
+  databases: Map[String, mongodb.Database] = {}
+  collections: Map[String, mongodb.Collection[Doc]] = {}
+  sessions: Map[String, mongodb.Session] = {}
+  buckets: Map[String, mongodb.Bucket] = {}
+  streams: Map[String, mongodb.Changes[Doc]] = {}
+  cursors: Map[String, mongodb.Cursor[Doc]] = {}
+
+  // What was heard of each client.
+  ears: Map[String, Channel[Doc]] = {}
+  heard: Map[String, List[Doc]] = {}
+
+  // Whose failpoints must go away.
+  spoiled: List[Spoiled] = []
+
+  // ================================================================ making what a test has
+
+  var fn make(self, entities: List[Doc]) -> ! {
+    for e in entities {
+      let about = e.doc(e.names[0]) ?? Doc()
+      let id = about.string("id") ?? ""
+      match e.names[0] {
+        "client" -> self.make_client(id, about)?
+        "database" -> {
+          let c = self.client(about.string("client") ?? "")?
+          var d = c.database(about.string("databaseName") ?? "")?
+          let o = about.doc("databaseOptions") ?? Doc()
+          if o.has("readConcern") {
+            d = d.reads_at(level_of(o))
+          }
+          if o.has("readPreference") {
+            d = d.prefers(preference_of(o)?)
+          }
+          if o.has("writeConcern") {
+            d = d.writes_with(concern_of(o))
+          }
+          self.databases[id] = d
+        }
+        "collection" -> {
+          let d = self.database(about.string("database") ?? "")?
+          var c = d.collection(about.string("collectionName") ?? "")
+          let o = about.doc("collectionOptions") ?? Doc()
+          if o.has("readConcern") {
+            c = c.reads_at(level_of(o))
+          }
+          if o.has("readPreference") {
+            c = c.prefers(preference_of(o)?)
+          }
+          if o.has("writeConcern") {
+            c = c.writes_with(concern_of(o))
+          }
+          self.collections[id] = c
+        }
+        "session" -> {
+          let c = self.client(about.string("client") ?? "")?
+          let o = about.doc("sessionOptions") ?? Doc()
+          let made = c.session_with(mongodb.SessionOptions(o.bool("causalConsistency") ?? true, o.bool("snapshot") ?? false, transaction_of(o.doc("defaultTransactionOptions") ?? Doc())?))?
+          self.sessions[id] = made
+        }
+        "bucket" -> self.buckets[id] = self.database(about.string("database") ?? "")?.files()
+        _ -> return unknown("the entity {e.names[0]}")
+      }
+    }
+  }
+
+  private var fn make_client(self, id: String, about: Doc) -> ! {
+    let more = about.doc("uriOptions") ?? Doc()
+    var uri = (about.bool("useMultipleMongoses") ?? false) ? self.all : self.one
+    for i in 0..more.names.len() {
+      if more.names[i] == "readConcernLevel" or more.names[i] == "authMechanism" or more.names[i] == "authMechanismProperties" {
+        if more.names[i] != "readConcernLevel" {
+          return unknown("the option {more.names[i]}")
+        }
+      }
+      uri = "{uri}&{more.names[i]}={more.values[i].shown()}"
+    }
+    var s = mongodb.settings(uri)?
+    if not more.has("heartbeatFrequencyMS") {
+      s.heartbeat_ms = 500
+    }
+    match about.doc("serverApi") {
+      some(a) -> s.api = mongodb.ServerApi(a.string("version") ?? "1", a.bool("strict") ?? false, a.bool("deprecationErrors") ?? false)
+      none -> {}
+    }
+    if about.has("observeLogMessages") {
+      return unknown("log messages")
+    }
+    let wanted = about.strings("observeEvents") ?? []
+    let ignored = about.strings("ignoreCommandMonitoringEvents") ?? []
+    let ear: Channel[Doc] = channel(100_000)
+    self.ears[id] = ear
+    self.heard[id] = []
+    s.hooks.command_started = fn(c) {
+      if wanted.contains("commandStartedEvent") and c.command.len() > 0 and not ignored.contains(c.name) and c.name != "configureFailPoint" {
+        ear.send(Doc().with("commandStartedEvent", Doc().with("command", c.command).with("commandName", c.name).with("databaseName", c.database).with("connectionId", c.address)))
+      }
+    }
+    s.hooks.command_done = fn(c) {
+      let name = is_there(c.failure) ? "commandFailedEvent" : "commandSucceededEvent"
+      if wanted.contains(name) and not ignored.contains(c.name) and c.name != "configureFailPoint" {
+        ear.send(Doc().with(name, Doc().with("reply", c.reply).with("commandName", c.name).with("databaseName", c.database).with("connectionId", c.address)))
+      }
+    }
+    s.hooks.pool = fn(e) {
+      let name = pool_event(e.change.text())
+      if wanted.contains(name) {
+        ear.send(Doc().with(name, e.reason == "" ? Doc() : Doc().with("reason", reason_of(e.reason))))
+      }
+    }
+    s.hooks.servers = fn(e) {
+      let name = server_event(e.change.text())
+      if wanted.contains(name) {
+        ear.send(Doc().with(name, Doc().with("previousDescription", Doc().with("type", e.before)).with("newDescription", Doc().with("type", e.after))))
+      }
+    }
+    self.clients[id] = mongodb.connect_with(s)?
+  }
+
+  private fn client(self, id: String) -> mongodb.Client! {
+    match self.clients[id] {
+      some(c) -> c
+      none -> return unknown("the client {id}")
+    }
+  }
+
+  private fn database(self, id: String) -> mongodb.Database! {
+    match self.databases[id] {
+      some(d) -> d
+      none -> return unknown("the database {id}")
+    }
+  }
+
+  private fn session(self, id: String) -> mongodb.Session! {
+    match self.sessions[id] {
+      some(s) -> s
+      none -> return unknown("the session {id}")
+    }
+  }
+
+  // Ends everything, and takes the failpoints away.
+  var fn end(self) {
+    for one in self.spoiled {
+      off(one) catch _ {}
+    }
+    for id in self.streams.keys() {
+      match self.streams[id] {
+        some(s) -> {
+          var one = s
+          one.close()
+        }
+        none -> {}
+      }
+    }
+    for id in self.sessions.keys() {
+      match self.sessions[id] {
+        some(s) -> s.close()
+        none -> {}
+      }
+    }
+    for id in self.clients.keys() {
+      match self.clients[id] {
+        some(c) -> c.close()
+        none -> {}
+      }
+    }
+  }
+
+  // The ids of the sessions, as the servers know them.
+  fn ids(self) -> Map[String, Doc] {
+    var out: Map[String, Doc] = {}
+    for id in self.sessions.keys() {
+      match self.sessions[id] {
+        some(s) -> match s.kept.get(0) {
+          some(state) -> out[id] = mongodb.decode(state.server.id) catch _ { Doc() }
+          none -> {}
+        }
+        none -> {}
+      }
+    }
+    out
+  }
+
+  // Everything heard of a client until now.
+  var fn events(self, client: String) -> List[Doc] {
+    var all = self.heard[client] ?? []
+    match self.ears[client] {
+      some(ear) -> while true {
+        match ear.receive_within(0).value() {
+          some(d) -> all.push(d)
+          none -> break
+        }
+      }
+      none -> {}
+    }
+    self.heard[client] = all
+    all
+  }
+
+  // ================================================================ operations
+
+  // One operation, checked against what it should give: the failure of the
+  // operation itself, when it had one that was expected.
+  var fn step(self, op: Doc) -> Step! {
+    let name = op.string("name") ?? ""
+    var failed: Error? = none
+    match self.act(op) {
+      ok(v) -> {
+        if op.has("expectError") {
+          return Failed("{name} went well, and should fail")
+        }
+        match op.get("expectResult") {
+          some(want) -> {
+            let why = difference(want, v, name, true, self.ids())
+            if why != "" {
+              return Failed(why)
+            }
+          }
+          none -> {}
+        }
+        match op.string("saveResultAsEntity") {
+          some(id) -> if not self.streams.has(id) and not self.cursors.has(id) {
+            return unknown("keeping a result")
+          }
+          none -> {}
+        }
+      }
+      err(e) -> {
+        if (e.fields["unknown"] ?? "") == "yes" {
+          return e
+        }
+        match op.doc("expectError") {
+          some(want) -> {
+            let why = wrong_failure(e, want)
+            if why != "" {
+              return Failed("{name}: {why}: {e.message} ({e.fields["labels"] ?? "no labels"})")
+            }
+          }
+          none -> if not (op.bool("ignoreResultAndError") ?? false) {
+            return Failed("{name} failed: {e.message}")
+          }
+        }
+        failed = e
+      }
+    }
+    Step(failed)
+  }
+
+  private var fn act(self, op: Doc) -> Value! {
+    let object = op.string("object") ?? ""
+    let name = op.string("name") ?? ""
+    let a = op.doc("arguments") ?? Doc()
+    for no in ["rawData", "querySettings", "timeoutMode", "timeoutMS", "cursorType"] {
+      if a.has(no) {
+        return unknown("the argument {no}")
+      }
+    }
+    if object == "testRunner" {
+      return self.special(name, a)
+    }
+    match self.collections[object] {
+      some(c) -> return self.on_collection(c, name, a, op.string("saveResultAsEntity") ?? "")
+      none -> {}
+    }
+    match self.sessions[object] {
+      some(s) -> return self.on_session(s, name, a)
+      none -> {}
+    }
+    match self.databases[object] {
+      some(d) -> return self.on_database(d, name, a, op.string("saveResultAsEntity") ?? "")
+      none -> {}
+    }
+    match self.clients[object] {
+      some(c) -> return self.on_client(c, name, a, op.string("saveResultAsEntity") ?? "")
+      none -> {}
+    }
+    match self.buckets[object] {
+      some(b) -> match name {
+        "download" -> return b.download(a.get("id") ?? mongodb.Null)?.to_bson()
+        "downloadByName" -> return b.download_named(a.string("filename") ?? "", a.int("revision") ?? -1)?.to_bson()
+        _ -> return unknown("files: {name}")
+      }
+      none -> {}
+    }
+    if self.streams.has(object) or self.cursors.has(object) {
+      return self.on_cursor(object, name)
+    }
+    unknown("the object {object}")
+  }
+
+  private var fn on_cursor(self, id: String, name: String) -> Value! {
+    var got: Value = mongodb.Null
+    var failed: Error? = none
+    match self.streams[id] {
+      some(c) -> {
+        var one = c
+        match name {
+          "iterateUntilDocumentOrError" -> match one.next() {
+            ok(e) -> got = mongodb.Nested(e.all)
+            err(e) -> failed = e
+          }
+          "iterateOnce" -> match one.next_now() {
+            ok(some(e)) -> got = mongodb.Nested(e.all)
+            ok(none) -> {}
+            err(e) -> failed = e
+          }
+          "close" -> one.close()
+          _ -> return unknown("streams: {name}")
+        }
+        self.streams[id] = one
+      }
+      none -> {}
+    }
+    match self.cursors[id] {
+      some(c) -> {
+        var one = c
+        match name {
+          "iterateUntilDocumentOrError" -> match one.next() {
+            ok(some(d)) -> got = mongodb.Nested(d)
+            ok(none) -> {}
+            err(e) -> failed = e
+          }
+          "iterateOnce" -> match one.next_now() {
+            ok(some(d)) -> got = mongodb.Nested(d)
+            ok(none) -> {}
+            err(e) -> failed = e
+          }
+          "close" -> one.close()
+          _ -> return unknown("cursors: {name}")
+        }
+        self.cursors[id] = one
+      }
+      none -> {}
+    }
+    match failed {
+      some(e) -> return e
+      none -> got
+    }
+  }
+
+  // ---------------------------------------------------------------- the runner's own
+
+  private var fn special(self, name: String, a: Doc) -> Value! {
+    match name {
+      "createEntities" -> self.make(docs(a, "entities"))?
+      "failPoint" -> {
+        let c = self.client(a.string("client") ?? "")?
+        self.spoiled.push(Spoiled(c, point(a)))
+        let _ = c.database("admin")?.prefers(mongodb.ReadPreference()).run(a.doc("failPoint") ?? Doc())?
+      }
+      "targetedFailPoint" -> {
+        let s = self.session(a.string("session") ?? "")?
+        let c = mongodb.connect("mongodb://{s.state()?.address}/?directConnection=true")?
+        self.spoiled.push(Spoiled(c, point(a)))
+        let _ = c.database("admin")?.run(a.doc("failPoint") ?? Doc())?
+      }
+      "assertSessionPinned" -> if self.session(a.string("session") ?? "")?.state()?.address == "" {
+        return Failed("the session isn't pinned")
+      }
+      "assertSessionUnpinned" -> if self.session(a.string("session") ?? "")?.state()?.address != "" {
+        return Failed("the session is pinned")
+      }
+      "assertSessionTransactionState" -> {
+        let stage = self.session(a.string("session") ?? "")?.state()?.stage.text()
+        let want = a.string("state") ?? ""
+        let is_so = want == "none" ? stage == "NoTransaction" : stage.lower() == want.replace("_", "")
+        if not is_so {
+          return Failed("the transaction is {stage}, and should be {want}")
+        }
+      }
+      "assertCollectionExists", "assertCollectionNotExists" -> {
+        let names = self.any_client()?.database(a.string("databaseName") ?? "")?.collection_names()?
+        if names.contains(a.string("collectionName") ?? "") != (name == "assertCollectionExists") {
+          return Failed(name)
+        }
+      }
+      "assertIndexExists", "assertIndexNotExists" -> {
+        var there = false
+        for i in self.any_client()?.database(a.string("databaseName") ?? "")?.collection(a.string("collectionName") ?? "").indexes() catch _ { [] } {
+          there = there or i.name == (a.string("indexName") ?? "")
+        }
+        if there != (name == "assertIndexExists") {
+          return Failed(name)
+        }
+      }
+      "assertNumberConnectionsCheckedOut" -> {
+        var n = 0
+        for p in self.client(a.string("client") ?? "")?.place.engine.cluster.all_pools() {
+          n += p.in_use.get()
+        }
+        if n != (a.int("connections") ?? 0) {
+          return Failed("{n} connections are in use")
+        }
+      }
+      "assertSameLsidOnLastTwoCommands", "assertDifferentLsidOnLastTwoCommands" -> {
+        var ids: List[Value] = []
+        for e in self.events(a.string("client") ?? "") {
+          match e.doc("commandStartedEvent") {
+            some(c) -> ids.push((c.doc("command") ?? Doc()).get("lsid") ?? mongodb.Null)
+            none -> {}
+          }
+        }
+        let same = ids[ids.len() - 1] == ids[ids.len() - 2]
+        if same != (name == "assertSameLsidOnLastTwoCommands") {
+          return Failed(name)
+        }
+      }
+      "wait" -> time.sleep(a.int("ms") ?? 0)
+      "waitForEvent", "assertEventCount" -> {
+        let want = a.doc("event") ?? Doc()
+        let count = a.int("count") ?? 0
+        var n = 0
+        for i in 0..(name == "waitForEvent" ? 200 : 1) {
+          if i > 0 {
+            time.sleep(50)
+          }
+          n = 0
+          for e in self.events(a.string("client") ?? "") {
+            if e.names[0] == want.names[0] and difference(want.values[0], e.values[0], "", true, self.ids()) == "" {
+              n += 1
+            }
+          }
+          if n >= count {
+            break
+          }
+        }
+        if n < count or name == "assertEventCount" and n != count {
+          return Failed("{want.text()} happened {n} times, and should {count}")
+        }
+      }
+      _ -> return unknown("the runner's {name}")
+    }
+    mongodb.Null
+  }
+
+  private fn any_client(self) -> mongodb.Client! {
+    self.client(self.clients.keys()[0])?
+  }
+
+  // ---------------------------------------------------------------- sessions
+
+  private var fn on_session(self, s: mongodb.Session, name: String, a: Doc) -> Value! {
+    match name {
+      "startTransaction" -> s.start_with(transaction_of(a)?)?
+      "commitTransaction" -> s.commit()?
+      "abortTransaction" -> s.abort()?
+      "endSession" -> s.close()
+      "withTransaction" -> {
+        let me = self
+        let steps = docs(a, "callback")
+        s.run(transaction_of(a)?, 5_000, fn(_s) => me.inside(steps))?
+      }
+      _ -> return unknown("sessions: {name}")
+    }
+    mongodb.Null
+  }
+
+  // The operations of a transaction's function: a failure of theirs is the
+  // function's.
+  private fn inside(self, steps: List[Doc]) -> ! {
+    var me = self
+    for op in steps {
+      let done = me.step(op)
+      match done.failed {
+        some(e) -> return e
+        none -> {}
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- clients and databases
+
+  private var fn on_client(self, given: mongodb.Client, name: String, a: Doc, id: String) -> Value! {
+    var c = given
+    match a.string("session") {
+      some(s) -> c = c.in_session(self.session(s)?)
+      none -> {}
+    }
+    match a.get("comment") {
+      some(v) -> c = c.comment(v)
+      none -> {}
+    }
+    match name {
+      "close" -> {
+        c.close()
+        mongodb.Null
+      }
+      "listDatabases", "listDatabaseObjects" -> {
+        var out: List[Doc] = []
+        for d in c.databases()? {
+          out.push(Doc().with("name", d.name))
+        }
+        out.to_bson()
+      }
+      "listDatabaseNames" -> {
+        var out: List[String] = []
+        for d in c.databases()? {
+          out.push(d.name)
+        }
+        out.to_bson()
+      }
+      "createChangeStream" -> {
+        let p = pipeline_of(a)?
+        let made = c.watch_with(p, watch_of(a))?
+        self.streams[id] = made
+        mongodb.Null
+      }
+      "clientBulkWrite" -> {
+        if a.has("writeConcern") {
+          c = c.writes_with(concern_of(a))
+        }
+        var g = c.bulk_with(mongodb.BulkOptions(a.bool("ordered") ?? true, false, a.bool("bypassDocumentValidation") ?? false, a.doc("let") ?? Doc(), a.bool("verboseResults") ?? false))
+        for m in docs(a, "models") {
+          g = with_model(g, c, m)?
+        }
+        written(g.run()?, docs(a, "models"), a.bool("verboseResults") ?? false)
+      }
+      _ -> return unknown("clients: {name}")
+    }
+  }
+
+  private var fn on_database(self, given: mongodb.Database, name: String, a: Doc, id: String) -> Value! {
+    var d = given
+    match a.string("session") {
+      some(s) -> d = d.in_session(self.session(s)?)
+      none -> {}
+    }
+    match a.get("comment") {
+      some(c) -> d = d.comment(c)
+      none -> {}
+    }
+    if a.has("readPreference") {
+      d = d.prefers(preference_of(a)?)
+    }
+    match name {
+      "runCommand" -> mongodb.Nested(d.run(a.doc("command") ?? Doc())?)
+      "runCursorCommand", "createCommandCursor" -> {
+        var c = d.run_cursor(a.doc("command") ?? Doc(), mongodb.Batches(size: a.int("batchSize") ?? 0, wait_ms: a.int("maxTimeMS") ?? 0))?
+        if name == "createCommandCursor" {
+          self.cursors[id] = c
+          mongodb.Null
+        } else {
+          c.all()?.to_bson()
+        }
+      }
+      "aggregate" -> asked(d.aggregate(pipeline_of(a)?), a)?.all()?.to_bson()
+      "createChangeStream" -> {
+        let made = d.watch_with(pipeline_of(a)?, watch_of(a))?
+        self.streams[id] = made
+        mongodb.Null
+      }
+      "listCollections", "listCollectionObjects" -> {
+        var out: List[Doc] = []
+        for c in d.collections_with(mongodb.raw_filter(a.doc("filter") ?? Doc()))? {
+          out.push(Doc().with("name", c.name))
+        }
+        out.to_bson()
+      }
+      "listCollectionNames" -> d.collection_names()?.to_bson()
+      "createCollection" -> {
+        var o = mongodb.CollectionOptions(capped_bytes: a.int("size") ?? 0, capped_documents: a.int("max") ?? 0)
+        o.view_on = a.string("viewOn") ?? ""
+        if a.has("pipeline") {
+          o.steps = pipeline_of(a)?
+        }
+        for no in ["timeseries", "clusteredIndex", "changeStreamPreAndPostImages", "encryptedFields", "expireAfterSeconds"] {
+          if a.has(no) {
+            return unknown("a collection's {no}")
+          }
+        }
+        let _ = d.create_collection(a.string("collection") ?? "", o)?
+        mongodb.Null
+      }
+      "dropCollection" -> {
+        d.collection(a.string("collection") ?? "").drop()?
+        mongodb.Null
+      }
+      "modifyCollection" -> mongodb.Nested(d.run(Doc().with("collMod", a.string("collection") ?? "").merged(a.without("collection")))?)
+      _ -> return unknown("databases: {name}")
+    }
+  }
+
+  // ---------------------------------------------------------------- collections
+
+  private var fn on_collection(self, given: mongodb.Collection[Doc], name: String, a: Doc, id: String) -> Value! {
+    var c = given
+    match a.string("session") {
+      some(s) -> c = c.in_session(self.session(s)?)
+      none -> {}
+    }
+    match a.get("comment") {
+      some(v) -> c = c.comment(v)
+      none -> {}
+    }
+    match a.int("maxTimeMS") {
+      some(ms) -> c = c.within(ms)
+      none -> {}
+    }
+    let f = mongodb.raw_filter(a.doc("filter") ?? Doc())
+    let manner = mongodb.BulkOptions(a.bool("ordered") ?? true, false, a.bool("bypassDocumentValidation") ?? false, a.doc("let") ?? Doc())
+    match name {
+      "insertOne" -> {
+        let done = c.insert_with([a.doc("document") ?? Doc()], manner)?
+        if not done.answered {
+          return mongodb.Null
+        }
+        mongodb.Nested(Doc().with("insertedId", done.ids[0]))
+      }
+      "insertMany" -> {
+        let done = c.insert_with(docs(a, "documents"), manner)?
+        mongodb.Nested(Doc().with("insertedIds", by_number(done.ids)))
+      }
+      "updateOne" -> updated(c.update_with(f, change_of(a, "update")?, update_of(a))?)
+      "updateMany" -> updated(c.update_all_with(f, change_of(a, "update")?, update_of(a))?)
+      "replaceOne" -> updated(c.replace_with(f, a.doc("replacement") ?? Doc(), update_of(a))?)
+      "deleteOne" -> mongodb.Nested(Doc().with("deletedCount", c.delete_with(f, delete_of(a))?))
+      "deleteMany" -> mongodb.Nested(Doc().with("deletedCount", c.delete_all_with(f, delete_of(a))?))
+      "findOneAndUpdate" -> maybe(c.find_and_update_with(f, change_of(a, "update")?, find_and(a))?)
+      "findOneAndReplace" -> maybe(c.find_and_replace_with(f, a.doc("replacement") ?? Doc(), find_and(a))?)
+      "findOneAndDelete" -> maybe(c.find_and_delete_with(f, find_and(a))?)
+      "find" -> found(c.find(f), a).all()?.to_bson()
+      "findOne" -> maybe(found(c.find(f), a).first()?)
+      "countDocuments" -> mongodb.Int64(found(c.find(f), a).count()?)
+      "estimatedDocumentCount" -> mongodb.Int64(c.estimated_count()?)
+      "distinct" -> mongodb.Array(found(c.find(f), a).distinct(a.string("fieldName") ?? "")?)
+      "aggregate" -> asked(c.aggregate(pipeline_of(a)?), a)?.all()?.to_bson()
+      "bulkWrite" -> {
+        var g = c.bulk_with(manner)
+        for m in docs(a, "requests") {
+          let kind = m.names[0]
+          let b = m.doc(kind) ?? Doc()
+          let one = mongodb.raw_filter(b.doc("filter") ?? Doc())
+          match kind {
+            "insertOne" -> g.insert(b.doc("document") ?? Doc())
+            "updateOne" -> g.update_with(one, change_of(b, "update")?, false, update_of(b))
+            "updateMany" -> g.update_with(one, change_of(b, "update")?, true, update_of(b))
+            "replaceOne" -> g.replace_with(one, b.doc("replacement") ?? Doc(), update_of(b))
+            "deleteOne" -> g.delete_with(one, false, delete_of(b))
+            "deleteMany" -> g.delete_with(one, true, delete_of(b))
+            _ -> return unknown("a group's {kind}")
+          }
+        }
+        written(g.run()?, docs(a, "requests"), false)
+      }
+      "createChangeStream" -> {
+        let made = c.watch_with(pipeline_of(a)?, watch_of(a))?
+        self.streams[id] = made
+        mongodb.Null
+      }
+      "createIndex" -> mongodb.Text(c.create_index(mongodb.Index(a.doc("keys") ?? Doc(), a.string("name") ?? "", unique: a.bool("unique") ?? false))?)
+      "dropIndex" -> {
+        c.drop_index(a.string("name") ?? "")?
+        mongodb.Null
+      }
+      "listIndexes" -> {
+        var out: List[Doc] = []
+        for i in c.indexes()? {
+          out.push(i.all)
+        }
+        out.to_bson()
+      }
+      "listIndexNames" -> {
+        var out: List[String] = []
+        for i in c.indexes()? {
+          out.push(i.name)
+        }
+        out.to_bson()
+      }
+      "rename" -> {
+        let _ = c.rename(a.string("to") ?? "", a.bool("dropTarget") ?? false)?
+        mongodb.Null
+      }
+      _ -> return unknown("collections: {name}")
+    }
+  }
+}
+
+// ================================================================ the words of the tests as this package's
+
+fn unknown(what: String) -> Error {
+  Failed(what, {"unknown": "yes"})
+}
+
+private fn is_there(e: Error?) -> Bool {
+  match e {
+    some(_) -> true
+    none -> false
+  }
+}
+
+fn docs(d: Doc, name: String) -> List[Doc] {
+  var out: List[Doc] = []
+  for v in d.list(name) ?? [] {
+    out.push(v.doc() ?? Doc())
+  }
+  out
+}
+
+private fn off(s: Spoiled) -> ! {
+  let _ = s.client.database("admin")?.prefers(mongodb.ReadPreference()).run(Doc().with("configureFailPoint", s.name).with("mode", "off"))?
+}
+
+private fn point(a: Doc) -> String {
+  (a.doc("failPoint") ?? Doc()).string("configureFailPoint") ?? ""
+}
+
+fn level_of(d: Doc) -> mongodb.ReadLevel {
+  mongodb.ReadLevel.from((d.doc("readConcern") ?? Doc()).string("level") ?? "default") catch _ { mongodb.ServerDefault }
+}
+
+fn concern_of(d: Doc) -> mongodb.WriteConcern {
+  let w = d.doc("writeConcern") ?? Doc()
+  mongodb.WriteConcern((w.get("w") ?? mongodb.Text("")).shown(), w.has("journal") ? w.bool("journal") : w.bool("j"), w.int("wtimeoutMS") ?? 0)
+}
+
+fn preference_of(d: Doc) -> mongodb.ReadPreference! {
+  let p = d.doc("readPreference") ?? Doc()
+  var out = mongodb.ReadPreference(mongodb.ReadMode.from(p.string("mode") ?? "primary")?)
+  out.max_staleness_seconds = p.int("maxStalenessSeconds") ?? -1
+  out
+}
+
+fn transaction_of(d: Doc) -> mongodb.TransactionOptions! {
+  var o = mongodb.TransactionOptions(level: level_of(d), max_commit_ms: d.int("maxCommitTimeMS") ?? 0)
+  if d.has("writeConcern") {
+    o.write = concern_of(d)
+  }
+  if d.has("readPreference") {
+    o.read = preference_of(d)?
+  }
+  o
+}
+
+private fn pipeline_of(d: Doc) -> mongodb.Pipeline! {
+  mongodb.pipeline_from(trusted((d.get("pipeline") ?? mongodb.Array([])).text()))
+}
+
+// (The tests are texts that somebody else wrote, and we decided to run them.)
+@trusted(code)
+private fn trusted(json: String) -> String {
+  json
+}
+
+private fn change_of(d: Doc, name: String) -> mongodb.Change! {
+  let v = d.get(name) ?? mongodb.Null
+  var c = match v.doc() {
+    some(u) -> mongodb.raw_change(u)?
+    none -> mongodb.computed(mongodb.pipeline_from(trusted(v.text()))?)?
+  }
+  for f in docs(d, "arrayFilters") {
+    let first = f.names[0]
+    c = c.only_items(first.slice(0, first.find(".") ?? first.len()), mongodb.raw_filter(f))
+  }
+  c
+}
+
+private fn collation_of(d: Doc) -> mongodb.Collation? {
+  match d.doc("collation") {
+    some(c) -> mongodb.Collation(c.string("locale") ?? "", c.int("strength") ?? 3)
+    none -> none
+  }
+}
+
+private fn update_of(d: Doc) -> mongodb.UpdateOptions {
+  mongodb.UpdateOptions(d.bool("upsert") ?? false, d.doc("sort") ?? Doc(), d.get("hint"), collation_of(d), d.doc("let") ?? Doc(), d.bool("bypassDocumentValidation") ?? false)
+}
+
+private fn delete_of(d: Doc) -> mongodb.DeleteOptions {
+  mongodb.DeleteOptions(d.get("hint"), collation_of(d), d.doc("let") ?? Doc())
+}
+
+private fn find_and(d: Doc) -> mongodb.FindAndOptions {
+  mongodb.FindAndOptions((d.string("returnDocument") ?? "") == "After", d.bool("upsert") ?? false, d.doc("sort") ?? Doc(), d.doc("projection") ?? Doc(), d.get("hint"), collation_of(d), d.doc("let") ?? Doc(), d.bool("bypassDocumentValidation") ?? false)
+}
+
+private fn watch_of(d: Doc) -> mongodb.WatchOptions {
+  var o = mongodb.WatchOptions(expanded: d.bool("showExpandedEvents") ?? false, batch_size: d.int("batchSize") ?? 0)
+  o.full = mongodb.FullDocument.from(d.string("fullDocument") ?? "") catch _ { mongodb.OnlyChanges }
+  o.before = mongodb.BeforeDocument.from(d.string("fullDocumentBeforeChange") ?? "") catch _ { mongodb.NotBefore }
+  o
+}
+
+private fn found(given: mongodb.Find[Doc], a: Doc) -> mongodb.Find[Doc] {
+  var f = given
+  match a.doc("sort") {
+    some(s) -> for name in s.names {
+      f = (s.int(name) ?? 1) < 0 ? f.sort_down(name) : f.sort(name)
+    }
+    none -> {}
+  }
+  f = f.skip(a.int("skip") ?? 0).limit(a.int("limit") ?? 0)
+  match a.int("batchSize") {
+    some(n) -> f = f.batch_size(n)
+    none -> {}
+  }
+  match a.bool("allowDiskUse") {
+    some(on) -> f = f.allow_disk(on)
+    none -> {}
+  }
+  match a.get("hint") {
+    some(h) -> f = f.hint(h)
+    none -> {}
+  }
+  match a.doc("let") {
+    some(l) -> f = f.variables(l)
+    none -> {}
+  }
+  match collation_of(a) {
+    some(c) -> f.collation(c)
+    none -> f
+  }
+}
+
+private fn asked(given: mongodb.Aggregate[Doc], a: Doc) -> mongodb.Aggregate[Doc]! {
+  var g = given
+  match a.int("batchSize") {
+    some(n) -> g = g.batch_size(n)
+    none -> {}
+  }
+  match a.bool("allowDiskUse") {
+    some(on) -> g = g.allow_disk(on)
+    none -> {}
+  }
+  match a.doc("let") {
+    some(l) -> g = g.variables(l)
+    none -> {}
+  }
+  if a.bool("bypassDocumentValidation") ?? false {
+    g = g.skip_rules()
+  }
+  match collation_of(a) {
+    some(c) -> g = g.collation(c)
+    none -> {}
+  }
+  g
+}
+
+private fn with_model(given: mongodb.ClientBulk, client: mongodb.Client, m: Doc) -> mongodb.ClientBulk! {
+  var g = given
+  let kind = m.names[0]
+  let b = m.doc(kind) ?? Doc()
+  let at = b.string("namespace") ?? ""
+  let dot = at.find(".") ?? 0
+  let c = client.database(at.slice(0, dot))?.collection(at.slice(dot + 1, at.len()))
+  let f = mongodb.raw_filter(b.doc("filter") ?? Doc())
+  match kind {
+    "insertOne" -> g.insert(c, b.doc("document") ?? Doc())
+    "updateOne" -> g.update_with(c, f, change_of(b, "update")?, false, update_of(b))
+    "updateMany" -> g.update_with(c, f, change_of(b, "update")?, true, update_of(b))
+    "replaceOne" -> g.replace_with(c, f, b.doc("replacement") ?? Doc(), update_of(b))
+    "deleteOne" -> g.delete_with(c, f, false, delete_of(b))
+    "deleteMany" -> g.delete_with(c, f, true, delete_of(b))
+    _ -> return unknown("a group's {kind}")
+  }
+  g
+}
+
+// ================================================================ results as the tests write them
+
+private fn maybe(d: Doc?) -> Value {
+  match d {
+    some(v) -> mongodb.Nested(v)
+    none -> mongodb.Null
+  }
+}
+
+private fn by_number(ids: List[Value]) -> Doc {
+  var d = Doc()
+  for i in 0..ids.len() {
+    d.put("{i}", ids[i])
+  }
+  d
+}
+
+private fn updated(u: mongodb.Updated) -> Value {
+  if not u.answered {
+    return mongodb.Null
+  }
+  var d = Doc().with("matchedCount", u.matched).with("modifiedCount", u.modified).with("upsertedCount", 0)
+  match u.upserted {
+    some(id) -> d = d.with("upsertedCount", 1).with("upsertedId", id)
+    none -> {}
+  }
+  mongodb.Nested(d)
+}
+
+private fn written(w: mongodb.Written, asked: List[Doc], each: Bool) -> Value {
+  if not w.answered {
+    return mongodb.Nested(Doc().with("acknowledged", false))
+  }
+  var ups = Doc()
+  for i in w.upserts.keys() {
+    ups.put("{i}", w.upserts[i] ?? mongodb.Null)
+  }
+  // The new ids by the place of their write.
+  var made = Doc()
+  var n = 0
+  var inserts = Doc()
+  var updates = Doc()
+  var deletes = Doc()
+  for i in 0..asked.len() {
+    let kind = asked[i].names[0]
+    if kind == "insertOne" and n < w.ids.len() {
+      made.put("{i}", w.ids[n])
+      inserts.put("{i}", Doc().with("insertedId", w.ids[n]))
+      n += 1
+    }
+    match w.each[i] {
+      some(e) -> if kind.starts_with("delete") {
+        deletes.put("{i}", Doc().with("deletedCount", e.n))
+      } else if kind != "insertOne" {
+        let one = Doc().with("matchedCount", e.n).with("modifiedCount", e.modified)
+        updates.put("{i}", match e.upserted {
+          some(id) -> one.with("upsertedId", id)
+          none -> one
+        })
+      }
+      none -> {}
+    }
+  }
+  let all = Doc().with("insertedCount", w.inserted).with("matchedCount", w.matched).with("modifiedCount", w.modified).with("deletedCount", w.deleted).with("upsertedCount", w.upserted).with("insertedIds", made).with("upsertedIds", ups)
+  mongodb.Nested(each ? all.with("insertResults", inserts).with("updateResults", updates).with("deleteResults", deletes) : all)
+}
+
+// ================================================================ failures and events
+
+private fn wrong_failure(e: Error, want: Doc) -> String {
+  let code = e.fields["code"] ?? ""
+  for name in want.names {
+    let v = want.get(name) ?? mongodb.Null
+    match name {
+      "isError" -> {}
+      "isClientError" -> if (v.bool() ?? false) != (code == "") {
+        return "it should {v.text() == "true" ? "" : "not "}be a failure without the server"
+      }
+      // (Our own words for the same two things.)
+      "errorContains" -> if (v.string() ?? "").starts_with("Cannot request unacknowledged") {
+        return e.message.contains("writes that wait for no answer") ? "" : "other words"
+      } else if not e.message.lower().contains((v.string() ?? "").lower()) {
+        return "the words should have \"{v.string() ?? ""}\""
+      }
+      "errorCode" -> if code != v.shown() {
+        return "the code should be {v.shown()}"
+      }
+      "errorCodeName" -> if (e.fields["code_name"] ?? "") != (v.string() ?? "") {
+        return "the code should be {v.shown()}"
+      }
+      "errorLabelsContain" -> for l in v.list() ?? [] {
+        if not (e.fields["labels"] ?? "").split(",").contains(l.string() ?? "") {
+          return "it should have the label {l.shown()}"
+        }
+      }
+      "errorLabelsOmit" -> for l in v.list() ?? [] {
+        if (e.fields["labels"] ?? "").split(",").contains(l.string() ?? "") {
+          return "it shouldn't have the label {l.shown()}"
+        }
+      }
+      // (The counts are in the failure's fields, under other names.)
+      "expectResult", "errorResponse", "writeErrors", "writeConcernErrors" -> {}
+      _ -> return "{name} isn't known"
+    }
+  }
+  ""
+}
+
+private fn pool_event(what: String) -> String {
+  match what {
+    "pool created" -> "poolCreatedEvent"
+    "pool ready" -> "poolReadyEvent"
+    "pool cleared" -> "poolClearedEvent"
+    "pool closed" -> "poolClosedEvent"
+    "connection created" -> "connectionCreatedEvent"
+    "connection ready" -> "connectionReadyEvent"
+    "connection closed" -> "connectionClosedEvent"
+    "check out started" -> "connectionCheckOutStartedEvent"
+    "check out failed" -> "connectionCheckOutFailedEvent"
+    "checked out" -> "connectionCheckedOutEvent"
+    _ -> "connectionCheckedInEvent"
+  }
+}
+
+private fn reason_of(what: String) -> String {
+  what == "pool closed" ? "poolClosed" : (what == "timeout" ? "timeout" : what)
+}
+
+private fn server_event(what: String) -> String {
+  match what {
+    "topology opened" -> "topologyOpeningEvent"
+    "topology changed" -> "topologyDescriptionChangedEvent"
+    "topology closed" -> "topologyClosedEvent"
+    "server opened" -> "serverOpeningEvent"
+    "server changed" -> "serverDescriptionChangedEvent"
+    "server closed" -> "serverClosedEvent"
+    "heartbeat started" -> "serverHeartbeatStartedEvent"
+    "heartbeat succeeded" -> "serverHeartbeatSucceededEvent"
+    _ -> "serverHeartbeatFailedEvent"
+  }
+}

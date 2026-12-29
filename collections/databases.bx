@@ -219,6 +219,14 @@ type Database {
     d
   }
 
+  // A field that this package doesn't know yet, in every command: something new
+  // that a server takes. `option("rawData", true)`.
+  fn option(self, name: String, value: Valued) -> Database {
+    var d = self
+    d.place.extra = d.place.extra.with(name, value)
+    d
+  }
+
   fn in_session(self, s: Session) -> Database {
     var d = self
     d.place.session = s
@@ -249,12 +257,9 @@ type Database {
   fn transaction_with[R](self, o: TransactionOptions, work: fn(Database) -> R!) -> R! {
     let s = session(self.place.engine, SessionOptions())?
     let limit = self.place.timeout_ms > 0 ? self.place.timeout_ms : self.place.settings().transaction_ms
-    let result = s.run(o, limit, fn(now) => work(self.in_session(now))) catch e {
-      s.close()
-      return e
-    }
+    let got: R! = s.run(o, limit, fn(now) => work(self.in_session(now)))
     s.close()
-    result
+    return got
   }
 
   // ---------------------------------------------------------------- commands
@@ -459,6 +464,20 @@ type Client {
   fn within(self, ms: Int) -> Client {
     var c = self
     c.place.timeout_ms = ms
+    c
+  }
+
+  // Kept in the server's logs with everything that is asked.
+  fn comment(self, text: Valued) -> Client {
+    var c = self
+    c.place.comment = text.to_bson()
+    c
+  }
+
+  // A field that this package doesn't know yet, in every command.
+  fn option(self, name: String, value: Valued) -> Client {
+    var c = self
+    c.place.extra = c.place.extra.with(name, value)
     c
   }
 

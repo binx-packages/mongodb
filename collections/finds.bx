@@ -381,6 +381,13 @@ type Find[T] {
     f
   }
 
+  // A field of the command that this package doesn't know yet.
+  fn option(self, name: String, value: Valued) -> Find[T] {
+    var f = self
+    f.place.extra = f.place.extra.with(name, value)
+    f
+  }
+
   fn in_session(self, s: Session) -> Find[T] {
     var f = self
     f.place.session = s
@@ -596,6 +603,13 @@ type Aggregate[T] {
     a
   }
 
+  // A field of the command that this package doesn't know yet.
+  fn option(self, name: String, value: Valued) -> Aggregate[T] {
+    var a = self
+    a.place.extra = a.place.extra.with(name, value)
+    a
+  }
+
   fn in_session(self, s: Session) -> Aggregate[T] {
     var a = self
     a.place.session = s
@@ -630,8 +644,10 @@ type Aggregate[T] {
   fn cursor(self) -> Cursor[T]! {
     var job = self.place.reading("aggregate", self.command()?)?
     if self.pipeline.writes() {
-      // (The primary writes.)
-      job.read = ReadPreference()
+      // (Before MongoDB 5.0 only the primary writes what a pipeline keeps.)
+      if self.place.has_older(13) {
+        job.read = ReadPreference()
+      }
       job.write = self.place.write
       job.retry = false
     }

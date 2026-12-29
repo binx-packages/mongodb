@@ -1,0 +1,139 @@
+/*
+  interop/unified/matching.bx: whether a value is what a test of the MongoDB
+  specifications wants, with its operators ("$$exists" and the others).
+*/
+
+import bson.reading.{decode}
+import bson.values.{Doc, Value}
+import bson.writing.{kind_of}
+
+// "" when `got` fits, or where it doesn't. `sessions`: the ids by name.
+fn difference(want: Value, got: Value?, path: String, root: Bool, sessions: Map[String, Doc]) -> String {
+  match want {
+    Nested(d) -> {
+      if d.len() == 1 and d.names[0].starts_with("$$") {
+        return special(d.names[0], d.values[0], got, path, sessions)
+      }
+      let there = match got {
+        some(Nested(g)) -> g
+        _ -> return "{path}: should be a document, and is {shown(got)}"
+      }
+      for i in 0..d.len() {
+        let why = difference(d.values[i], there.get(d.names[i]), "{path}.{d.names[i]}", false, sessions)
+        if why != "" {
+          return why
+        }
+      }
+      if not root {
+        for name in there.names {
+          if not d.has(name) {
+            return "{path}: has {name}, and shouldn't"
+          }
+        }
+      }
+      ""
+    }
+    Array(list) -> {
+      let there = match got {
+        some(Array(g)) -> g
+        _ -> return "{path}: should be a list, and is {shown(got)}"
+      }
+      if list.len() != there.len() {
+        return "{path}: should have {list.len()} items, and has {there.len()}: {shown(got)}"
+      }
+      for i in 0..list.len() {
+        let why = difference(list[i], there[i], "{path}[{i}]", root, sessions)
+        if why != "" {
+          return why
+        }
+      }
+      ""
+    }
+    _ -> {
+      match got {
+        some(g) -> if same(want, g) {
+          return ""
+        }
+        none -> {}
+      }
+      "{path}: should be {want.text()}, and is {shown(got)}"
+    }
+  }
+}
+
+// Numbers are the same whatever their type.
+private fn same(a: Value, b: Value) -> Bool {
+  match a.float() {
+    some(x) -> match b.float() {
+      some(y) -> return x == y
+      none -> return false
+    }
+    none -> {}
+  }
+  a == b
+}
+
+private fn shown(got: Value?) -> String {
+  match got {
+    some(v) -> {
+      let s = v.text()
+      s.len() > 300 ? s.slice(0, 300) : s
+    }
+    none -> "missing"
+  }
+}
+
+private fn special(name: String, about: Value, got: Value?, path: String, sessions: Map[String, Doc]) -> String {
+  let there = match got {
+    some(_) -> true
+    none -> false
+  }
+  match name {
+    "$$exists" -> there == (about.bool() ?? true) ? "" : "{path}: should {there ? "not " : ""}be there"
+    "$$unsetOrMatches" -> there and not (got ?? values.Null).is_null() ? difference(about, got, path, true, sessions) : ""
+    "$$type" -> {
+      let kinds = about.list() ?? [about]
+      for k in kinds {
+        if fits(k.string() ?? "", got ?? values.Null) and there {
+          return ""
+        }
+      }
+      "{path}: is {shown(got)}, not a {about.text()}"
+    }
+    "$$sessionLsid" -> {
+      let want = sessions[about.string() ?? ""] ?? Doc()
+      ((got ?? values.Null).doc() ?? Doc()) == want ? "" : "{path}: isn't the session {about.text()}"
+    }
+    "$$matchesHexBytes" -> ((got ?? values.Null).bytes() ?? "".to_bytes()).hex() == (about.string() ?? "") ? "" : "{path}: other bytes"
+    "$$lte" -> ((got ?? values.Null).float() ?? 1.0e300) <= (about.float() ?? 0.0) ? "" : "{path}: is {shown(got)}, more than {about.text()}"
+    "$$gte" -> ((got ?? values.Null).float() ?? -1.0e300) >= (about.float() ?? 0.0) ? "" : "{path}: is {shown(got)}, less than {about.text()}"
+    "$$matchAsRoot" -> difference(about, got, path, true, sessions)
+    "$$matchAsDocument" -> match (got ?? values.Null).bytes() {
+      some(b) -> difference(about, values.Nested(decode(b) catch _ { Doc() }), path, false, sessions)
+      none -> "{path}: isn't bytes"
+    }
+    _ -> "{path}: {name} isn't known"
+  }
+}
+
+private fn fits(kind: String, v: Value) -> Bool {
+  let n = kind_of(v)
+  match kind {
+    "int" -> n == 0x10
+    "long" -> n == 0x12
+    "double" -> n == 0x01
+    "string" -> n == 0x02
+    "object" -> n == 0x03
+    "array" -> n == 0x04
+    "binData" -> n == 0x05
+    "objectId" -> n == 0x07
+    "bool" -> n == 0x08
+    "date" -> n == 0x09
+    "null" -> n == 0x0A
+    "timestamp" -> n == 0x11
+    "number" -> n == 0x10 or n == 0x12 or n == 0x01 or n == 0x13
+    "minKey" -> n == 0xFF
+    "maxKey" -> n == 0x7F
+    _ -> false
+  }
+}

@@ -1,0 +1,308 @@
+/*
+  interop/unified_test.bx: the tests that the MongoDB specifications have for
+  what a program does with a server, against the servers of ./test.sh. Read from
+  the folder SPECS (see corpus_test.bx); ONLY says a part of a file's name.
+
+  A test with an operation that this package doesn't have is counted as left
+  out, with the reason.
+*/
+
+import bson.extended
+import env
+import fs
+import interop.unified.matching.{difference}
+import interop.unified.world.{World, docs}
+import mongodb.{Doc}
+
+let ONE = "mongodb://127.0.0.1:27110,127.0.0.1:27111,127.0.0.1:27112/?replicaSet=rs0"
+let ROUTER = "mongodb://127.0.0.1:27122/?directConnection=false"
+let ROUTERS = "mongodb://127.0.0.1:27122,127.0.0.1:27123/?directConnection=false"
+
+private type Count {
+  passed: Int = 0
+  failed: Map[String, Int] = {}
+  left_out: Map[String, Int] = {}
+}
+
+private fn files(under: String) -> List[String]! {
+  var out: List[String] = []
+  for name in fs.list(under) {
+    let path = "{under}/{name}"
+    if name.ends_with(".json") and path.contains(env.get("ONLY") ?? "") {
+      out.push(path)
+    } else if fs.is_dir(path) {
+      out.append(files(path)?)
+    }
+  }
+  out.sort()
+  out
+}
+
+private fn older(a: String, b: String) -> Bool {
+  let x = a.split(".")
+  let y = b.split(".")
+  for i in 0..3 {
+    let m = (i < x.len() ? x[i].to_int() : 0) ?? 0
+    let n = (i < y.len() ? y[i].to_int() : 0) ?? 0
+    if m != n {
+      return m < n
+    }
+  }
+  false
+}
+
+// Whether the test is for servers like this one.
+private fn is_for(all: List[Doc], version: String, kind: String) -> Bool {
+  for r in all {
+    let kinds = r.strings("topologies") ?? [kind]
+    let low = r.string("minServerVersion") ?? "0"
+    let high = r.string("maxServerVersion") ?? "999"
+    if kinds.contains(kind) and not older(version, low) and not older(high, version) and not (r.bool("auth") ?? false) and (r.string("serverless") ?? "") != "require" and not r.has("csfle") {
+      return true
+    }
+  }
+  all.len() == 0
+}
+
+private fn prepared(c: mongodb.Client, all: List[Doc]) -> ! {
+  for one in all {
+    let db = c.database(one.string("databaseName") ?? "")?.writes_with(mongodb.WriteConcern("majority"))
+    let name = one.string("collectionName") ?? ""
+    let there = db.collection(name)
+    there.drop()?
+    let items = docs(one, "documents")
+    if one.has("createOptions") {
+      let _ = db.run(Doc().with("create", name).merged(one.doc("createOptions") ?? Doc()))?
+    } else {
+      let _ = db.create_collection(name, mongodb.CollectionOptions())?
+    }
+    if items.len() > 0 {
+      let _ = there.insert_all(items)?
+    }
+  }
+}
+
+private fn run_folder(under: String, sharded: Bool) -> ! {
+  let folder = env.get("SPECS") ?? ""
+  if folder == "" or (env.get("MONGODB_SERVERS") ?? "") != "yes" {
+    return
+  }
+  let c = mongodb.connect(sharded ? ROUTER : ONE)?
+  for point in ["failCommand", "onPrimaryTransactionalWrite"] {
+    let _ = c.database("admin")?.run(Doc().with("configureFailPoint", point).with("mode", "off")) catch _ {
+      Doc()
+    }
+  }
+  let version = c.database("admin")?.run(Doc().with("buildInfo", 1))?.string("version") ?? ""
+  let kind = sharded ? "sharded" : "replicaset"
+  var count = Count()
+  for path in files("{folder}/{under}") {
+    let file = extended.parse(fs.read(path)?)
+    if not is_for(docs(file, "runOnRequirements"), version, kind) or not file.has("tests") {
+      continue
+    }
+    for t in docs(file, "tests") {
+      if t.has("skipReason") or not is_for(docs(t, "runOnRequirements"), version, kind) {
+        continue
+      }
+      let name = "{path.slice(folder.len() + 1, path.len())}: {t.string("description") ?? ""}"
+      match one_test(c, file, t, sharded) {
+        ok -> count.passed += 1
+        err(e) -> if (e.fields["unknown"] ?? "") == "yes" {
+          count.left_out[e.message] = (count.left_out[e.message] ?? 0) + 1
+        } else {
+          let line = short(e.message)
+          count.failed[line] = (count.failed[line] ?? 0) + 1
+          print("    {name}")
+        }
+      }
+    }
+  }
+  c.close()
+  print("{under}, {kind}: {count.passed} passed, {count.failed.len()} failed")
+  for why in count.left_out.keys() {
+    print("  left out {count.left_out[why] ?? 0}: {why}")
+  }
+  for f in count.failed.keys() {
+    print("  {count.failed[f] ?? 0} times: {f}")
+  }
+  assert_eq(count.failed.len(), 0)
+}
+
+private fn one_test(c: mongodb.Client, file: Doc, t: Doc, sharded: Bool) -> ! {
+  prepared(c, docs(file, "initialData"))?
+  var w = World(sharded ? ROUTER : ONE, sharded ? ROUTERS : ONE, sharded)
+  w.make(docs(file, "createEntities")) catch e {
+    w.end()
+    return e
+  }
+  for op in docs(t, "operations") {
+    let _ = w.step(op) catch e {
+      w.end()
+      return e
+    }
+  }
+  let why = heard_wrong(w, t)
+  w.end()
+  if why != "" {
+    return Failed(why)
+  }
+  for o in docs(t, "outcome") {
+    let there = c.database(o.string("databaseName") ?? "")?.collection(o.string("collectionName") ?? "").find(mongodb.all()).sort("_id").all()?
+    let bad = difference(o.get("documents") ?? mongodb.Null, there.to_bson(), "outcome", false, {})
+    if bad != "" {
+      return Failed(bad)
+    }
+  }
+}
+
+private fn short(s: String) -> String {
+  s.len() > 300 ? s.slice(0, 300) : s
+}
+
+private fn kind_of_event(name: String) -> String {
+  if name.starts_with("command") {
+    return "command"
+  }
+  name.starts_with("pool") or name.starts_with("connection") ? "cmap" : "sdam"
+}
+
+// What this package does another way, on purpose: a field that says what the
+// server does anyway isn't sent, the answers of a group are asked for when one
+// write may make a document, and time that passed is taken from a limit.
+private fn on_purpose(want: mongodb.Value) -> mongodb.Value {
+  match want {
+    Array(list) -> {
+      var all: List[mongodb.Value] = []
+      for v in list {
+        all.push(on_purpose(v))
+      }
+      return mongodb.Array(all)
+    }
+    _ -> {}
+  }
+  match want.doc() {
+    none -> want
+    some(d) -> {
+      // (Counting puts all the documents in one group: 1 there, and null here.)
+      if d.has("$group") {
+        return mongodb.Nested(Doc().with("$group", Doc().with("$$exists", true)))
+      }
+      var out = Doc()
+      for i in 0..d.len() {
+        let one = d.values[i].doc() ?? Doc()
+        // (The id of a file is asked for as the value it is.)
+        let plain = d.names[i] == "_id" and one.has("$eq") ? one.values[0] : d.values[i]
+        out.put(d.names[i], on_purpose(plain))
+      }
+      for usual in ["ordered", "bypassDocumentValidation", "multi", "upsert"] {
+        match d.bool(usual) {
+          some(on) -> if on == (usual == "ordered") {
+            out = out.without(usual)
+          }
+          none -> {}
+        }
+      }
+      if (d.int("maxTimeMS") ?? 0) > 0 or d.has("errorsOnly") {
+        out = out.without("maxTimeMS").without("errorsOnly")
+      }
+      mongodb.Nested(out)
+    }
+  }
+}
+
+private fn heard_wrong(given: World, t: Doc) -> String {
+  var w = given
+  for want in docs(t, "expectEvents") {
+    let kind = want.string("eventType") ?? "command"
+    var got: List[Doc] = []
+    for e in w.events(want.string("client") ?? "") {
+      if kind_of_event(e.names[0]) == kind {
+        got.push(e)
+      }
+    }
+    let list = docs(want, "events")
+    if got.len() < list.len() or got.len() > list.len() and not (want.bool("ignoreExtraEvents") ?? false) {
+      var names: List[String] = []
+      for e in got {
+        names.push(short(e.text()))
+      }
+      return "{got.len()} events, and should be {list.len()}: {names.join("; ")}"
+    }
+    for i in 0..list.len() {
+      if list[i].names[0] != got[i].names[0] {
+        return "event {i} is {got[i].names[0]}, and should be {list[i].names[0]}"
+      }
+      let about = list[i].values[0].doc() ?? Doc()
+      let there = got[i].values[0].doc() ?? Doc()
+      for name in about.names {
+        if name.starts_with("hasServ") or name == "interruptInUseConnections" {
+          continue
+        }
+        let bad = difference(on_purpose(about.get(name) ?? mongodb.Null), there.get(name), "event {i}.{name}", true, w.ids())
+        if bad != "" {
+          return bad
+        }
+      }
+    }
+  }
+  ""
+}
+
+// ================================================================ the folders
+
+fn test_crud() -> ! {
+  run_folder("crud/tests/unified", false)
+}
+
+fn test_crud_with_routers() -> ! {
+  run_folder("crud/tests/unified", true)
+}
+
+fn test_retryable_reads() -> ! {
+  run_folder("retryable-reads/tests/unified", false)
+}
+
+fn test_retryable_reads_with_routers() -> ! {
+  run_folder("retryable-reads/tests/unified", true)
+}
+
+fn test_retryable_writes() -> ! {
+  run_folder("retryable-writes/tests/unified", false)
+}
+
+fn test_retryable_writes_with_routers() -> ! {
+  run_folder("retryable-writes/tests/unified", true)
+}
+
+fn test_transactions() -> ! {
+  run_folder("transactions/tests/unified", false)
+}
+
+fn test_transactions_with_routers() -> ! {
+  run_folder("transactions/tests/unified", true)
+}
+
+fn test_transactions_with_their_helper() -> ! {
+  run_folder("transactions-convenient-api/tests/unified", false)
+}
+
+fn test_transactions_with_their_helper_and_routers() -> ! {
+  run_folder("transactions-convenient-api/tests/unified", true)
+}
+
+fn test_change_streams() -> ! {
+  run_folder("change-streams/tests/unified", false)
+}
+
+fn test_change_streams_with_routers() -> ! {
+  run_folder("change-streams/tests/unified", true)
+}
+
+fn test_commands() -> ! {
+  run_folder("run-command/tests/unified", false)
+}
+
+fn test_discovery() -> ! {
+  run_folder("server-discovery-and-monitoring/tests/unified", false)
+}

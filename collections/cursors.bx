@@ -5,7 +5,7 @@
 
 import bson.bits.{no_bytes}
 import bson.reading.{after_zero}
-import bson.values.{Value}
+import bson.values.{Doc, Value}
 import bson.writing.{Out}
 import collections.places.{Form, Place}
 import connection.replies.{Reply, find_in, int_in, string_in}
@@ -104,7 +104,9 @@ type Source {
     if self.batches.wait_ms > 0 {
       w.int("maxTimeMS", self.batches.wait_ms)
     }
-    var job = self.place.reading("getMore", w)?
+    var place = self.place
+    place.extra = Doc()
+    var job = place.reading("getMore", w)?
     job.collection = self.collection
     job.level = ""
     job.retry = false
@@ -223,6 +225,7 @@ type Source {
     w.value("cursors", ids.to_bson())
     var place = self.place
     place.comment = none
+    place.extra = Doc()
     if place.timeout_ms == 0 {
       // An answer that nobody waits for long.
       place.timeout_ms = 10_000
