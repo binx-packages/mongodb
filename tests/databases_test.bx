@@ -1,0 +1,289 @@
+/*
+  tests/databases_test.bx: databases, collections, indexes, files, changes as
+  they happen, and groups over several collections, with a pretend server.
+*/
+
+import mongodb.{Doc}
+import shared
+import tests.pretend.{Act, Pretend, cursor, fault, start}
+
+private fn talk_to(answers: List[Doc]) -> Pretend! {
+  let next = shared.number(0)
+  start(fn(d) => reply(d, answers, next))?
+}
+
+private fn reply(d: Doc, answers: List[Doc], next: shared.Number) -> Act {
+  if d.names[0] == "hello" or d.names[0] == "isMaster" or d.names[0] == "endSessions" {
+    return pretend.Usual
+  }
+  let i = next.add(1) - 1
+  pretend.Say(answers[i < answers.len() ? i : answers.len() - 1])
+}
+
+private fn shop(s: Pretend) -> mongodb.Database! {
+  mongodb.connect(s.uri("retryWrites=false&retryReads=false"))?.default_database()?
+}
+
+private fn asked(s: Pretend) -> String {
+  s.next().without("lsid").text()
+}
+
+private fn failure_of[T](r: T!) -> Error {
+  match r {
+    ok(_) -> Failed("it went well")
+    err(e) -> e
+  }
+}
+
+private fn first_batch(docs: List[Doc]) -> Doc {
+  cursor(0, "firstBatch", docs)
+}
+
+fn test_the_words_of_databases() -> ! {
+  let info = Doc().with("name", "cafes").with("type", "view").with("options", Doc().with("viewOn", "a")).with("info", Doc().with("readOnly", true)).with("sizeOnDisk", 10).with("empty", false)
+  let s = talk_to([first_batch([info]).with("databases", [info])])
+  let db = shop(s)
+  let client = mongodb.connect(s.uri(""))
+
+  let all = db.collections()
+  assert_eq(all[0].kind, "view")
+  assert(all[0].read_only)
+  assert_eq(asked(s), '{"listCollections":1,"filter":{},"cursor":{},"$db":"shop"}')
+  assert_eq(db.collection_names(), ["cafes"])
+  assert_eq(asked(s), '{"listCollections":1,"filter":{},"cursor":{},"nameOnly":true,"$db":"shop"}')
+  let bases = client.databases()
+  assert_eq(bases[0].bytes, 10)
+  assert_eq(asked(s), '{"listDatabases":1,"authorizedDatabases":true,"$db":"admin"}')
+  db.drop()
+  assert_eq(asked(s), '{"dropDatabase":1,"$db":"shop"}')
+  client.ping()
+  assert_eq(asked(s), '{"ping":1,"$db":"admin"}')
+
+  let o = mongodb.CollectionOptions(
+    capped_bytes: 100,
+    capped_documents: 5,
+    rules: Doc().with("a", 1),
+    validation: "moderate",
+    on_break: "warn",
+    time_series: mongodb.TimeSeries("at", "room", bucket_seconds: 60),
+    expire_seconds: 50,
+    clustered: true,
+    clustered_name: "k",
+    keep_images: true,
+    view_on: "b",
+    steps: mongodb.pipeline().limit(1),
+    collation: mongodb.Collation("fr"),
+    storage: Doc().with("x", 1),
+    index_storage: Doc().with("y", 1),
+  )
+  let _ = db.create_collection("a", o)
+  assert_eq(
+    asked(s),
+    '{"create":"a","capped":true,"size":100,"max":5,"validator":{"a":1},"validationLevel":"moderate","validationAction":"warn","timeseries":{"timeField":"at","metaField":"room","bucketMaxSpanSeconds":60,"bucketRoundingSeconds":60},"expireAfterSeconds":50,"clusteredIndex":{"key":{"_id":1},"unique":true,"name":"k"},"changeStreamPreAndPostImages":{"enabled":true},"viewOn":"b","pipeline":[{"$limit":1}],"collation":{"locale":"fr","strength":3},"storageEngine":{"x":1},"indexOptionDefaults":{"storageEngine":{"y":1}},"$db":"shop"}',
+  )
+  let _ = db.create_collection("a", mongodb.CollectionOptions(capped_bytes: 100, time_series: mongodb.TimeSeries("at")))
+  assert_eq(asked(s), '{"create":"a","capped":true,"size":100,"timeseries":{"timeField":"at","granularity":"seconds"},"$db":"shop"}')
+  let moved = db.collection("a").rename("b", true)
+  assert_eq(moved.name(), "b")
+  assert_eq(asked(s), '{"renameCollection":"shop.a","to":"shop.b","dropTarget":true,"$db":"admin"}')
+  db.collection("a").drop()
+  assert_eq(asked(s), '{"drop":"a","$db":"shop"}')
+
+  // Commands of your own.
+  let secondary = db.prefers(mongodb.ReadPreference("secondary"))
+  assert_eq(secondary.run(Doc().with("dbStats", 1))?.int("ok") ?? 0, 1)
+  assert_eq(asked(s), '{"dbStats":1,"$db":"shop"}')
+  var c = db.run_cursor(Doc().with("find", "x"), mongodb.Batches())
+  assert_eq(c.all()?.len(), 1)
+  assert_eq(asked(s), '{"find":"x","$db":"shop"}')
+  assert(failure_of(db.run(Doc())).message.contains("empty"))
+  assert(failure_of(db.run_cursor(Doc(), mongodb.Batches())).message.contains("empty"))
+
+  // Handles with choices give them to everything below.
+  let session = client.session()
+  let picky = client.prefers(mongodb.ReadPreference()).reads_at("local").writes_with(mongodb.WriteConcern("1")).within(5_000).in_session(session).database("shop")
+  let _ = picky.reads_at("majority").writes_with(mongodb.WriteConcern("2")).within(4_000).in_session(session).comment("c").collection("x").find(mongodb.all()).all()
+  let said = s.next()
+  assert_eq((said.at("readConcern.level") ?? mongodb.Null).string() ?? "", "majority")
+  assert_eq(said.string("comment") ?? "", "c")
+  assert((said.int("maxTimeMS") ?? 0) > 3_000)
+  session.close()
+
+  for name in ["", "a.b", "a b", "a$b", "a/b", "a\"b", "a\\b", "a\0b"] {
+    assert(failure_of(client.database(name)).message.contains("can't be the name of a database"))
+  }
+  assert_eq(client.database("$external")?.name(), "$external")
+  assert(failure_of(db.create_collection("", mongodb.CollectionOptions())).message.contains("can't be the name of a collection"))
+  let nowhere = mongodb.connect("mongodb://{s.host()}/")
+  assert(failure_of(nowhere.default_database()).message.contains("names no database"))
+  assert(failure_of(mongodb.connect("http://x")).message.starts_with("mongodb: "))
+  assert_eq(mongodb.settings("mongodb://a/b")?.database, "b")
+  nowhere.close()
+  client.close()
+  match client.ping() {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.message, "mongodb: the client is closed")
+  }
+  s.stop()
+}
+
+fn test_the_words_of_indexes() -> ! {
+  let s = talk_to([Doc().with("ok", 1).with("indexesCreated", [Doc().with("id", "1").with("name", "words")])])
+  let c = shop(s)?.collection("cafes")
+  let i = mongodb.Index(
+    keys: Doc().with("a", 1),
+    unique: true,
+    sparse: true,
+    hidden: true,
+    expire_seconds: 60,
+    only: mongodb.equals("b", 1),
+    collation: mongodb.Collation("fr"),
+    weights: {"a": 5},
+    language: "french",
+    language_field: "lang",
+    projection: Doc().with("x", 1),
+    bits: 20,
+    least: -5.0,
+    most: 5.0,
+    storage: Doc().with("z", 1),
+    version: 2,
+    text_version: 3,
+    sphere_version: 3,
+    commit_quorum: "majority",
+  )
+  assert_eq(c.create_index(i.and("t", "text").and("h", "hashed").and("f", "2d")), "a_1_t_text_h_hashed_f_2d")
+  assert_eq(
+    asked(s),
+    '{"createIndexes":"cafes","indexes":[{"key":{"a":1,"t":"text","h":"hashed","f":"2d"},"name":"a_1_t_text_h_hashed_f_2d","unique":true,"sparse":true,"hidden":true,"expireAfterSeconds":60,"partialFilterExpression":{"b":1},"collation":{"locale":"fr","strength":3},"weights":{"a":5},"default_language":"french","language_override":"lang","wildcardProjection":{"x":1},"bits":20,"min":-5.0,"max":5.0,"storageEngine":{"z":1},"v":2,"textIndexVersion":3,"2dsphereIndexVersion":3}],"commitQuorum":"majority","$db":"shop"}',
+  )
+  var two = mongodb.index("a")
+  two.commit_quorum = "2"
+  let _ = c.create_index(two)
+  assert(asked(s).contains('"commitQuorum":2'))
+  assert(failure_of(c.create_indexes([])).message.contains("no index to make"))
+  match c.drop_index("") {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("needs a name"))
+  }
+
+  let about = Doc().with("mappings", Doc().with("dynamic", true))
+  assert_eq(c.create_search_index(mongodb.SearchIndex(about, "words")), "words")
+  assert_eq(asked(s), '{"createSearchIndexes":"cafes","indexes":[{"definition":{"mappings":{"dynamic":true}},"type":"search","name":"words"}],"$db":"shop"}')
+  let _ = c.create_search_indexes([mongodb.SearchIndex(about, kind: "vectorSearch")])
+  assert(asked(s).contains('"type":"vectorSearch"}'))
+  c.update_search_index("words", about)
+  assert_eq(asked(s), '{"updateSearchIndex":"cafes","name":"words","definition":{"mappings":{"dynamic":true}},"$db":"shop"}')
+  c.drop_search_index("words")
+  assert_eq(asked(s), '{"dropSearchIndex":"cafes","name":"words","$db":"shop"}')
+  s.stop()
+
+  let gone = talk_to([fault(26, "ns not found", []), fault(26, "ns not found", []), fault(26, "ns not found", []), fault(26, "ns not found", []), first_batch([]), first_batch([Doc().with("name", "words")])])
+  let none_here = shop(gone)?.collection("cafes")
+  none_here.drop()
+  none_here.drop_search_index("words")
+  assert_eq(none_here.indexes()?.len(), 0)
+  assert_eq(none_here.estimated_count(), 0)
+  assert_eq(none_here.search_indexes("")?.len(), 0)
+  assert_eq(none_here.search_indexes("words")?.len(), 1)
+  gone.stop()
+}
+
+private fn whole_file(chunk: Int) -> Doc {
+  Doc().with("_id", 1).with("filename", "menu").with("length", 5).with("chunkSize", chunk)
+}
+
+private fn piece(n: Int, data: String) -> Doc {
+  Doc().with("n", n).with("data", data.to_bytes())
+}
+
+fn test_files_that_are_broken() -> ! {
+  let cases: Map[String, List[Doc]] = {
+    "its piece 0 is missing": [first_batch([whole_file(3)]), first_batch([])],
+    "its piece 1 is missing": [first_batch([whole_file(3)]), first_batch([piece(0, "abc"), piece(2, "de")])],
+    "its piece 1 has 1 bytes, not 2": [first_batch([whole_file(3)]), first_batch([piece(0, "abc"), piece(1, "d")])],
+    "doesn't say how big its pieces are": [first_batch([whole_file(0)])],
+    "data isn't in the document": [first_batch([whole_file(3)]), first_batch([Doc().with("n", 0)])],
+    "has no file 1": [first_batch([])],
+  }
+  for want in cases.keys() {
+    let s = talk_to(cases[want] ?? [])
+    let e = failure_of(shop(s)?.files().download(1))
+    assert(e.message.contains(want))
+    s.stop()
+  }
+
+  let s = talk_to([first_batch([whole_file(3)]), first_batch([whole_file(3)]), cursor(5, "firstBatch", [piece(0, "abc")]), fault(1, "no", []), Doc().with("ok", 1)])
+  let files = shop(s)?.files()
+  assert(failure_of(files.open_part(1, 3, 9)).message.contains("aren't all in a file"))
+  var d = files.open_download(1)
+  let first = d.next()
+  assert_eq((first ?? "".to_bytes()).to_string() ?? "", "abc")
+  let lost = d.next() catch e {
+    assert(e.message.contains("no"))
+    none
+  }
+  assert_eq((lost ?? "".to_bytes()).len(), 0)
+  d.close()
+  assert(failure_of(files.open_upload("x", mongodb.FileOptions(chunk_bytes: 20_000_000))).message.contains("16,000,000"))
+  s.stop()
+
+  // Files that aren't there.
+  let empty = talk_to([Doc().with("ok", 1).with("n", 0).with("cursor", Doc().with("id", 0).with("firstBatch", mongodb.Array([])))])
+  let none_here = shop(empty)?.files_with(mongodb.BucketOptions("menus"))
+  assert(failure_of(none_here.download_named("menu", 2)).message.contains('no revision 2 of the file "menu"'))
+  for which in 0..4 {
+    match touch(none_here, which) {
+      ok -> assert(false)
+      err(e) -> assert(e.message.starts_with("mongodb: menus has no file "))
+    }
+  }
+  empty.stop()
+}
+
+private fn touch(files: mongodb.Bucket, which: Int) -> ! {
+  match which {
+    0 -> files.rename(1, "b")?
+    1 -> files.rename_all("a", "b")?
+    2 -> files.delete(1)?
+    _ -> files.delete_named("a")?
+  }
+}
+
+fn test_files_on_their_way() -> ! {
+  let there = first_batch([Doc().with("name", "x").with("key", Doc().with("filename", 1.0).with("uploadDate", 1.0)), Doc().with("name", "y").with("key", Doc().with("files_id", 1).with("n", -1))])
+  let done = Doc().with("ok", 1).with("n", 1)
+  let s = talk_to([first_batch([]), there, there, done])
+  let files = shop(s)?.files()
+  var up = files.open_upload("menu", mongodb.FileOptions(id: 5.to_bson(), chunk_bytes: 8_000_000))
+  // (One index was there; the other isn't the right one.)
+  assert_eq((s.all().last() ?? Doc()).names[0], "createIndexes")
+  up.write("x".repeat(33_000_000).to_bytes())
+  up.write("y".to_bytes())
+  let _ = up.finish()
+  var sizes: List[String] = []
+  for c in s.all() {
+    sizes.push("{c.names[0]} {(c.list("documents") ?? []).len()}")
+  }
+  assert_eq(sizes, ["insert 2", "insert 2", "insert 1", "insert 1"])
+  match up.write("z".to_bytes()) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("is finished"))
+  }
+  let twice = up.finish() catch _ { mongodb.Null }
+  assert(twice.is_null())
+  match up.abort() {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("is finished"))
+  }
+  s.stop()
+
+  let bad = talk_to([first_batch([whole_file(3)]), fault(1, "disk full", [])])
+  var failing = shop(bad)?.files().open_upload("menu", mongodb.FileOptions(chunk_bytes: 1))
+  match failing.write("ab".to_bytes()) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("disk full"))
+  }
+  let never = failing.finish() catch _ { mongodb.Null }
+  assert(never.is_null())
+  bad.stop()
+}
