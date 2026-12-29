@@ -55,18 +55,15 @@ type Out {
 
   // ================================================================ numbers and texts without a name
 
+  // (The lowest 32 bits: what doesn't fit was refused before.)
   @inline
   var fn int32(self, n: Int) {
-    self.bytes.push(n & 255)
-    self.bytes.push((n >> 8) & 255)
-    self.bytes.push((n >> 16) & 255)
-    self.bytes.push((n >> 24) & 255)
+    self.bytes.push_int32_le(n & 0xFFFFFFFF)
   }
 
   @inline
   var fn int64(self, n: Int) {
-    self.int32(n)
-    self.int32(n >> 32)
+    self.bytes.push_int64_le(n)
   }
 
   // A length, the bytes, a zero.
@@ -137,11 +134,7 @@ type Out {
   var fn close(self, at: Int) {
     self.bytes.push(0)
     self.depth -= 1
-    let n = self.bytes.len() - at
-    self.bytes[at] = n & 255
-    self.bytes[at + 1] = (n >> 8) & 255
-    self.bytes[at + 2] = (n >> 16) & 255
-    self.bytes[at + 3] = (n >> 24) & 255
+    self.bytes.set_int32_le(at, self.bytes.len() - at)
   }
 
   // ================================================================ a name and its value
@@ -434,11 +427,7 @@ type Out {
         self.int32(0)
         self.words(s)
         self.doc(scope)
-        let n = self.bytes.len() - at
-        self.bytes[at] = n & 255
-        self.bytes[at + 1] = (n >> 8) & 255
-        self.bytes[at + 2] = (n >> 16) & 255
-        self.bytes[at + 3] = (n >> 24) & 255
+        self.bytes.set_int32_le(at, self.bytes.len() - at)
       }
       Pointer(namespace, id) -> {
         self.words(namespace)
