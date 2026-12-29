@@ -73,7 +73,11 @@ type Pool {
 
   // 0 ready, 1 paused, 2 closed.
   private state: shared.Number
+
+  // Who has a connection, and who is opening one: when such a process is
+  // stopped, or crashes, the keeper frees its place.
   private lent: shared.Table[Int, Process]
+  private makers: shared.Table[Int, Process]
 
   // ================================================================ taking one
 
@@ -90,8 +94,6 @@ type Pool {
       return e
     }
     let others = self.waiting.add(-1)
-    self.in_use.add(1)
-    self.lent.put(got.id, process.current())
     if others > 0 and self.has_room() {
       // We may have taken the word that was for somebody else.
       self.free.send(Nudge)
@@ -114,7 +116,7 @@ type Pool {
       match slot {
         none -> {
           if self.take_room() {
-            return self.opened(deadline)?
+            return self.opened(deadline, true)?
           }
           if until == 0 {
             slot = self.free.receive()
@@ -137,15 +139,24 @@ type Pool {
       }
       match slot {
         some(Free(wire, since_ms)) -> {
+          self.lend(wire.id)
           let why = self.unfit(wire, since_ms)
           if why == "" {
             return wire
           }
+          let _ = self.lent.forget(wire.id)
+          self.in_use.add(-1)
           self.drop(wire, why)
         }
         _ -> {}
       }
     }
+  }
+
+  // From here on, this process has it.
+  private fn lend(self, id: Int) {
+    self.in_use.add(1)
+    self.lent.put(id, process.current())
   }
 
   // Why a connection that rested can't be used; "" when it can.
@@ -186,18 +197,25 @@ type Pool {
     true
   }
 
-  private fn opened(self, deadline: Int) -> Wire! {
+  // `ours`: this process uses it at once.
+  private fn opened(self, deadline: Int, ours: Bool) -> Wire! {
     let begun = time.now_ns()
     let id = self.base.connections.add(1) - 1
+    self.makers.put(id, process.current())
     self.tell(watching.ConnectionCreated, id, "", 0)
     let until = sooner(deadline, after(self.base.settings.connect_ms))
     let made = self.made(id, until) catch e {
+      let _ = self.makers.forget(id)
       self.opening.add(-1)
       self.total.add(-1)
       self.tell(watching.ConnectionClosed, id, "error", 0)
       self.nudge()
       return with_field(e, "opening", "yes")
     }
+    if ours {
+      self.lend(id)
+    }
+    let _ = self.makers.forget(id)
     self.opening.add(-1)
     self.nudge()
     self.tell(watching.ConnectionReady, id, "", since(begun))
@@ -335,7 +353,7 @@ type Pool {
   private fn fill(self) {
     let least = self.base.settings.min_pool_size
     while self.state.get() == 0 and self.total.get() < least and self.take_room() {
-      let wire = self.opened(0) catch _ {
+      let wire = self.opened(0, false) catch _ {
         return
       }
       self.free.send(Free(wire, time.now_ms()))
@@ -346,23 +364,42 @@ type Pool {
   // being said, so they're closed.
   private fn reap(self, links: Map[Int, Link]) -> List[Int] {
     var gone: List[Int] = []
-    for id in self.lent.keys() {
-      match self.lent.get(id) {
-        some(who) -> if who.ended() and self.lent.forget(id) {
-          match links[id] {
-            some(l) -> l.close()
-            none -> {}
-          }
-          self.in_use.add(-1)
-          self.total.add(-1)
-          self.tell(watching.ConnectionClosed, id, "error", 0)
-          self.nudge()
+    for id in self.makers.keys() {
+      if self.left_behind(self.makers, id) {
+        self.opening.add(-1)
+        // (Both: it ended between opening it and using it.)
+        if not self.lent.has(id) {
+          self.freed(id, links)
           gone.push(id)
         }
-        none -> {}
+      }
+    }
+    for id in self.lent.keys() {
+      if self.left_behind(self.lent, id) {
+        self.in_use.add(-1)
+        self.freed(id, links)
+        gone.push(id)
       }
     }
     gone
+  }
+
+  // Whether the process of `id` ended without a word: then it's forgotten.
+  private fn left_behind(self, whose: shared.Table[Int, Process], id: Int) -> Bool {
+    match whose.get(id) {
+      some(who) -> who.ended() and whose.forget(id)
+      none -> false
+    }
+  }
+
+  private fn freed(self, id: Int, links: Map[Int, Link]) {
+    match links[id] {
+      some(l) -> l.close()
+      none -> {}
+    }
+    self.total.add(-1)
+    self.tell(watching.ConnectionClosed, id, "error", 0)
+    self.nudge()
   }
 
   // The keeper's work, until the pool is closed.
@@ -447,6 +484,7 @@ fn pool(b: Base, host: Host) -> Pool {
     services: shared.table(),
     state: shared.number(b.settings.load_balanced ? 0 : 1),
     lent: shared.table(),
+    makers: shared.table(),
   )
   spawn p.keep()
   p.tell(watching.PoolCreated, 0, "", 0)

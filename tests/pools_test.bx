@@ -182,6 +182,43 @@ fn test_a_process_that_crashes() -> ! {
   s.stop()
 }
 
+private fn take_one(c: mongodb.Client) {
+  let _ = c.place.engine.cluster.all_pools()[0].check_out(time.now_ms() + 10_000) catch _ { return }
+}
+
+// Processes stopped while they were opening a connection: their places among
+// the ones being opened are free again, or nobody could open one any more.
+fn test_processes_stopped_while_they_open_one() -> ! {
+  let kind = shared.number(0)
+  let s = start(fn(_) => kind.get() == 1 ? pretend.Hang : pretend.Usual)
+  let c = mongodb.connect(s.uri("maxPoolSize=4&maxConnecting=2&waitQueueTimeoutMS=4000&connectTimeoutMS=9000"))
+  c.ping()
+  let pool = c.place.engine.cluster.all_pools()[0]
+  let first = pool.check_out(time.now_ms() + 1_000)
+
+  // The server doesn't answer them, and somebody stops them.
+  kind.set(1)
+  let one = spawn take_one(c)
+  let two = spawn take_one(c)
+  while s.connections.get() < 4 {
+    time.sleep(5)
+  }
+  process.stop(one)
+  process.stop(two)
+  let _ = process.wait(one)
+  let _ = process.wait(two)
+  kind.set(0)
+
+  let second = pool.check_out(time.now_ms() + 5_000)
+  pool.check_in(second, "")
+  pool.check_in(first, "")
+  c.ping()
+  assert_eq(pool.in_use.get(), 0)
+  assert_eq(pool.total.get(), 2)
+  c.close()
+  s.stop()
+}
+
 // The server falls: what's in use is closed when the monitor hears nothing in
 // time.
 fn test_connections_in_use_are_cut() -> ! {
