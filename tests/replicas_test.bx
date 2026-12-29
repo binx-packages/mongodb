@@ -1,0 +1,229 @@
+/*
+  tests/replicas_test.bx: what needs a replica set: transactions, sessions,
+  streams of changes, reads from copies, and servers that go away.
+*/
+
+import env
+import mongodb.{Doc}
+import time
+
+// Its members die in a test.
+let WEAK = "mongodb://127.0.0.1:27113,127.0.0.1:27114/shop?replicaSet=rs1"
+
+let SET = "mongodb://127.0.0.1:27110,127.0.0.1:27111/shop?replicaSet=rs0"
+
+fn there() -> Bool {
+  (env.get("MONGODB_SERVERS") ?? "") == "yes"
+}
+
+private fn fresh(client: mongodb.Client, name: String) -> mongodb.Collection[Doc]! {
+  let db = client.default_database()?
+  let c = db.collection(name)
+  c.drop()?
+  db.create_collection(name, mongodb.CollectionOptions())?
+}
+
+private fn cents(c: mongodb.Collection[Doc], who: String) -> Int! {
+  c.get(who)?.int("cents") ?? -1
+}
+
+private fn move_money(tx: mongodb.Database, name: String, amount: Int) -> Int! {
+  let c = tx.collection(name)
+  let _ = c.update(mongodb.equals("_id", "ana"), mongodb.change().add("cents", -amount))?
+  let left = cents(c, "ana")?
+  if left < 0 {
+    return Invalid("not enough money")
+  }
+  let _ = c.update(mongodb.equals("_id", "luc"), mongodb.change().add("cents", amount))?
+  left
+}
+
+fn test_transactions() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SET)
+  let shop = client.default_database()
+  let accounts = fresh(client, "accounts")
+  let _ = accounts.insert_all([Doc().with("_id", "ana").with("cents", 1000), Doc().with("_id", "luc").with("cents", 0)])
+
+  assert_eq(shop.transaction(fn(tx) => move_money(tx, "accounts", 300)), 700)
+  assert_eq(cents(accounts, "luc"), 300)
+
+  // One that fails leaves nothing.
+  let _ = shop.transaction(fn(tx) => move_money(tx, "accounts", 800)) catch Invalid(e) {
+    assert_eq(e.message, "not enough money")
+    0
+  }
+  assert_eq(cents(accounts, "ana"), 700)
+  assert_eq(cents(accounts, "luc"), 300)
+
+  // By hand, and nobody outside sees it before the end.
+  let s = client.session()
+  s.start()
+  let _ = accounts.in_session(s).update(mongodb.equals("_id", "luc"), mongodb.set("cents", 1))
+  assert_eq(cents(accounts, "luc"), 300)
+  assert_eq(cents(accounts.in_session(s), "luc"), 1)
+  s.commit()
+  assert_eq(cents(accounts, "luc"), 1)
+  s.commit()
+  s.start()
+  let _ = accounts.in_session(s).delete_all(mongodb.all())
+  s.abort()
+  assert_eq(accounts.count(mongodb.all()), 2)
+  s.close()
+  client.close()
+}
+
+// Two transactions that write to one document: the second begins again.
+fn test_transactions_in_each_others_way() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SET)
+  let shop = client.default_database()
+  let accounts = fresh(client, "counters")
+  let _ = accounts.insert(Doc().with("_id", "ana").with("cents", 0))
+  let done: Channel[Int!] = channel()
+  for _ in 0..8 {
+    spawn add_ten(shop, done)
+  }
+  for _ in 0..8 {
+    match done.receive() {
+      some(result) -> assert(result? >= 0)
+      none -> assert(false)
+    }
+  }
+  assert_eq(cents(accounts, "ana"), 80)
+  client.close()
+}
+
+private fn add_ten(shop: mongodb.Database, done: Channel[Int!]) {
+  var last: Int! = 0
+  for _ in 0..10 {
+    last = shop.transaction(fn(tx) => add_one(tx))
+  }
+  done.send(last)
+}
+
+private fn add_one(tx: mongodb.Database) -> Int! {
+  let c = tx.collection("counters")
+  let now = cents(c, "ana")?
+  let _ = c.update(mongodb.equals("_id", "ana"), mongodb.set("cents", now + 1))?
+  now
+}
+
+fn test_changes() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SET + "&appName=changes")
+  let orders = fresh(client, "orders").within(20_000)
+  var changes = orders.watch_with(mongodb.pipeline(), mongodb.WatchOptions(full: "updateLookup", wait_ms: 200))
+  let id = orders.insert(Doc().with("item", "latte").with("cents", 525))
+  let first = changes.next()
+  assert_eq(first.kind.text(), "insert")
+  assert_eq(first.id.text(), id.text())
+  assert_eq((first.document ?? Doc()).string("item") ?? "", "latte")
+  assert_eq(first.collection, "orders")
+
+  let _ = orders.update(mongodb.equals("_id", id), mongodb.set("cents", 550).unset("item"))
+  let second = changes.next()
+  assert_eq(second.kind.text(), "update")
+  assert_eq(second.updated.int("cents") ?? 0, 550)
+  assert_eq(second.removed, ["item"])
+  let token = changes.resume_token() ?? Doc()
+
+  // The server loses the cursor: nobody notices.
+  let _ = client.database("admin")?.run(Doc().with("configureFailPoint", "failCommand").with("mode", Doc().with("times", 1)).with("data", Doc().with("failCommands", ["getMore"]).with("errorCode", 43).with("appName", "changes")))
+  let _ = orders.delete(mongodb.equals("_id", id))
+  assert_eq(changes.next()?.kind.text(), "delete")
+  changes.close()
+
+  var later = orders.watch_with(mongodb.pipeline(), mongodb.WatchOptions(after: token))
+  assert_eq(later.next()?.kind.text(), "delete")
+  orders.drop()
+  assert_eq(later.next()?.kind.text(), "drop")
+  assert_eq(later.next()?.kind.text(), "invalidate")
+  match later.next() {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.message, "mongodb: the stream of changes is closed")
+  }
+  client.close()
+}
+
+fn test_reading_from_copies() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SET)
+  let c = fresh(client, "copies").writes_with(mongodb.WriteConcern("majority"))
+  let s = client.session()
+  let _ = c.in_session(s).insert(Doc().with("n", 1))
+
+  // The session's reads see its writes, on any member.
+  let far = c.in_session(s).prefers(mongodb.ReadPreference("secondary", [{"dc": "quebec"}]))
+  assert_eq(far.count(mongodb.all()), 1)
+  s.close()
+
+  let moment = client.session_with(mongodb.SessionOptions(snapshot: true))
+  assert_eq(c.in_session(moment).count(mongodb.all()), 1)
+  let _ = c.insert(Doc().with("n", 2))
+  assert_eq(c.in_session(moment).count(mongodb.all()), 1)
+  assert_eq(c.count(mongodb.all()), 2)
+  moment.close()
+
+  let kinds = client.servers()
+  assert_eq(kinds.kind.text(), "ReplicaSetWithPrimary")
+  assert_eq(kinds.servers.len(), 3)
+  client.close()
+}
+
+// A read and a write that a server fails once are done anyway.
+fn test_second_tries() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(SET + "&appName=tries")
+  let c = fresh(client, "tries")
+  let admin = client.database("admin")
+  let fail = Doc().with("configureFailPoint", "failCommand").with("mode", Doc().with("times", 1))
+  for how in [Doc().with("errorCode", 10107).with("errorLabels", ["RetryableWriteError"]), Doc().with("closeConnection", true)] {
+    let _ = admin.run(fail.with("data", how.with("appName", "tries").with("failCommands", ["insert"])))
+    let _ = c.insert(Doc().with("n", 1))
+    let _ = admin.run(fail.with("data", how.with("appName", "tries").with("failCommands", ["find"])))
+    assert_eq(c.find(mongodb.all()).one()?.int("n") ?? 0, 1)
+  }
+  client.close()
+}
+
+// The primary dies in the middle of writes: they wait for the next one.
+fn test_the_primary_dies() -> ! {
+  if not there() {
+    return
+  }
+  let client = mongodb.connect(WEAK)
+  let c = fresh(client, "survives").writes_with(mongodb.WriteConcern("majority"))
+  let _ = c.insert(Doc().with("_id", 0))
+  var changes = c.within(30_000).watch_with(mongodb.pipeline(), mongodb.WatchOptions(wait_ms: 200))
+  let before = primary(client)
+  let _ = client.database("admin")?.run(Doc().with("shutdown", 1).with("force", true)) catch _ { Doc() }
+  let begun = time.now_ms()
+  for i in 1..21 {
+    let _ = c.insert(Doc().with("_id", i))
+  }
+  print("  20 writes over a dead primary in {time.now_ms() - begun} ms: {before} to {primary(client)}")
+  assert_eq(c.count(mongodb.all()), 21)
+  for i in 1..21 {
+    assert_eq(changes.next()?.id.int() ?? -1, i)
+  }
+  changes.close()
+  client.close()
+}
+
+private fn primary(client: mongodb.Client) -> String {
+  match client.servers().primary() {
+    some(s) -> s.address
+    none -> ""
+  }
+}

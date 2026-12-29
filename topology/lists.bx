@@ -145,7 +145,7 @@ fn some_of(hosts: List[Host], most: Int) -> List[Host] {
   var all = hosts
   var out: List[Host] = []
   while out.len() < most {
-    let i = math.random_int(0, all.len())
+    let i = math.random_int(0, all.len() - 1)
     out.push(all[i])
     all.remove_at(i)
   }

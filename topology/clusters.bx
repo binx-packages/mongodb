@@ -103,8 +103,8 @@ type Cluster {
     if all.len() == 0 {
       return none
     }
-    let i = math.random_int(0, all.len())
-    var j = math.random_int(0, all.len() - 1)
+    let i = math.random_int(0, all.len() - 1)
+    var j = math.random_int(0, all.len() - 2)
     if j >= i {
       j += 1
     }

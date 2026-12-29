@@ -60,7 +60,7 @@ fn open(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
   let wire = met.wire
   login(wire, met, scram, s, ring, deadline) catch e {
     wire.link.close()
-    return told(e)
+    return told(e, s)
   }
   wire
 }
@@ -109,12 +109,12 @@ private fn login(wire: Wire, met: Met, scram: Scram, s: Settings, ring: Keyring,
 fn again(wire: Wire, s: Settings, ring: Keyring, spent: String, deadline: Int) -> ! {
   ring.purse.forget(spent)
   if s.mechanism == options.Oidc {
-    with_token(wire, s, ring, deadline) catch e { return told(e) }
+    with_token(wire, s, ring, deadline) catch e { return told(e, s) }
     return
   }
   let met = Met(wire, Doc().with("saslSupportedMechs", ["SCRAM-SHA-256"]))
   let scram = start(s.mechanism != options.ScramSha1, s.user, s.password)
-  login(wire, met, scram, s, ring, deadline) catch e { return told(e) }
+  login(wire, met, scram, s, ring, deadline) catch e { return told(e, s) }
 }
 
 // ================================================================ one conversation

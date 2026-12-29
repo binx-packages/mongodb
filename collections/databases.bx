@@ -20,7 +20,6 @@ import connection.options.{ReadLevel, ReadPreference, Settings, WriteConcern}
 import connection.replies.{Reply}
 import gridfs.buckets.{Bucket, BucketOptions}
 import running.sessions.{Engine, Session, SessionOptions, TransactionOptions, session}
-import running.transactions
 import topology.clusters.{cluster}
 import topology.topologies.{Topology}
 

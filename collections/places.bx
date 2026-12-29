@@ -12,7 +12,6 @@ import connection.options.{ReadLevel, ReadPreference, Settings, WriteConcern}
 import connection.replies.{Reply}
 import documents.fields
 import running.jobs.{Job}
-import running.running
 import running.sessions.{Engine, Session}
 
 type Place {

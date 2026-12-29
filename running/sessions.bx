@@ -13,6 +13,8 @@ import bson.values.{Doc, Value}
 import connection.links.{after}
 import connection.options.{ReadLevel, ReadPreference, WriteConcern}
 import connection.wires.{Wire}
+import running.running
+import running.transactions
 import topology.clusters.{Cluster}
 import topology.pools.{Pool}
 

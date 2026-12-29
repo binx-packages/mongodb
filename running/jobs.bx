@@ -226,7 +226,7 @@ fn pause(e: Error, attempt: Int) -> Int {
       most = most * 2
     }
   }
-  math.random_int(0, (most > 10_000 ? 10_000 : most) + 1)
+  math.random_int(0, most > 10_000 ? 10_000 : most)
 }
 
 // The earlier of a handle's limit and the operation's own.

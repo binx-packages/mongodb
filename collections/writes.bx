@@ -13,7 +13,6 @@ import connection.messages.{Sequence}
 import connection.replies.{Reply, find_in, int_in, with_field}
 import documents.fields
 import running.jobs.{Answer, Job}
-import running.running
 
 // ================================================================ what came of them
 

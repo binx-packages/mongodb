@@ -3,11 +3,12 @@
 #
 #   27100         one server alone, with users, TLS allowed, PLAIN refused
 #   27110-27112   a replica set, "rs0"
+#   27113-27115   another, "rs1", whose members the tests stop
 #   27122, 27123  two routers of a sharded cluster (its parts: 27120, 27121)
 #
 # Failpoints are on, so that a test can ask a server to fail.
 set -eu
-mkdir -p /srv/one /srv/a /srv/b /srv/c /srv/config /srv/shard
+mkdir -p /srv/one /srv/a /srv/b /srv/c /srv/d /srv/e /srv/f /srv/config /srv/shard
 small="--bind_ip_all --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1 --setParameter diagnosticDataCollectionEnabled=false"
 
 start() { # name, port, more
@@ -35,12 +36,18 @@ start one 27100 --auth --tlsMode preferTLS --tlsCertificateKeyFile /testdata/ser
 start a 27110 --replSet rs0
 start b 27111 --replSet rs0
 start c 27112 --replSet rs0
-mongosh --quiet --port 27110 --eval '
-  rs.initiate({_id: "rs0", settings: {electionTimeoutMillis: 2000, heartbeatIntervalMillis: 500}, members: [
-    {_id: 0, host: "127.0.0.1:27110", priority: 2, tags: {dc: "montreal"}},
-    {_id: 1, host: "127.0.0.1:27111", tags: {dc: "quebec"}},
-    {_id: 2, host: "127.0.0.1:27112", tags: {dc: "quebec"}}]});
-' >/dev/null
+start d 27113 --replSet rs1
+start e 27114 --replSet rs1
+start f 27115 --replSet rs1
+for set in rs0:27110:27111:27112 rs1:27113:27114:27115; do
+  IFS=: read -r name one two three <<<"$set"
+  mongosh --quiet --port "$one" --eval "
+    rs.initiate({_id: '$name', settings: {electionTimeoutMillis: 2000, heartbeatIntervalMillis: 500}, members: [
+      {_id: 0, host: '127.0.0.1:$one', priority: 2, tags: {dc: 'montreal'}},
+      {_id: 1, host: '127.0.0.1:$two', tags: {dc: 'quebec'}},
+      {_id: 2, host: '127.0.0.1:$three', tags: {dc: 'quebec'}}]});
+  " >/dev/null
+done
 
 start config 27120 --configsvr --replSet config
 start shard 27121 --shardsvr --replSet shard
@@ -51,18 +58,20 @@ for port in 27122 27123; do
 done
 mongosh --quiet --port 27122 --eval 'sh.addShard("shard/127.0.0.1:27121")' >/dev/null
 
-# A primary for the set, and both routers awake.
-mongosh --quiet --port 27110 --eval 'while (!db.hello().isWritablePrimary) sleep(200)' >/dev/null
+# A primary for each set, and both routers awake.
+for port in 27110 27113; do
+  mongosh --quiet --port "$port" --eval 'while (!db.hello().isWritablePrimary) sleep(200)' >/dev/null
+done
 mongosh --quiet --port 27123 --eval 'db.hello()' >/dev/null
 touch /srv/ready
 echo "ready"
 
 # A member that a test kills comes back.
 while true; do
-  for m in a:27110 b:27111 c:27112; do
+  for m in d:27113 e:27114 f:27115; do
     if ! pgrep -f "dbpath /srv/${m%%:*} " >/dev/null; then
       sleep 3
-      start "${m%%:*}" "${m##*:}" --replSet rs0 || true
+      start "${m%%:*}" "${m##*:}" --replSet rs1 || true
     fi
   done
   sleep 1
