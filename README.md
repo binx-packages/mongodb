@@ -104,7 +104,7 @@ A client is for the whole program: every process may use the same one, and it ha
 |---|---|
 | `client.database(name)` | A database. Nothing is asked of the server. |
 | `client.default_database()` | The one that the address names. |
-| `client.databases()` | The databases that are there, with `name`, `bytes` and `empty`. |
+| `client.databases()`, `databases_with(filter)`, `database_names()` | The databases that are there, with `name`, `bytes` and `empty`; those that a filter fits; only their names. |
 | `client.ping()` | Fails when no server answers. |
 | `client.topology()` | What is known of the servers now: its `kind`, and `servers`, each with `address`, `kind`, `tags`, `rtt_us`. |
 | `client.settings()` | The settings it was made with. |
@@ -540,13 +540,14 @@ Those of the address have the same names in every driver. `mongodb.settings(addr
 | `maxAdaptiveRetries`, `enableOverloadRetargeting` | `overload_retries`, `overload_other_server` | 2, `false` |
 | `proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword` | `proxy_host`, `proxy_port`, `proxy_user`, `proxy_password` | no proxy (SOCKS5) |
 
-Only as fields: `api` (`ServerApi(version: "1", strict:, deprecation_errors:)`, the versioned API), `hooks`, `transaction_ms` (120,000), `check_idle_ms` (1,000: a connection that rested longer is looked at first), `srv_rescan_ms` (60,000), `srv_check`, `dns_servers`, `zstd_level` (3), `plain_without_tls`, `oidc_hosts`, `read_level_named`, and what a server may send: `max_message` (50 MB), `max_depth` (200), `max_values` (4 million).
+Only as fields: `choose` (a function that gets the servers an operation may go to and gives those that will do), `library` and `library_version` (of a library built on this one, for the server's logs), `api` (`ServerApi(version: "1", strict:, deprecation_errors:)`, the versioned API), `hooks`, `transaction_ms` (120,000), `check_idle_ms` (1,000: a connection that rested longer is looked at first), `srv_rescan_ms` (60,000), `srv_check`, `dns_servers`, `zstd_level` (3), `plain_without_tls`, `oidc_hosts`, `read_level_named`, and what a server may send: `max_message` (50 MB), `max_depth` (200), `max_values` (4 million).
 
 ## Limits
 
 - **No encryption of fields by the client** (Client-Side Field Level Encryption, Queryable Encryption).
 - **No Kerberos** (`GSSAPI`), no Unix sockets, no password on a key file.
 - **TLS can't be made less strict.** `tlsInsecure`, `tlsAllowInvalidCertificates` and `tlsAllowInvalidHostnames` are refused when they're on. For a certificate of your own, `tlsCAFile`.
+- **Nobody is asked whether a certificate was taken back** (OCSP, revocation lists).
 - **A snapshot session refuses writes** before it asks the server.
 - **Values that are usual aren't sent**: `ordered: true`, `multi: false`. The server does the same without them.
 - MongoDB 4.2 is the oldest server it talks to. The tests run against 6.0, 7.0 and 8.0.

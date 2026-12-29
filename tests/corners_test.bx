@@ -119,6 +119,23 @@ fn test_a_write_whose_pool_was_emptied() {
   assert(not running.may_retry(job, e, s, false))
 }
 
+// A function of the program's has the last word about which server.
+fn test_choosing_by_yourself() -> ! {
+  let s = with_greeting(hello())
+  var o = mongodb.settings(s.uri("serverSelectionTimeoutMS=200"))
+  let asked = shared.number(0)
+  o.choose = fn(all) => asked.add(1) == 1 ? all : []
+  let c = mongodb.connect_with(o)
+  c.ping()
+  let e = match c.ping() {
+    ok -> "it went well"
+    err(e) -> e.message
+  }
+  assert(e.contains("there was no server"))
+  c.close()
+  s.stop()
+}
+
 // ================================================================ connections that can't be made
 
 private fn meeting(s: mongodb.Settings, to: Host) -> Error {

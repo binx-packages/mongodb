@@ -6,6 +6,7 @@
 import bson.reading.{Limits}
 import bson.values.{Doc}
 import connection.watching.{Hooks}
+import topology.descriptions.{Server}
 
 // ================================================================ reading
 
@@ -301,6 +302,10 @@ type Settings {
   // The address is a load balancer's.
   load_balanced: Bool = false
 
+  // Chooses among the servers that an operation may go to: it gets them, and
+  // gives those that will do. With none of them, the operation waits.
+  choose: (fn(List[Server]) -> List[Server])? = none
+
   // ---------------------------------------------------------------- who
 
   #[Sensitive]
@@ -395,6 +400,11 @@ type Settings {
   zlib_level: Int = -1
   zstd_level: Int = 3
   app_name: String = ""
+
+  // The name and the version of a library built on this package: the server's
+  // logs show them beside ours.
+  library: String = ""
+  library_version: String = ""
 
   // The largest message a server may send, in bytes.
   max_message: Int = 50_000_000

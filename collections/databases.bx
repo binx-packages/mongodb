@@ -4,7 +4,7 @@
 */
 
 import shared
-import asking.filters.{Filter}
+import asking.filters.{Filter, all}
 import asking.pipelines.{Pipeline}
 import bson.values.{Doc, Value, Valued}
 import bson.writing.{Out}
@@ -431,11 +431,36 @@ type Client {
   }
 
   fn databases(self) -> List[DatabaseInfo]! {
+    self.list(all(), false)?
+  }
+
+  // Those that a filter fits: `mongodb.all().starts_with("name", "shop_")`. Its
+  // fields are "name", "sizeOnDisk" and "empty".
+  fn databases_with(self, filter: Filter) -> List[DatabaseInfo]! {
+    self.list(filter, false)?
+  }
+
+  fn database_names(self) -> List[String]! {
+    var out: List[String] = []
+    for d in self.list(all(), true)? {
+      out.push(d.name)
+    }
+    out
+  }
+
+  private fn list(self, filter: Filter, names: Bool) -> List[DatabaseInfo]! {
     var w = command("listDatabases", "")
     var place = self.place
     place.database = "admin"
     place.read = ReadPreference()
     w.bool("authorizedDatabases", true)
+    let f = filter.doc()?
+    if f.len() > 0 {
+      w.value("filter", f.to_bson())
+    }
+    if names {
+      w.bool("nameOnly", true)
+    }
     var job = place.reading("listDatabases", w)?
     job.level = ""
     let d = place.ask(job)?.doc()?

@@ -24,7 +24,8 @@ if [ "${ONLY:-}" != bson ]; then
   docker run -d --name "$name" --memory 2g -p 127.0.0.1:27190:27017 "mongo:${MONGO_VERSION:-8.0}" \
     --wiredTigerCacheSizeGB 1 >/dev/null
   until docker exec "$name" mongosh --quiet --eval 'db.hello().ok' >/dev/null 2>&1; do sleep 1; done
-  uri="mongodb://127.0.0.1:27190/"
+  # (The three programs have different limits by themselves: 100, 100 and 10.)
+  uri="mongodb://127.0.0.1:27190/?maxPoolSize=100"
 fi
 
 # Building made the machine busy: up to three minutes for it to calm down.

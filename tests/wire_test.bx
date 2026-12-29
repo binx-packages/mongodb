@@ -349,6 +349,11 @@ fn test_the_greeting() -> ! {
   assert_eq(d.strings("compression") ?? [], ["zstd", "zlib"])
   assert_eq((d.at("client.application.name") ?? mongodb.Null).string(), "caisse")
   assert_eq((d.at("client.driver.name") ?? mongodb.Null).string(), "binx-mongodb")
+  s.library = "menus"
+  s.library_version = "2.1"
+  let both = greeting(s)
+  assert_eq((both.at("client.driver.name") ?? mongodb.Null).string(), "binx-mongodb|menus")
+  assert((both.at("client.driver.version") ?? mongodb.Null).shown().ends_with("|2.1"))
   s.api = mongodb.ServerApi(strict: true, deprecation_errors: true)
   let api = greeting(s)
   assert_eq(api.names[0], "hello")

@@ -134,7 +134,9 @@ private fn about_us(s: Settings) -> Doc {
   if s.app_name != "" {
     d.put("application", Doc().with("name", s.app_name))
   }
-  d.put("driver", Doc().with("name", "binx-mongodb").with("version", VERSION))
+  let name = s.library == "" ? "binx-mongodb" : "binx-mongodb|{s.library}"
+  let version = s.library_version == "" ? VERSION : "{VERSION}|{s.library_version}"
+  d.put("driver", Doc().with("name", name).with("version", version))
   let system = os.system()
   d.put("os", Doc().with("type", system_type(system)).with("name", system).with("architecture", os.arch()))
   d.put("platform", "BinX {os.binx_version()}")

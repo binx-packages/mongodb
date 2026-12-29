@@ -74,7 +74,13 @@ type Cluster {
       if t.stranger != "" {
         return Failed("mongodb: {t.stranger}", {"stranger": "yes"})
       }
-      let fit = others_first(t, write, how, s.heartbeat_ms, failed)
+      var fit = others_first(t, write, how, s.heartbeat_ms, failed)
+      match s.choose {
+        some(f) -> if fit.len() > 0 {
+          fit = f(fit)
+        }
+        none -> {}
+      }
       if fit.len() > 0 {
         match self.one_of(near(fit, s.local_threshold_ms)) {
           some(p) -> return p
