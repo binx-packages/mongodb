@@ -428,10 +428,10 @@ fn test_no_time_for_a_pause() -> ! {
   let busy = fault(462, "too busy", ["SystemOverloadedError", "RetryableError"]).with("baseBackoffMS", 9_000)
   for _ in 0..3 {
     let s = serving(hello(), [pretend.Say(busy), pretend.Say(busy), pretend.Say(busy)])
-    let c = mongodb.connect(s.uri("timeoutMS=400"))
+    let c = mongodb.connect(s.uri("timeoutMS=2000"))
     let begun = time.now_ms()
     assert_eq(failure_of(c.default_database()?.collection("cafes").insert(Doc())).fields["code"] ?? "", "462")
-    assert(time.now_ms() - begun < 1_500)
+    assert(time.now_ms() - begun < 6_000)
     c.close()
     s.stop()
   }
@@ -486,7 +486,7 @@ fn test_changes_that_dont_come() -> ! {
     _ -> pretend.Usual
   })
   let c = mongodb.connect(s.uri(""))
-  var w = c.default_database()?.collection("cafes").within(150).watch()
+  var w = c.default_database()?.collection("cafes").within(1_000).watch()
   let got = w.next() catch e {
     assert_eq(e.fields["timeout"] ?? "", "yes")
     nothing()

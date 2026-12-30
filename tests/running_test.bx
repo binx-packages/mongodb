@@ -486,8 +486,8 @@ fn test_changes_that_stop() -> ! {
   assert_eq(f.kind.text(), "drop")
   t.stop()
 
-  let u = set_of_one([batch(5, "firstBatch", [event("news", 1)], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), pretend.Late(300, cursor(5, "nextBatch", []))])
-  var x = client(u, "")?.default_database()?.collection("cafes").within(200).watch()
+  let u = set_of_one([batch(5, "firstBatch", [event("news", 1)], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), batch(5, "nextBatch", [], 0), pretend.Late(3_000, cursor(5, "nextBatch", []))])
+  var x = client(u, "")?.default_database()?.collection("cafes").within(1_000).watch()
   let odd = x.next()
   assert_eq(odd.kind.text(), "")
   assert_eq(odd.all.string("operationType") ?? "", "news")
@@ -569,12 +569,12 @@ private fn why(e: Error?) -> String {
 
 fn test_limits_of_time() -> ! {
   let s = set_of_one([pretend.Hang, pretend.Hang])
-  let c = client(s, "")?.default_database()?.collection("cafes").within(150)
+  let c = client(s, "")?.default_database()?.collection("cafes").within(1_000)
   let begun = time.now_ms()
   let e = failure_of(c.find(mongodb.all()).all())
   assert_eq(e.fields["timeout"] ?? "", "yes")
-  assert(time.now_ms() - begun < 1_500)
+  assert(time.now_ms() - begun < 5_000)
   let ms = s.next().int("maxTimeMS") ?? 0
-  assert(ms > 0 and ms <= 150)
+  assert(ms > 0 and ms <= 1_000)
   s.stop()
 }

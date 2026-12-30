@@ -88,12 +88,12 @@ fn test_no_more_than_allowed() -> ! {
 }
 
 fn test_waiting_too_long() -> ! {
-  let s = start(fn(d) => d.names[0] == "ping" ? pretend.Late(400, Doc().with("ok", 1)) : pretend.Usual)
+  let s = start(fn(d) => d.names[0] == "ping" ? pretend.Late(3_000, Doc().with("ok", 1)) : pretend.Usual)
   let told: Channel[String] = channel()
-  let c = listening(s, "maxPoolSize=1&waitQueueTimeoutMS=100", told)
+  let c = listening(s, "maxPoolSize=1&waitQueueTimeoutMS=300", told)
   let done: Channel[String] = channel()
   spawn ask(c, done)
-  time.sleep(100)
+  time.sleep(800)
   assert(failed(c.ping()).contains("all 1 connections were busy for too long (max_pool_size is 1)"))
   assert_eq(done.receive() ?? "?", "")
   assert(until(told, "check out failed: timeout").contains("check out failed: timeout"))

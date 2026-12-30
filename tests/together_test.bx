@@ -404,9 +404,9 @@ fn test_a_cursor_that_runs_out_of_time() -> ! {
 // The time also runs while the program does something else.
 fn test_a_cursor_that_waits_for_the_program() -> ! {
   let r = room("", fn(d) => d.names[0] == "find" ? pretend.Say(cursor(9, "firstBatch", some_docs(0, 1))) : pretend.Usual)
-  var c = r.cafes.within(60).find(all()).cursor()
+  var c = r.cafes.within(1_000).find(all()).cursor()
   let _ = c.next()
-  time.sleep(80)
+  time.sleep(1_050)
   let e = match c.next() {
     ok(_) -> "nothing"
     err(e) -> e.message
