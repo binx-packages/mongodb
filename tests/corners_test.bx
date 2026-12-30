@@ -186,7 +186,9 @@ fn test_greetings_that_cant_be_read() -> ! {
 // on with those it has.
 fn test_opening_ahead_fails() -> ! {
   let full = shared.number(0)
-  let s = start(fn(d) => is_greeting(d) and full.get() == 1 ? pretend.Drop : pretend.Usual)
+  // (Only new connections, which say who they are. The monitor asks on the one it has:
+  // without an answer the server would be down, and nothing is opened then.)
+  let s = start(fn(d) => is_greeting(d) and d.has("client") and full.get() == 1 ? pretend.Drop : pretend.Usual)
   let told: Channel[String] = channel()
   var o = mongodb.settings(s.uri("minPoolSize=2&heartbeatFrequencyMS=60000"))
   o.hooks.pool = fn(e) => told.send("{e.change} {e.reason}".trim())
@@ -207,10 +209,22 @@ fn test_opening_ahead_fails() -> ! {
   full.set(1)
   for one in all {
     pool.check_in(one, "error")
-    assert_eq(heard(told, "connection closed error"), 1)
   }
-  assert_eq(heard(told, "connection created"), 1)
-  assert_eq(heard(told, "connection closed error"), 1)
+
+  // Each of them is closed, and the new one that fails. (That one may begin before
+  // the last of the others is closed.)
+  var created = 0
+  var closed = 0
+  while closed < all.len() + 1 {
+    match told.receive_within(5000).value() {
+      some(what) -> {
+        created += what == "connection created" ? 1 : 0
+        closed += what == "connection closed error" ? 1 : 0
+      }
+      none -> panic("{closed} of {all.len() + 1} were closed")
+    }
+  }
+  assert(created > 0)
 
   // (A moment, so that whoever opened it sees that it failed.)
   time.sleep(200)
