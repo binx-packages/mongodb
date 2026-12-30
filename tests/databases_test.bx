@@ -212,7 +212,7 @@ fn test_files_that_are_broken() -> ! {
   for want in cases.keys() {
     let s = talk_to(cases[want] ?? [])
     let e = failure_of(shop(s)?.files().download(1))
-    assert(e.message.contains(want))
+    assert(e.message.contains(want), "wanted: {want}, got: {e.message}")
     s.stop()
   }
 
