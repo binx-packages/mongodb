@@ -316,6 +316,117 @@ fn test_amazon_with_a_server_that_lies() -> ! {
   }
 }
 
+// ================================================================ a server that repeats
+
+// A server that refuses with all that it was sent. Its message is told, and may end
+// up in a log: without the password, the token or the signature.
+fn test_what_a_server_repeats_is_hidden() -> ! {
+  let plain = repeated("authMechanism=PLAIN", "ana:Poutine-Laval@", none)?
+  assert(plain.message.contains("[hidden]"), plain.message)
+  assert(not shows(plain, "Poutine-Laval"), plain.message)
+
+  let amazon = repeated("authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t0k3n-of-depot", "AKIDEXAMPLE:pw@", none)?
+  assert(amazon.message.contains("Signature=[hidden]"), amazon.message)
+  assert(not shows(amazon, "t0k3n-of-depot"), amazon.message)
+
+  // A token, refused for good, and refused once and then again.
+  let any = repeated("authMechanism=MONGODB-OIDC", "", fn(_a: TokenAsked) => Token("t0k3n-of-depot"))?
+  assert(any.message.contains("[hidden]"), any.message)
+  assert(not shows(any, "t0k3n-of-depot"), any.message)
+}
+
+// A person's token, after the server said where to log in.
+fn test_what_a_server_repeats_of_a_person() -> ! {
+  let about = Doc().with("issuer", "https://id.example.ca").with("clientId", "caisse").to_bytes()?
+  let s = start(fn(d) => match d.names[0] {
+    "saslStart" -> pretend.Say(Doc().with("ok", 1).with("conversationId", 1).with("done", false).with("payload", about))
+    "saslContinue" -> repeating(d)
+    _ -> pretend.Usual
+  })
+  var o = mongodb.settings(s.uri("authMechanism=MONGODB-OIDC"))
+  o.oidc_person = fn(_a: TokenAsked) => Token("t0k3n-of-depot")
+  let c = mongodb.connect_with(o)
+  let said = failed(c.ping())
+  assert(said.contains("[hidden]") and not said.contains("t0k3n"), said)
+  c.close()
+  s.stop()
+}
+
+fn test_what_a_server_repeats_of_a_token_it_knows() -> ! {
+  // The first connection is welcome. From the second on, the token goes with the greeting.
+  for step in ["hello", "saslStart"] {
+    let s = start(fn(d) => match d.names[0] {
+      "isMaster", "hello" -> d.has("speculativeAuthenticate") and step == "hello" ? repeating(d) : pretend.Usual
+      "saslStart" -> step == "hello" ? pretend.Usual : repeating(d)
+      _ -> pretend.Usual
+    })
+    var o = mongodb.settings(s.uri("authMechanism=MONGODB-OIDC"))
+    o.oidc_token = fn(_a: TokenAsked) => Token("t0k3n-of-depot", 60_000)
+    let ring = logging_in.keyring()
+    var said = ""
+    for id in 1..3 {
+      match logging_in.open(o.hosts[0], o, id, 0, shared.number(1), ring, time.now_ms() + 2_000) {
+        ok(wire) -> wire.link.close()
+        err(e) -> {
+          assert(not shows(e, "t0k3n-of-depot"), e.message)
+          said = e.message
+        }
+      }
+    }
+    assert(said.contains("[hidden]"), said)
+    s.stop()
+  }
+}
+
+private fn repeated(how: String, who: String, f: (fn(TokenAsked) -> Token!)?) -> Error! {
+  let s = start(fn(d) => match d.names[0] {
+    "saslStart" -> {
+      let first = decode(d.bytes("payload") ?? no_bytes()) catch _ { Doc() }
+      match first.bytes("r") {
+        some(r) -> {
+          let nonce = r + "x".repeat(32).to_bytes()
+          let answer = Doc().with("s", nonce).with("h", "sts.ca-central-1.amazonaws.com").to_bytes() catch _ { no_bytes() }
+          pretend.Say(Doc().with("ok", 1).with("conversationId", 1).with("done", false).with("payload", answer))
+        }
+        none -> repeating(d)
+      }
+    }
+    "saslContinue" -> repeating(d)
+    _ -> pretend.Usual
+  })
+  var o = mongodb.settings(s.uri(how).replace("mongodb://", "mongodb://{who}"))
+  match f {
+    some(give) -> o.oidc_token = give
+    none -> {}
+  }
+  let c = mongodb.connect_with(o)
+  let end: ! = c.ping()
+  c.close()
+  s.stop()
+  match end {
+    ok -> error("the login worked")
+    err(e) -> {
+      let kept: Error! = e
+      kept
+    }
+  }
+}
+
+private fn repeating(d: Doc) -> Act {
+  let own = d.doc("speculativeAuthenticate") ?? d
+  let sent = own.bytes("payload") ?? no_bytes()
+  pretend.Say(fault(18, "refused: {sent.to_string_lossy()}", []))
+}
+
+private fn shows(e: Error, secret: String) -> Bool {
+  for _, value in e.fields {
+    if value.contains(secret) {
+      return true
+    }
+  }
+  e.message.contains(secret)
+}
+
 // ================================================================ tokens
 
 // A server that takes these tokens only.

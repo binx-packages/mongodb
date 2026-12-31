@@ -9,7 +9,7 @@ import bson.bits.{no_bytes}
 import bson.reading.{decode}
 import bson.values.{Doc}
 import connection.options.{Host, Settings}
-import connection.replies.{with_field}
+import connection.replies.{hidden, with_field}
 import connection.wires.{Met, Wire, meet}
 import login.amazon.{Signer, signer}
 import login.scram.{Scram, start}
@@ -40,6 +40,7 @@ fn open(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
   var extra = Doc()
   let strong = s.mechanism != options.ScramSha1
   let scram = start(strong, s.user, s.password)
+  var known = ""
   match s.mechanism {
     Agreed -> {
       extra.put("saslSupportedMechs", "{s.auth_source}.{s.user}")
@@ -48,14 +49,16 @@ fn open(to: Host, s: Settings, id: Int, generation: Int, numbers: shared.Number,
     ScramSha1, ScramSha256 -> extra.put("speculativeAuthenticate", scram_start(scram).with("db", s.auth_source))
     X509 -> extra.put("speculativeAuthenticate", certificate(s).with("db", "$external"))
     Oidc -> {
-      let known = ring.purse.token()
+      known = ring.purse.token()
       if known != "" {
         extra.put("speculativeAuthenticate", token_start(known)?.with("db", "$external"))
       }
     }
     Plain, Aws -> {}
   }
-  let met = meet(to, s, id, generation, numbers, extra, deadline)?
+  let met = meet(to, s, id, generation, numbers, extra, deadline) catch e {
+    return hidden(e, [known])
+  }
   let wire = met.wire
   login(wire, met, scram, s, ring, deadline) catch e {
     wire.link.close()
@@ -171,7 +174,9 @@ private fn with_password(wire: Wire, s: Settings, deadline: Int) -> ! {
   if not wire.link.is_secure() and not s.plain_without_tls and not is_here(wire.host.name) {
     return Invalid("mongodb: PLAIN sends the password as it is, so it needs TLS (or plain_without_tls, if the network is yours alone)")
   }
-  let _ = wire.run(s.auth_source, say("PLAIN", "\0{s.user}\0{s.password}".to_bytes()), deadline)?
+  let _ = wire.run(s.auth_source, say("PLAIN", "\0{s.user}\0{s.password}".to_bytes()), deadline) catch e {
+    return hidden(e, [s.password])
+  }
 }
 
 // Whether a host is this computer. (A name can begin with 127. too: only an
@@ -192,7 +197,15 @@ private fn is_here(host: String) -> Bool {
 private fn with_amazon(wire: Wire, by: Signer, deadline: Int) -> ! {
   let first = wire.run("$external", say("MONGODB-AWS", by.first()?), deadline)?
   let answer = by.second(first.bytes("payload") ?? no_bytes(), time.now())?
-  let _ = wire.run("$external", go_on(first, answer), deadline)?
+  let _ = wire.run("$external", go_on(first, answer), deadline) catch e {
+    return hidden(e, [by.keys.session_token, signature_in(answer)])
+  }
+}
+
+private fn signature_in(answer: Bytes) -> String {
+  let d = decode(answer) catch _ { Doc() }
+  let signed = d.string("a") ?? ""
+  signed.slice((signed.find("Signature=") ?? -10) + 10, signed.len())
 }
 
 private fn token_start(jwt: String) -> Doc! {
@@ -215,13 +228,15 @@ private fn with_token(wire: Wire, s: Settings, ring: Keyring, deadline: Int) -> 
   let first = token(s, ring.purse, none, deadline)?
   let _ = wire.run("$external", token_start(first)?, deadline) catch e {
     if (e.fields["code"] ?? "") != "18" {
-      return e
+      return hidden(e, [first])
     }
     // The server doesn't take it any more: once more with a new one.
     ring.purse.forget(first)
     let _ = ring.purse.kept.forget("refresh")
     let second = token(s, ring.purse, none, deadline)?
-    let _ = wire.run("$external", token_start(second)?, deadline)?
+    let _ = wire.run("$external", token_start(second)?, deadline) catch f {
+      return hidden(f, [second])
+    }
     return
   }
 }
@@ -234,5 +249,7 @@ private fn two_steps(wire: Wire, s: Settings, ring: Keyring, deadline: Int) -> !
     return Unauthorized("mongodb: the login with MONGODB-OIDC failed: the server doesn't say where to log in")
   }
   let got = token(s, ring.purse, about, deadline)?
-  let _ = wire.run("$external", go_on(first, Doc().with("jwt", got).to_bytes()?), deadline)?
+  let _ = wire.run("$external", go_on(first, Doc().with("jwt", got).to_bytes()?), deadline) catch e {
+    return hidden(e, [got])
+  }
 }

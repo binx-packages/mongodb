@@ -162,6 +162,24 @@ fn made(kind: Failure, message: String, all: Map[String, String]) -> Error {
 }
 
 /*
+  A failure without what proves who we are: a server can repeat what it was sent,
+  and failures end up in logs.
+*/
+fn hidden(e: Error, secrets: List[String]) -> Error {
+  var text = e.message
+  var all = e.fields
+  for s in secrets {
+    if s.len() > 3 {
+      text = text.replace(s, "[hidden]")
+      for name, value in all {
+        all[name] = value.replace(s, "[hidden]")
+      }
+    }
+  }
+  made(e.kind, text, all)
+}
+
+/*
   A server's error as a failure of the right kind, so that a web server answers
   with the right status by itself. `fields` has "code" and "code_name", the
   server's words alone in "message", its "address", and its "labels" with

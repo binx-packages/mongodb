@@ -137,14 +137,24 @@ fn test_choosing_by_yourself() -> ! {
 }
 
 // A group of ten times as many writes takes about ten times as long: what was
-// written isn't copied for each one more. (With copies it takes 100 times.)
+// written isn't copied for each one more. (With copies it takes 100 times.) The best
+// of three counts: a busy machine makes one of them slow.
 fn test_large_groups_arent_copied() -> ! {
   let c = mongodb.connect("mongodb://127.0.0.1:1/shop")
   let cafes = c.default_database()?.collection("cafes")
-  let few = time_of(cafes, 2_000)
-  let many = time_of(cafes, 20_000)
+  let few = best_of_three(cafes, 2_000)
+  let many = best_of_three(cafes, 20_000)
   assert(many < few * 40)
   c.close()
+}
+
+private fn best_of_three(cafes: mongodb.Collection[Doc], n: Int) -> Int {
+  var best = time_of(cafes, n)
+  for _ in 0..2 {
+    let next = time_of(cafes, n)
+    best = next < best ? next : best
+  }
+  best
 }
 
 private fn time_of(cafes: mongodb.Collection[Doc], n: Int) -> Int {
