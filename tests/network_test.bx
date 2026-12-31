@@ -194,8 +194,9 @@ fn test_new_connections_that_are_dropped() -> ! {
   c.close()
   s.stop()
 
-  // Not for a name that isn't there.
-  let far = mongodb.connect("mongodb://nosuch.invalid/?serverSelectionTimeoutMS=300")
+  // Not for a name that isn't there. (Hearing that from the name service can take
+  // half a second.)
+  let far = mongodb.connect("mongodb://nosuch.invalid/?serverSelectionTimeoutMS=3000")
   assert(why(far.ping()).contains("no such host"))
   far.close()
 }
