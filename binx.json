@@ -2,7 +2,7 @@
   "name": "mongodb",
   "license": "Apache-2.0",
   "dependencies": {
-    "aws": "github.com/binx-packages/aws@0.1.0",
+    "aws": "github.com/binx-packages/aws@0.1.2",
     "dns": "github.com/binx-packages/dns@0.2.0",
     "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
     "snappy": "github.com/binx-packages/snappy@0.1.0",
