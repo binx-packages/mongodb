@@ -577,3 +577,14 @@ fn test_hex() {
   assert(empty(bytes_from_hex("0g")))
   assert(empty(bytes_from_hex("/0")))
 }
+
+fn test_a_long_text_with_accents_isnt_a_decimal() {
+  for before in ["", "1"] {
+    let text = before + "é".repeat(50)
+    let got = Decimal128.from(text) catch Invalid(e) {
+      assert(e.message.contains("é...\""))
+      Decimal128()
+    } catch _ { panic("another kind") }
+    assert_eq(got, Decimal128())
+  }
+}

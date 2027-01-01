@@ -152,8 +152,20 @@ private fn plain_digits(digits: String, exponent: Int) -> String {
 
 // ================================================================ reading a text
 
+// A text for a message: 60 bytes or so of a long one, with no letter cut in half.
+private fn beginning(text: String) -> String {
+  if text.len() <= 60 {
+    return text
+  }
+  var end = 60
+  while text.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  "{text.slice(0, end)}..."
+}
+
 private fn parse(text: String) -> Decimal128! {
-  let wrong = Invalid("mongodb: \"{text.len() > 60 ? "{text.slice(0, 60)}..." : text}\" isn't a decimal number of up to 34 digits", {"decimal": "must be a number of up to 34 digits"})
+  let wrong = Invalid("mongodb: \"{beginning(text)}\" isn't a decimal number of up to 34 digits", {"decimal": "must be a number of up to 34 digits"})
 
   var at = 0
   var negative = false
