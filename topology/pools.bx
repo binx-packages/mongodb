@@ -313,11 +313,12 @@ type Pool {
 
   fn close(self) {
     if self.state.set(2) != 2 {
+      // Before the keeper hears of it: it tells of each connection that it closes.
+      self.tell(watching.PoolClosed, 0, "", 0)
       for _ in 0..self.waiting.get() {
         self.free.send(Nudge)
       }
       self.care.send(Shut)
-      self.tell(watching.PoolClosed, 0, "", 0)
     }
   }
 
